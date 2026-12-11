@@ -12,12 +12,15 @@ extern "C" {
     fn ipd_mac_now_us() -> u64;
     fn ipd_mac_run_main_loop();
     fn ipd_mac_display_create(w: u32, h: u32, hidpi: i32, refresh: u32, info: *mut c_char, info_len: usize) -> u32;
+    fn ipd_mac_display_destroy();
+    fn ipd_mac_bonjour_register(name: *const c_char, ty: *const c_char, port: u16, txt: *const u8, txt_len: u16) -> i32;
     fn ipd_mac_stream_start(
         display: u32, w: u32, h: u32, fps: u32, kbps: u32,
         cfg_cb: ConfigCb, frame_cb: FrameCb, ctx: *mut c_void,
         err: *mut c_char, err_len: usize,
     ) -> *mut c_void;
     fn ipd_mac_stream_request_keyframe(h: *mut c_void);
+    fn ipd_mac_stream_set_bitrate(h: *mut c_void, kbps: u32);
     fn ipd_mac_stream_stop(h: *mut c_void);
     fn ipd_mac_pointer(display: u32, action: i32, button: i32, x: f64, y: f64);
     fn ipd_mac_scroll(display: u32, dx: f64, dy: f64);
@@ -56,6 +59,12 @@ pub fn create_display(o: &DisplayOptions) -> Result<Box<dyn Display>> {
     Ok(Box::new(MacDisplay { id, info: cstr(&info) }))
 }
 
+impl Drop for MacDisplay {
+    fn drop(&mut self) {
+        unsafe { ipd_mac_display_destroy() }
+    }
+}
+
 impl Display for MacDisplay {
     fn start_stream(&self, p: &StreamParams, sink: Arc<Sink>) -> Result<Box<dyn Stream>> {
         let ctx = Arc::into_raw(sink) as *mut c_void;
@@ -87,6 +96,9 @@ unsafe impl Sync for MacStream {}
 impl Stream for MacStream {
     fn request_keyframe(&self) {
         unsafe { ipd_mac_stream_request_keyframe(self.handle) }
+    }
+    fn set_bitrate(&self, kbps: u32) {
+        unsafe { ipd_mac_stream_set_bitrate(self.handle, kbps) }
     }
     fn pointer(&self, action: PointerAction, button: MouseButton, x: f64, y: f64) {
         let a = match action {
@@ -174,4 +186,24 @@ extern "C" fn on_audio(ctx: *mut c_void, pcm: *const i16, frames: usize, rate: u
         bytes.extend_from_slice(&s.to_le_bytes());
     }
     let _ = tx.try_send(AudioPacket { pcm: bytes, rate, channels: channels as u8 });
+}
+
+// ---------- Bonjour ----------
+
+/// Announces a service through the system's mDNSResponder; lives until the process exits.
+pub fn advertise(name: &str, service_type: &str, port: u16, txt: &[(&str, &str)]) -> Result<()> {
+    // TXT record: length-prefixed "key=value" strings
+    let mut rec = Vec::new();
+    for (k, v) in txt {
+        let item = format!("{k}={v}");
+        rec.push(item.len().min(255) as u8);
+        rec.extend_from_slice(&item.as_bytes()[..item.len().min(255)]);
+    }
+    let name = std::ffi::CString::new(name)?;
+    let ty = std::ffi::CString::new(service_type)?;
+    let e = unsafe { ipd_mac_bonjour_register(name.as_ptr(), ty.as_ptr(), port, rec.as_ptr(), rec.len() as u16) };
+    if e != 0 {
+        bail!("DNSServiceRegister failed ({e})");
+    }
+    Ok(())
 }

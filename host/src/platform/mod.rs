@@ -84,6 +84,8 @@ pub trait Display: Send + Sync {
 /// Active capture; stopped in Drop.
 pub trait Stream: Send + Sync {
     fn request_keyframe(&self);
+    /// change the target bitrate without restarting the stream
+    fn set_bitrate(&self, kbps: u32);
     /// x, y are screen fractions 0..1
     fn pointer(&self, action: PointerAction, button: MouseButton, x: f64, y: f64);
     /// content offset in screen fractions; dy > 0 moves content down
@@ -93,7 +95,7 @@ pub trait Stream: Send + Sync {
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{create_display, now_us, run_main_loop, start_audio};
+pub use macos::{advertise, create_display, now_us, run_main_loop, start_audio};
 
 #[cfg(not(target_os = "macos"))]
 mod unsupported;

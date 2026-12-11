@@ -1,5 +1,6 @@
 #import "IPDClient.h"
 #import "IPDAudioPlayer.h"
+#import "IPDSecure.h"
 #import <CoreMedia/CoreMedia.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -8,11 +9,14 @@
 #include <unistd.h>
 #include <errno.h>
 #include <pthread.h>
+#include <netdb.h>
 
 #define IPD_PROTOCOL_VERSION 2
 enum {
     C2H_HELLO = 0x01, C2H_FRAME_SHOWN = 0x02, C2H_PONG = 0x03, C2H_KEYFRAME_REQ = 0x04, C2H_POINTER = 0x05, C2H_SCROLL = 0x06, C2H_AUDIO_MODE = 0x07,
+    C2H_SEC_HELLO = 0x10, C2H_SEC_NONCE = 0x11, C2H_SEC_CONFIRM = 0x12, C2H_IDENTITY = 0x13, C2H_BUSY = 0x14,
     H2C_CONFIG = 0x81, H2C_FRAME = 0x82, H2C_PING = 0x83, H2C_STATS = 0x84, H2C_AUDIO_CONFIG = 0x85, H2C_AUDIO = 0x86, H2C_AUDIO_STATE = 0x87,
+    H2C_SEC_HELLO = 0x90, H2C_SEC_NONCE = 0x91, H2C_SEC_CONFIRM = 0x92, H2C_IDENTITY = 0x93, H2C_BUSY = 0x88,
 };
 
 static BOOL readFully(int fd, void *buf, size_t n) {
@@ -44,13 +48,20 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
     AVSampleBufferDisplayLayer *_layer;
     uint16_t _port;
     BOOL _loopback;
-    int _fd;
-    pthread_mutex_t _sendLock;
-    CMVideoFormatDescriptionRef _fmt; // touched only by the reader thread
+    // _lock guards every field marked "lock"; _cond is signalled on resume and when a session ends.
+    pthread_mutex_t _lock;
+    pthread_cond_t _cond;
+    int _fd;                  // lock: socket of the active session, -1 if none
+    int _listenFd;            // lock
+    BOOL _suspended;          // lock: app is in the background
+    BOOL _ready, _secure;     // lock: the session is past the handshake / encrypted
+    BOOL _sessionUSB;         // lock
+    BOOL _hasSessionHost;     // lock
+    uint8_t _sessionHost[32]; // lock: the active computer's key
+    IPDCipher _tx;            // lock
+    IPDCipher _rx;            // session thread only
+    CMVideoFormatDescriptionRef _fmt; // session thread only
     BOOL _waitKey;
-    int _listenFd;            // guarded by _sendLock
-    BOOL _suspended;          // guarded by _sendLock: app is in the background
-    pthread_cond_t _resumeCond;
     IPDAudioPlayer *_audio;
 }
 
@@ -62,8 +73,8 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
         _fd = -1;
         _listenFd = -1;
         _maxFps = 60;
-        pthread_mutex_init(&_sendLock, NULL);
-        pthread_cond_init(&_resumeCond, NULL);
+        pthread_mutex_init(&_lock, NULL);
+        pthread_cond_init(&_cond, NULL);
         _audio = [IPDAudioPlayer new];
     }
     return self;
@@ -72,7 +83,7 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
 - (void)start {
     NSThread *t = [[NSThread alloc] initWithTarget:self selector:@selector(acceptLoop) object:nil];
     t.qualityOfService = NSQualityOfServiceUserInteractive;
-    t.name = @"ipd.net";
+    t.name = @"ipd.listen";
     [t start];
 }
 
@@ -80,15 +91,26 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
     dispatch_async(dispatch_get_main_queue(), ^{ [self.delegate ipdClientStatusChanged:s]; });
 }
 
+- (BOOL)connected {
+    pthread_mutex_lock(&_lock);
+    BOOL c = _fd >= 0 && _ready;
+    pthread_mutex_unlock(&_lock);
+    return c;
+}
+
 - (void)send:(uint8_t)type payload:(const uint8_t *)p length:(size_t)n {
-    uint8_t buf[64];
-    if (n + 5 > sizeof buf) return;
-    wr32(buf, (uint32_t)(n + 1));
+    uint8_t buf[128];
+    if (n + 5 + 16 > sizeof buf) return;
     buf[4] = type;
     if (n) memcpy(buf + 5, p, n);
-    pthread_mutex_lock(&_sendLock);
-    if (_fd >= 0) writeFully(_fd, buf, n + 5);
-    pthread_mutex_unlock(&_sendLock);
+    pthread_mutex_lock(&_lock);
+    if (_fd >= 0 && _ready) { // nothing goes out before the handshake is done
+        size_t body = n + 1;
+        if (_secure) { ipd_cipher_seal(&_tx, buf + 4, body); body += 16; }
+        wr32(buf, (uint32_t)body);
+        writeFully(_fd, buf, body + 4);
+    }
+    pthread_mutex_unlock(&_lock);
 }
 
 - (void)sendPointer:(IPDPointerAction)action button:(IPDMouseButton)button x:(float)x y:(float)y {
@@ -114,6 +136,45 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
     [self send:C2H_AUDIO_MODE payload:&mode length:1];
 }
 
+#pragma mark - lifecycle
+
+- (void)suspend {
+    pthread_mutex_lock(&_lock);
+    _suspended = YES;
+    // shutdown wakes accept/recv blocked in the network threads
+    if (_fd >= 0) shutdown(_fd, SHUT_RDWR);
+    if (_listenFd >= 0) shutdown(_listenFd, SHUT_RDWR);
+    pthread_mutex_unlock(&_lock);
+}
+
+- (void)resume {
+    pthread_mutex_lock(&_lock);
+    _suspended = NO;
+    pthread_cond_broadcast(&_cond);
+    pthread_mutex_unlock(&_lock);
+}
+
+- (void)disconnect {
+    pthread_mutex_lock(&_lock);
+    if (_fd >= 0) shutdown(_fd, SHUT_RDWR);
+    pthread_mutex_unlock(&_lock);
+}
+
+- (BOOL)isSuspended {
+    pthread_mutex_lock(&_lock);
+    BOOL s = _suspended;
+    pthread_mutex_unlock(&_lock);
+    return s;
+}
+
+static void tuneSocket(int fd) {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    struct timeval tv = {5, 0}; // the host pings every 100 ms; 5 s of silence = dead link
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+}
+
 - (int)openListener {
     int ls = socket(AF_INET, SOCK_STREAM, 0);
     if (ls < 0) return -1;
@@ -125,7 +186,7 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
     a.sin_family = AF_INET;
     a.sin_port = htons(_port);
     a.sin_addr.s_addr = htonl(_loopback ? INADDR_LOOPBACK : INADDR_ANY);
-    if (bind(ls, (struct sockaddr *)&a, sizeof a) < 0 || listen(ls, 1) < 0) {
+    if (bind(ls, (struct sockaddr *)&a, sizeof a) < 0 || listen(ls, 4) < 0) {
         [self status:[NSString stringWithFormat:NSLocalizedString(@"Port %u is busy: %s", nil), _port, strerror(errno)]];
         close(ls);
         return -1;
@@ -133,88 +194,315 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
     return ls;
 }
 
-- (void)suspend {
-    pthread_mutex_lock(&_sendLock);
-    _suspended = YES;
-    // shutdown wakes accept/recv blocked in the network thread
-    if (_fd >= 0) shutdown(_fd, SHUT_RDWR);
-    if (_listenFd >= 0) shutdown(_listenFd, SHUT_RDWR);
-    pthread_mutex_unlock(&_sendLock);
-}
-
-- (void)resume {
-    pthread_mutex_lock(&_sendLock);
-    _suspended = NO;
-    pthread_cond_signal(&_resumeCond);
-    pthread_mutex_unlock(&_sendLock);
-}
-
-- (BOOL)isSuspended {
-    pthread_mutex_lock(&_sendLock);
-    BOOL s = _suspended;
-    pthread_mutex_unlock(&_sendLock);
-    return s;
-}
-
-// The outer loop recreates the listening socket: after the app is suspended (screen lock)
-// iOS marks its sockets defunct, and accept on the old socket never returns a connection again.
+// Accepts connections from computers: over USB (usbmuxd, seen as loopback) or a computer knocking over
+// Wi-Fi. Each connection gets its own thread, so a cable can arrive while a Wi-Fi session runs.
+// The listening socket is recreated after the app was suspended: iOS marks it defunct.
 - (void)acceptLoop {
-    int one = 1;
     for (;;) {
-        pthread_mutex_lock(&_sendLock);
-        while (_suspended) pthread_cond_wait(&_resumeCond, &_sendLock);
-        pthread_mutex_unlock(&_sendLock);
+        pthread_mutex_lock(&_lock);
+        while (_suspended) pthread_cond_wait(&_cond, &_lock);
+        pthread_mutex_unlock(&_lock);
 
         int ls = [self openListener];
         if (ls < 0) { sleep(1); continue; }
-        pthread_mutex_lock(&_sendLock);
+        pthread_mutex_lock(&_lock);
         _listenFd = ls;
-        BOOL suspended = _suspended;
-        pthread_mutex_unlock(&_sendLock);
-        if (!suspended) [self status:NSLocalizedString(@"Waiting for host…", nil)];
+        pthread_mutex_unlock(&_lock);
+        if (!self.connected) [self status:NSLocalizedString(@"Waiting for host…", nil)];
 
-        while (!suspended) {
+        for (;;) {
             int fd = accept(ls, NULL, NULL);
             if (fd < 0) {
                 if (errno == EINTR) continue;
                 break; // closed on backgrounding or broken by the system — recreate it
             }
-            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-            struct timeval tv = {5, 0}; // the host pings every 500 ms; 5 s of silence = dead link
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-            pthread_mutex_lock(&_sendLock);
-            suspended = _suspended;
-            if (!suspended) _fd = fd;
-            pthread_mutex_unlock(&_sendLock);
-            if (suspended) { close(fd); break; }
-
-            [self status:@""];
-            @autoreleasepool { [self serve:fd]; }
-            pthread_mutex_lock(&_sendLock);
-            _fd = -1;
-            suspended = _suspended;
-            pthread_mutex_unlock(&_sendLock);
-            close(fd);
-            AVSampleBufferDisplayLayer *layer = _layer;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [layer flushAndRemoveImage];
-                [self.delegate ipdClientStats:@""];
-            });
-            if (!suspended) [self status:NSLocalizedString(@"Waiting for host…", nil)];
+            if ([self isSuspended]) { close(fd); break; }
+            tuneSocket(fd);
+            [NSThread detachNewThreadWithBlock:^{ [self handleConnection:fd outgoing:NO]; }];
         }
 
-        pthread_mutex_lock(&_sendLock);
+        pthread_mutex_lock(&_lock);
         _listenFd = -1;
-        pthread_mutex_unlock(&_sendLock);
+        pthread_mutex_unlock(&_lock);
         close(ls);
         if (![self isSuspended]) usleep(200 * 1000); // avoid spinning if the socket broke on its own
     }
 }
 
+- (void)connectToHost:(NSString *)host port:(uint16_t)port {
+    [NSThread detachNewThreadWithBlock:^{
+        struct addrinfo hints = {0}, *res = NULL;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_family = AF_UNSPEC;
+        char portStr[8];
+        snprintf(portStr, sizeof portStr, "%u", port);
+        int fd = -1;
+        if (getaddrinfo(host.UTF8String, portStr, &hints, &res) == 0) {
+            for (struct addrinfo *ai = res; ai && fd < 0; ai = ai->ai_next) {
+                fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+                if (fd >= 0 && connect(fd, ai->ai_addr, ai->ai_addrlen) != 0) { close(fd); fd = -1; }
+            }
+            freeaddrinfo(res);
+        }
+        if (fd < 0) {
+            [self failed:[NSString stringWithFormat:NSLocalizedString(@"Could not reach %@.", nil), host]];
+            return;
+        }
+        tuneSocket(fd);
+        [self handleConnection:fd outgoing:YES];
+    }];
+}
+
+- (void)failed:(NSString *)reason {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([self.delegate respondsToSelector:@selector(ipdClientConnectFailed:)]) [self.delegate ipdClientConnectFailed:reason];
+    });
+}
+
+#pragma mark - connections
+
+static BOOL writeMsg(int fd, uint8_t type, const void *p, size_t n) {
+    uint8_t *buf = malloc(n + 5);
+    wr32(buf, (uint32_t)(n + 1));
+    buf[4] = type;
+    if (n) memcpy(buf + 5, p, n);
+    BOOL ok = writeFully(fd, buf, n + 5);
+    free(buf);
+    return ok;
+}
+
+// Reads one clear-text message; returns its payload or nil.
+static NSData *readMsg(int fd, uint8_t *type) {
+    uint8_t hdr[5];
+    if (!readFully(fd, hdr, 5)) return nil;
+    uint32_t len = rd32(hdr);
+    if (len < 1 || len > 4096) return nil;
+    NSMutableData *d = [NSMutableData dataWithLength:len - 1];
+    if (len > 1 && !readFully(fd, d.mutableBytes, len - 1)) return nil;
+    *type = hdr[4];
+    return d;
+}
+
+static BOOL isLoopbackPeer(int fd) {
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof ss;
+    if (getpeername(fd, (struct sockaddr *)&ss, &sl) != 0) return NO;
+    if (ss.ss_family == AF_INET) return ntohl(((struct sockaddr_in *)&ss)->sin_addr.s_addr) >> 24 == 127;
+    if (ss.ss_family == AF_INET6) return IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6 *)&ss)->sin6_addr);
+    return NO;
+}
+
+- (NSData *)deviceNameData {
+    return [(self.deviceName ?: @"iPad") dataUsingEncoding:NSUTF8StringEncoding];
+}
+
+// Runs a delegate prompt on the main thread and waits for the answer (NO after the timeout).
+- (BOOL)ask:(void (^)(void (^reply)(BOOL)))prompt timeout:(int)seconds {
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL accepted = NO, answered = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        prompt(^(BOOL ok) {
+            if (answered) return;
+            answered = YES;
+            accepted = ok;
+            dispatch_semaphore_signal(sem);
+        });
+    });
+    BOOL inTime = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)seconds * NSEC_PER_SEC)) == 0;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        answered = YES; // a late tap must not count
+        if ([self.delegate respondsToSelector:@selector(ipdClientPromptFinished)]) [self.delegate ipdClientPromptFinished];
+    });
+    return inTime && accepted;
+}
+
+- (void)handleConnection:(int)fd outgoing:(BOOL)outgoing {
+    BOOL usb = !outgoing && isLoopbackPeer(fd);
+    IPDCipher tx, rx;
+    memset(&tx, 0, sizeof tx); memset(&rx, 0, sizeof rx);
+    uint8_t hostKey[32] = {0};
+    NSString *hostName = @"?";
+
+    if (usb) {
+        // introduce ourselves and learn which computer this is
+        uint8_t ssk[32], spk[32];
+        [IPDSecure.shared copySecretKey:ssk publicKey:spk];
+        ipd_wipe(ssk, 32);
+        NSMutableData *me = [NSMutableData dataWithBytes:spk length:32];
+        [me appendData:self.deviceNameData];
+        uint8_t type = 0;
+        NSData *them = writeMsg(fd, C2H_IDENTITY, me.bytes, me.length) ? readMsg(fd, &type) : nil;
+        if (!them || type != H2C_IDENTITY || them.length < 32) { close(fd); return; }
+        memcpy(hostKey, them.bytes, 32);
+        hostName = [[NSString alloc] initWithBytes:(const uint8_t *)them.bytes + 32 length:them.length - 32 encoding:NSUTF8StringEncoding] ?: @"?";
+
+        pthread_mutex_lock(&_lock);
+        BOOL busy = _fd >= 0;
+        BOOL same = _hasSessionHost && memcmp(_sessionHost, hostKey, 32) == 0;
+        pthread_mutex_unlock(&_lock);
+        // the same computer over a cable just upgrades the link; another one asks first
+        if (busy && !same) {
+            BOOL take = [self respondsToSwitch] && [self ask:^(void (^reply)(BOOL)) {
+                [self.delegate ipdClientSwitchRequestFrom:hostName reply:reply];
+            } timeout:30];
+            if (!take) {
+                writeMsg(fd, C2H_BUSY, NULL, 0);
+                close(fd);
+                return;
+            }
+        }
+    } else {
+        if (![self handshake:fd tx:&tx rx:&rx hostKey:hostKey hostName:&hostName]) { close(fd); return; }
+        if (!outgoing && self.connected) { NSLog(@"ipd: refused a knock while busy"); close(fd); return; }
+    }
+
+    // take over: end the current session (if any) and wait until it has cleaned up
+    pthread_mutex_lock(&_lock);
+    if (_suspended) { pthread_mutex_unlock(&_lock); close(fd); return; }
+    while (_fd >= 0) {
+        shutdown(_fd, SHUT_RDWR);
+        pthread_cond_wait(&_cond, &_lock);
+    }
+    _fd = fd;
+    _secure = !usb;
+    _tx = tx;
+    _sessionUSB = usb;
+    _hasSessionHost = YES;
+    memcpy(_sessionHost, hostKey, 32);
+    _rx = rx;
+    _ready = YES;
+    pthread_mutex_unlock(&_lock);
+    NSLog(@"ipd: session started (%@, %@)", usb ? @"USB" : @"Wi-Fi", hostName);
+    ipd_cipher_wipe(&tx);
+    ipd_cipher_wipe(&rx);
+
+    [self status:@""];
+    @autoreleasepool { [self serve:fd]; }
+
+    pthread_mutex_lock(&_lock);
+    _ready = NO;
+    _secure = NO;
+    _hasSessionHost = NO;
+    ipd_cipher_wipe(&_tx);
+    ipd_cipher_wipe(&_rx); // before handing over: the next session sets its own keys
+    _fd = -1;
+    BOOL suspended = _suspended;
+    pthread_cond_broadcast(&_cond);
+    pthread_mutex_unlock(&_lock);
+    close(fd);
+
+    AVSampleBufferDisplayLayer *layer = _layer;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [layer flushAndRemoveImage];
+        [self.delegate ipdClientStats:@""];
+    });
+    if (!suspended && !self.connected) [self status:NSLocalizedString(@"Waiting for host…", nil)];
+}
+
+- (BOOL)respondsToSwitch {
+    return [self.delegate respondsToSelector:@selector(ipdClientSwitchRequestFrom:reply:)];
+}
+
+// ---- secure handshake (network connections; see PROTOCOL.md) ----
+
+- (BOOL)handshake:(int)fd tx:(IPDCipher *)tx rx:(IPDCipher *)rx hostKey:(uint8_t[32])hs hostName:(NSString **)hostName {
+    struct timeval longWait = {120, 0}, normal = {5, 0}; // pairing waits for people on both sides
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &longWait, sizeof longWait);
+
+    uint8_t ssk[32], spk[32], esk[32], epk[32], nc[32];
+    [IPDSecure.shared copySecretKey:ssk publicKey:spk];
+    arc4random_buf(esk, 32);
+    arc4random_buf(nc, 32);
+    ipd_x25519_public(epk, esk);
+
+    NSMutableData *hello = [NSMutableData dataWithBytes:(uint8_t[]){1} length:1];
+    [hello appendBytes:spk length:32];
+    [hello appendBytes:epk length:32];
+    [hello appendData:self.deviceNameData];
+    BOOL ok = writeMsg(fd, C2H_SEC_HELLO, hello.bytes, hello.length);
+
+    uint8_t type = 0;
+    NSData *h = ok ? readMsg(fd, &type) : nil;
+    ok = h && type == H2C_SEC_HELLO && h.length >= 97 && ((const uint8_t *)h.bytes)[0] == 1;
+    uint8_t he[32], commit[32], nh[32];
+    if (ok) {
+        const uint8_t *b = h.bytes;
+        memcpy(hs, b + 1, 32); memcpy(he, b + 33, 32); memcpy(commit, b + 65, 32);
+        *hostName = [[NSString alloc] initWithBytes:b + 97 length:h.length - 97 encoding:NSUTF8StringEncoding] ?: @"?";
+        ok = writeMsg(fd, C2H_SEC_NONCE, nc, 32);
+    }
+    NSData *n = ok ? readMsg(fd, &type) : nil;
+    ok = n && type == H2C_SEC_NONCE && n.length == 32;
+    if (ok) {
+        memcpy(nh, n.bytes, 32);
+        uint8_t check[32];
+        ipd_blake2b(check, 32, nh, 32);
+        ok = memcmp(check, commit, 32) == 0; // the host committed to n_h before seeing n_c
+    }
+    BOOL paired = NO;
+    if (ok) {
+        uint8_t t[14 + 32 * 6 + 32 * 4];
+        size_t tl = 14;
+        memcpy(t, "ipad-display/1", 14);
+        const uint8_t *parts[6] = {spk, epk, hs, he, nc, nh};
+        for (int i = 0; i < 6; i++) { memcpy(t + tl, parts[i], 32); tl += 32; }
+        size_t transcript = tl;
+        ipd_x25519(t + tl, esk, he); tl += 32; // eph·eph
+        ipd_x25519(t + tl, ssk, hs); tl += 32; // static·static
+        ipd_x25519(t + tl, esk, hs); tl += 32; // C eph · H static
+        ipd_x25519(t + tl, ssk, he); tl += 32; // C static · H eph
+        uint8_t k[64];
+        ipd_blake2b(k, 64, t, tl);
+        ipd_cipher_init(tx, k);
+        ipd_cipher_init(rx, k + 32);
+        ipd_wipe(k, 64);
+
+        uint8_t sasIn[3 + sizeof t];
+        memcpy(sasIn, "sas", 3);
+        memcpy(sasIn + 3, t, transcript);
+        uint8_t sas[8];
+        ipd_blake2b(sas, 8, sasIn, 3 + transcript);
+        ipd_wipe(t, sizeof t);
+        uint64_t v = 0;
+        for (int i = 0; i < 8; i++) v = v << 8 | sas[i];
+        uint32_t code = (uint32_t)(v % 1000000);
+
+        BOOL known = [IPDSecure.shared trustedNameForKey:hs] != nil;
+        NSString *name = *hostName;
+        NSString *codeText = [NSString stringWithFormat:@"%03u %03u", code / 1000, code % 1000];
+        BOOL accepted = known || ([self.delegate respondsToSelector:@selector(ipdClientPairingRequestFrom:code:reply:)] &&
+                                  [self ask:^(void (^reply)(BOOL)) {
+                                      [self.delegate ipdClientPairingRequestFrom:name code:codeText reply:reply];
+                                  } timeout:110]);
+        uint8_t msg[4 + 2 + 16];
+        msg[4] = C2H_SEC_CONFIRM;
+        msg[5] = accepted ? 1 : 0;
+        ipd_cipher_seal(tx, msg + 4, 2);
+        wr32(msg, 2 + 16);
+        ok = writeFully(fd, msg, sizeof msg);
+
+        uint8_t reply[4 + 2 + 16];
+        ok = ok && readFully(fd, reply, sizeof reply) && rd32(reply) == 18 && ipd_cipher_open(rx, reply + 4, 18) &&
+             reply[4] == H2C_SEC_CONFIRM && reply[5] == 1;
+        paired = ok && accepted;
+        if (paired && !known) [IPDSecure.shared trustKey:hs name:name];
+    }
+    ipd_wipe(ssk, 32); ipd_wipe(esk, 32);
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &normal, sizeof normal);
+    if (!paired) {
+        ipd_cipher_wipe(tx); ipd_cipher_wipe(rx);
+        NSLog(@"ipd: secure handshake failed or declined");
+    }
+    return paired;
+}
+
+// The session loop: HELLO, then video, audio and control until the connection ends.
 - (void)serve:(int)fd {
     _waitKey = YES;
     if (_fmt) { CFRelease(_fmt); _fmt = NULL; }
+    pthread_mutex_lock(&_lock);
+    BOOL secure = _secure;
+    pthread_mutex_unlock(&_lock);
 
     uint8_t hello[9];
     wr16(hello, IPD_PROTOCOL_VERSION);
@@ -225,36 +513,55 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
     hello[7] = [NSBundle.mainBundle.preferredLocalizations.firstObject hasPrefix:@"ru"] ? 1 : 0;
     hello[8] = _audioEnabled ? 1 : 0; // flags: bit 0 — play system audio
     [self send:C2H_HELLO payload:hello length:sizeof hello];
+    // the host creates the virtual display and starts capture before it sends anything: allow
+    // a longer wait until the first video config, then go back to 5 s
+    struct timeval setup = {15, 0}, normal = {5, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &setup, sizeof setup);
+    BOOL started = NO;
 
     size_t cap = 1 << 20;
     uint8_t *buf = malloc(cap);
     for (;;) {
-        uint8_t hdr[5];
-        if (!readFully(fd, hdr, 5)) break;
-        uint32_t len = rd32(hdr);
-        if (len < 1 || len > (32u << 20)) break;
+        uint8_t lenb[4];
+        if (!readFully(fd, lenb, 4)) { NSLog(@"ipd: session ended: read failed (errno %d)", errno); break; }
+        uint32_t len = rd32(lenb);
+        if (len < 1 || len > (32u << 20)) { NSLog(@"ipd: session ended: bad length %u", len); break; }
+        if (len > cap) { cap = len; buf = realloc(buf, cap); }
+        if (!readFully(fd, buf, len)) { NSLog(@"ipd: session ended: read failed (errno %d)", errno); break; }
+        if (secure) {
+            if (len < 17 || !ipd_cipher_open(&_rx, buf, len)) { NSLog(@"ipd: session ended: decryption failed"); break; }
+            len -= 16;
+        }
+        uint8_t type = buf[0];
+        const uint8_t *pl = buf + 1;
         size_t plen = len - 1;
-        if (plen > cap) { cap = plen; buf = realloc(buf, cap); }
-        if (plen && !readFully(fd, buf, plen)) break;
+        if (type == H2C_BUSY) {
+            NSLog(@"ipd: session ended: the computer is busy");
+            [self failed:NSLocalizedString(@"The computer is busy with another device.", nil)];
+            break;
+        }
         @autoreleasepool {
-            switch (hdr[4]) {
-                case H2C_CONFIG: [self handleConfig:buf length:plen]; break;
-                case H2C_FRAME: [self handleFrame:buf length:plen]; break;
-                case H2C_PING: if (plen >= 8) [self send:C2H_PONG payload:buf length:8]; break;
+            switch (type) {
+                case H2C_CONFIG:
+                    if (!started) { started = YES; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &normal, sizeof normal); }
+                    [self handleConfig:pl length:plen];
+                    break;
+                case H2C_FRAME: [self handleFrame:pl length:plen]; break;
+                case H2C_PING: if (plen >= 8) [self send:C2H_PONG payload:pl length:8]; break;
                 case H2C_STATS: {
-                    NSString *s = [[NSString alloc] initWithBytes:buf length:plen encoding:NSUTF8StringEncoding];
+                    NSString *s = [[NSString alloc] initWithBytes:pl length:plen encoding:NSUTF8StringEncoding];
                     dispatch_async(dispatch_get_main_queue(), ^{ [self.delegate ipdClientStats:s ?: @""]; });
                     break;
                 }
                 case H2C_AUDIO_CONFIG:
-                    if (_audioEnabled && plen >= 5) [_audio configureRate:rd32(buf) channels:buf[4]];
+                    if (_audioEnabled && plen >= 5) [_audio configureRate:rd32(pl) channels:pl[4]];
                     break;
                 case H2C_AUDIO:
-                    if (_audioEnabled) [_audio push:buf length:plen];
+                    if (_audioEnabled) [_audio push:pl length:plen];
                     break;
                 case H2C_AUDIO_STATE:
                     if (plen >= 1) {
-                        uint8_t mode = buf[0];
+                        uint8_t mode = pl[0];
                         dispatch_async(dispatch_get_main_queue(), ^{
                             if ([self.delegate respondsToSelector:@selector(ipdClientAudioMode:)]) [self.delegate ipdClientAudioMode:mode];
                         });
