@@ -1,10 +1,13 @@
-// macOS-адаптер: CGVirtualDisplay (приватный API) + ScreenCaptureKit + VideoToolbox + CGEvent.
-// Экспортирует C ABI для Rust (src/platform/macos.rs).
+// macOS adapter: CGVirtualDisplay (private API) + ScreenCaptureKit + VideoToolbox + CGEvent.
+// Exports a C ABI for Rust (src/platform/macos.rs).
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <CoreAudio/CoreAudio.h>
+#import <CoreAudio/AudioHardwareTapping.h>
+#import <CoreAudio/CATapDescription.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <mach/mach_time.h>
 #include <stdatomic.h>
@@ -12,7 +15,7 @@
 typedef void (*ipd_config_cb)(void *ctx, const uint8_t *sps, size_t sps_len, const uint8_t *pps, size_t pps_len);
 typedef void (*ipd_frame_cb)(void *ctx, const uint8_t *data, size_t len, uint64_t capture_us, int keyframe);
 
-// ---------- время ----------
+// ---------- time ----------
 static uint64_t machToUs(uint64_t t) {
     static mach_timebase_info_data_t tb;
     if (tb.denom == 0) mach_timebase_info(&tb);
@@ -22,8 +25,8 @@ uint64_t ipd_mac_now_us(void) { return machToUs(mach_absolute_time()); }
 
 void ipd_mac_run_main_loop(void) { CFRunLoopRun(); }
 
-// ---------- CGVirtualDisplay (приватные классы CoreGraphics) ----------
-// Классы берутся через NSClassFromString, интерфейсы объявлены только ради сигнатур.
+// ---------- CGVirtualDisplay (private CoreGraphics classes) ----------
+// Classes are looked up via NSClassFromString; the interfaces are declared only for the signatures.
 @interface CGVirtualDisplayDescriptor : NSObject
 - (void)setDispatchQueue:(dispatch_queue_t)q;
 - (void)setQueue:(dispatch_queue_t)q;
@@ -48,7 +51,7 @@ void ipd_mac_run_main_loop(void) { CFRunLoopRun(); }
 @property (readonly, nonatomic) unsigned int displayID;
 @end
 
-static id gVirtualDisplay; // держим ссылку, иначе дисплей исчезнет
+static id gVirtualDisplay; // keep a reference, otherwise the display disappears
 
 static BOOL selectMode(uint32_t did, uint32_t w, uint32_t h, BOOL hidpi, NSMutableString *log) {
     NSDictionary *opts = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
@@ -60,20 +63,20 @@ static BOOL selectMode(uint32_t did, uint32_t w, uint32_t h, BOOL hidpi, NSMutab
             CGDisplayConfigRef cfg;
             if (CGBeginDisplayConfiguration(&cfg) != kCGErrorSuccess) return NO;
             CGConfigureDisplayWithDisplayMode(cfg, did, mode, NULL);
-            // Permanently: macOS запоминает режим для этого дисплея (по vendor/product/serial) и не
-            // откатывает его к старому «2048×1536 без HiDPI» через пару секунд после подключения.
+            // Permanently: macOS remembers the mode for this display (by vendor/product/serial) and does not
+            // revert it to the old "2048×1536 without HiDPI" a few seconds after it appears.
             return CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently) == kCGErrorSuccess;
         }
     }
-    [log appendFormat:@"режим %ux%u%s не найден среди %lu; ", w, h, hidpi ? " HiDPI" : "", (unsigned long)modes.count];
+    [log appendFormat:@"mode %ux%u%s not found among %lu; ", w, h, hidpi ? " HiDPI" : "", (unsigned long)modes.count];
     return NO;
 }
 
-// ---- сторож режима: если система сбросила HiDPI, возвращаем ----
+// ---- mode watchdog: if the system resets HiDPI, put it back ----
 static uint32_t gWatchDid, gWantW, gWantH;
 static BOOL gWantHiDPI;
 static CFAbsoluteTime gLastFix;
-static dispatch_source_t gModeTimer; // держим таймер-страховку живым
+static dispatch_source_t gModeTimer; // keep the fallback timer alive
 
 static BOOL modeIsWanted(uint32_t did) {
     CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
@@ -87,18 +90,18 @@ static BOOL modeIsWanted(uint32_t did) {
 static void checkMode(void) {
     if (!gWatchDid || modeIsWanted(gWatchDid)) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - gLastFix < 2) return; // не воюем с системой в цикле
+    if (now - gLastFix < 2) return; // do not fight the system in a loop
     gLastFix = now;
     CGRect b = CGDisplayBounds(gWatchDid);
-    fprintf(stderr, "режим дисплея сброшен системой (%.0fx%.0f) — возвращаю %ux%u%s\n",
+    fprintf(stderr, "display mode was reset by the system (%.0fx%.0f) — restoring %ux%u%s\n",
             b.size.width, b.size.height, gWantW, gWantH, gWantHiDPI ? " HiDPI" : "");
     NSMutableString *log = [NSMutableString string];
-    if (!selectMode(gWatchDid, gWantW, gWantH, gWantHiDPI, log)) fprintf(stderr, "не удалось: %s\n", log.UTF8String);
+    if (!selectMode(gWatchDid, gWantW, gWantH, gWantHiDPI, log)) fprintf(stderr, "failed: %s\n", log.UTF8String);
 }
 
 static void reconfigured(CGDirectDisplayID d, CGDisplayChangeSummaryFlags f, void *u) {
     if (d != gWatchDid || (f & kCGDisplayBeginConfigurationFlag)) return;
-    // даём системе закончить свою перенастройку, потом проверяем
+    // let the system finish its reconfiguration, then check
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ checkMode(); });
 }
 
@@ -110,7 +113,7 @@ uint32_t ipd_mac_display_create(uint32_t w, uint32_t h, int hidpi, uint32_t refr
         Class SetC = NSClassFromString(@"CGVirtualDisplaySettings");
         Class ModeC = NSClassFromString(@"CGVirtualDisplayMode");
         if (!DescC || !DispC || !SetC || !ModeC) {
-            snprintf(info, infoLen, "CGVirtualDisplay недоступен в этой версии macOS");
+            snprintf(info, infoLen, "CGVirtualDisplay is not available on this macOS version");
             return 0;
         }
         CGVirtualDisplayDescriptor *desc = [[DescC alloc] init];
@@ -125,7 +128,7 @@ uint32_t ipd_mac_display_create(uint32_t w, uint32_t h, int hidpi, uint32_t refr
         desc.serialNum = 0x0001;
 
         CGVirtualDisplay *disp = [[DispC alloc] initWithDescriptor:desc];
-        if (!disp) { snprintf(info, infoLen, "initWithDescriptor вернул nil"); return 0; }
+        if (!disp) { snprintf(info, infoLen, "initWithDescriptor returned nil"); return 0; }
 
         CGVirtualDisplaySettings *s = [[SetC alloc] init];
         s.hiDPI = hidpi ? 1 : 0;
@@ -133,11 +136,11 @@ uint32_t ipd_mac_display_create(uint32_t w, uint32_t h, int hidpi, uint32_t refr
         if (hidpi) [modes addObject:[[ModeC alloc] initWithWidth:w * 2 height:h * 2 refreshRate:refresh]];
         [modes addObject:[[ModeC alloc] initWithWidth:w height:h refreshRate:refresh]];
         s.modes = modes;
-        if (![disp applySettings:s]) { snprintf(info, infoLen, "applySettings не удался"); return 0; }
+        if (![disp applySettings:s]) { snprintf(info, infoLen, "applySettings failed"); return 0; }
         gVirtualDisplay = disp;
         uint32_t did = disp.displayID;
 
-        // Дисплей появляется в системе асинхронно — ждём и выбираем нужный режим.
+        // The display appears asynchronously — wait for it and pick the mode.
         BOOL ok = NO;
         for (int i = 0; i < 30 && !ok; i++) {
             ok = selectMode(did, w, h, hidpi, i == 29 ? log : nil);
@@ -145,7 +148,7 @@ uint32_t ipd_mac_display_create(uint32_t w, uint32_t h, int hidpi, uint32_t refr
         }
         gWatchDid = did; gWantW = w; gWantH = h; gWantHiDPI = hidpi != 0;
         CGDisplayRegisterReconfigurationCallback(reconfigured, NULL);
-        // страховка на случай, если откат придёт без уведомления
+        // fallback in case a revert arrives without a notification
         dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 4);
         dispatch_source_set_event_handler(t, ^{ checkMode(); });
@@ -162,7 +165,7 @@ uint32_t ipd_mac_display_create(uint32_t w, uint32_t h, int hidpi, uint32_t refr
     }
 }
 
-// ---------- захват + кодирование ----------
+// ---------- capture + encoding ----------
 @interface IPDStream : NSObject <SCStreamOutput, SCStreamDelegate> {
 @public
     SCStream *_stream;
@@ -237,7 +240,7 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
     if (!att || CFArrayGetCount(att) == 0) return;
     NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(att, 0);
     NSNumber *status = info[SCStreamFrameInfoStatus];
-    // Idle = экран не менялся: ничего не шлём, клиент держит последний кадр.
+    // Idle = the screen did not change: send nothing, the client keeps the last frame.
     if (!status || status.integerValue != SCFrameStatusComplete) return;
     CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
     if (!pb) return;
@@ -252,8 +255,8 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
     [self encode:pb captureUs:cap];
 }
 
-// Вызывается каждые 50 мс на _q: после остановки движения дошлёт пару кадров
-// того же изображения (кодер доуточнит качество) и выполнит отложенный запрос ключевого кадра.
+// Runs every 50 ms on _q: after motion stops it re-sends a couple of frames of the same image
+// (the encoder refines quality) and serves a deferred keyframe request.
 - (void)tick {
     if (atomic_load(&_stopped) || !_lastPb) return;
     uint64_t now = ipd_mac_now_us(), idle = now - _lastFrameUs;
@@ -266,13 +269,13 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
-    fprintf(stderr, "ScreenCaptureKit остановил поток: %s\n", error.localizedDescription.UTF8String);
+    fprintf(stderr, "ScreenCaptureKit stopped the stream: %s\n", error.localizedDescription.UTF8String);
 }
 @end
 
 static BOOL setProp(VTCompressionSessionRef s, CFStringRef key, CFTypeRef value) {
     OSStatus st = VTSessionSetProperty(s, key, value);
-    if (st != noErr) fprintf(stderr, "VideoToolbox: свойство %s не принято (%d)\n", [(__bridge NSString *)key UTF8String], (int)st);
+    if (st != noErr) fprintf(stderr, "VideoToolbox: property %s rejected (%d)\n", [(__bridge NSString *)key UTF8String], (int)st);
     return st == noErr;
 }
 
@@ -286,7 +289,7 @@ void *ipd_mac_stream_start(uint32_t displayID, uint32_t w, uint32_t h, uint32_t 
         s->_q = dispatch_queue_create("ipd.capture", DISPATCH_QUEUE_SERIAL);
         dispatch_set_target_queue(s->_q, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
 
-        // --- кодер ---
+        // --- encoder ---
         NSDictionary *spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl: @YES};
         OSStatus st = VTCompressionSessionCreate(NULL, w, h, kCMVideoCodecType_H264, (__bridge CFDictionaryRef)spec,
                                                  NULL, NULL, encoderOutput, (__bridge void *)s, &s->_enc);
@@ -306,9 +309,9 @@ void *ipd_mac_stream_start(uint32_t displayID, uint32_t w, uint32_t h, uint32_t 
         setProp(e, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFTypeRef)@[@(kbps * 1000 / 8 * 3 / 2), @1]);
         if (!lowLatency) setProp(e, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFTypeRef)@0);
         VTCompressionSessionPrepareToEncodeFrames(e);
-        fprintf(stderr, "кодер: H.264 %ux%u, %s\n", w, h, lowLatency ? "low-latency rate control" : "обычный режим (low-latency недоступен)");
+        fprintf(stderr, "encoder: H.264 %ux%u, %s\n", w, h, lowLatency ? "low-latency rate control" : "normal rate control (low-latency unavailable)");
 
-        // --- захват ---
+        // --- capture ---
         __block SCDisplay *target = nil;
         __block NSError *scErr = nil;
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -323,8 +326,8 @@ void *ipd_mac_stream_start(uint32_t displayID, uint32_t w, uint32_t h, uint32_t 
             if (!target) usleep(200 * 1000);
         }
         if (!target) {
-            snprintf(err, errLen, "%s", scErr ? [NSString stringWithFormat:@"ScreenCaptureKit: %@ (нужно разрешение «Запись экрана»)", scErr.localizedDescription].UTF8String
-                                              : "виртуальный дисплей не виден ScreenCaptureKit");
+            snprintf(err, errLen, "%s", scErr ? [NSString stringWithFormat:@"ScreenCaptureKit: %@ (Screen Recording permission required)", scErr.localizedDescription].UTF8String
+                                              : "the virtual display is not visible to ScreenCaptureKit");
             VTCompressionSessionInvalidate(e); CFRelease(e);
             return NULL;
         }
@@ -334,7 +337,7 @@ void *ipd_mac_stream_start(uint32_t displayID, uint32_t w, uint32_t h, uint32_t 
         cfg.width = w;
         cfg.height = h;
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
-        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange; // NV12 — родной формат кодера
+        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange; // NV12 — the encoder's native format
         cfg.queueDepth = 5;
         cfg.showsCursor = YES;
         s->_stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:s];
@@ -375,7 +378,7 @@ void ipd_mac_stream_stop(void *h) {
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         [s->_stream stopCaptureWithCompletionHandler:^(NSError *e) { dispatch_semaphore_signal(sem); }];
         dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
-        dispatch_sync(s->_q, ^{}); // дождаться обработчиков захвата
+        dispatch_sync(s->_q, ^{}); // wait for capture handlers to finish
         VTCompressionSessionCompleteFrames(s->_enc, kCMTimeInvalid);
         VTCompressionSessionInvalidate(s->_enc);
         CFRelease(s->_enc);
@@ -384,10 +387,9 @@ void ipd_mac_stream_stop(void *h) {
     }
 }
 
-// ---------- ввод: одно касание = левая кнопка мыши ----------
-// ---- ввод: события мыши от клиента ----
-// Вызывается только из потока чтения сессии, поэтому состояние — простые статики.
-static int s_buttons;                 // битовая маска зажатых кнопок (1 << button)
+// ---------- input: mouse events from the client ----------
+// Called only from the session reader thread, so state lives in plain statics.
+static int s_buttons;                 // bitmask of held buttons (1 << button)
 static int s_lastButton = -1;
 static CFAbsoluteTime s_lastDownTime;
 static CGPoint s_lastDownPoint;
@@ -405,7 +407,7 @@ static CGMouseButton ipd_cg_button(int button) {
     return button == 1 ? kCGMouseButtonRight : button == 2 ? kCGMouseButtonCenter : kCGMouseButtonLeft;
 }
 
-// Источник событий без «подавления»: иначе после переноса курсора macOS ~0,25 с глушит ввод.
+// Event source without suppression: otherwise macOS mutes input for ~0.25 s after a cursor warp.
 static CGEventSourceRef ipd_source(void) {
     static CGEventSourceRef src;
     static dispatch_once_t once;
@@ -417,8 +419,8 @@ static CGEventSourceRef ipd_source(void) {
 }
 
 static void ipd_post_mouse(CGEventType t, CGPoint p, int button, int64_t clicks) {
-    // Явно переносим курсор к пальцу: одного события с координатой мало,
-    // нажатие иначе может примениться там, где курсор был раньше.
+    // Warp the cursor to the finger explicitly: an event with a location is not enough,
+    // otherwise the click may land where the cursor used to be.
     CGWarpMouseCursorPosition(p);
     CGEventRef e = CGEventCreateMouseEvent(ipd_source(), t, p, ipd_cg_button(button));
     if (!e) return;
@@ -435,7 +437,7 @@ static CGEventType ipd_type(int action, int button) {
 void ipd_mac_pointer(uint32_t displayID, int action, int button, double x, double y) {
     if (button < 0 || button > 2) button = 0;
     CGPoint p = ipd_point(displayID, x, y);
-    if (action == 0) { // перемещение: с зажатой кнопкой это перетаскивание
+    if (action == 0) { // move: with a button held this is a drag
         if (s_buttons & 1) ipd_post_mouse(kCGEventLeftMouseDragged, p, 0, 0);
         else if (s_buttons & 2) ipd_post_mouse(kCGEventRightMouseDragged, p, 1, 0);
         else if (s_buttons & 4) ipd_post_mouse(kCGEventOtherMouseDragged, p, 2, 0);
@@ -443,17 +445,17 @@ void ipd_mac_pointer(uint32_t displayID, int action, int button, double x, doubl
         return;
     }
     if (action == 1) {
-        // macOS сам двойные клики не считает: счётчик ведём здесь (как это делает драйвер мыши)
+        // macOS does not count double clicks itself: track the count here (as a mouse driver does)
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
         BOOL near = hypot(p.x - s_lastDownPoint.x, p.y - s_lastDownPoint.y) < 12;
         s_clickCount = (button == s_lastButton && now - s_lastDownTime < 0.5 && near) ? s_clickCount + 1 : 1;
         s_lastButton = button; s_lastDownTime = now; s_lastDownPoint = p;
         s_buttons |= 1 << button;
         CGRect b = CGDisplayBounds(displayID);
-        fprintf(stderr, "нажатие %s: касание %.3f,%.3f → %.0f,%.0f (дисплей %.0f,%.0f %.0fx%.0f)\n",
-                button == 1 ? "правой" : "левой", x, y, p.x, p.y, b.origin.x, b.origin.y, b.size.width, b.size.height);
+        fprintf(stderr, "%s click: touch %.3f,%.3f → %.0f,%.0f (display %.0f,%.0f %.0fx%.0f)\n",
+                button == 1 ? "right" : "left", x, y, p.x, p.y, b.origin.x, b.origin.y, b.size.width, b.size.height);
     } else {
-        if (!(s_buttons & (1 << button))) return; // отпускание без нажатия
+        if (!(s_buttons & (1 << button))) return; // release without a press
         s_buttons &= ~(1 << button);
     }
     ipd_post_mouse(ipd_type(action, button), p, button, s_clickCount > 0 ? s_clickCount : 1);
@@ -461,13 +463,13 @@ void ipd_mac_pointer(uint32_t displayID, int action, int button, double x, doubl
 
 void ipd_mac_scroll(uint32_t displayID, double dx, double dy) {
     CGRect b = CGDisplayBounds(displayID);
-    // дробные пиксели копим, иначе медленная прокрутка теряется
+    // accumulate fractional pixels, otherwise slow scrolling is lost
     s_scrollRemX += dx * b.size.width;
     s_scrollRemY += dy * b.size.height;
     int32_t px = (int32_t)s_scrollRemX, py = (int32_t)s_scrollRemY;
     if (!px && !py) return;
     s_scrollRemX -= px; s_scrollRemY -= py;
-    // синтетическое колесо: положительное значение двигает содержимое вниз/вправо
+    // synthetic wheel: positive values move content down/right
     CGEventRef e = CGEventCreateScrollWheelEvent(ipd_source(), kCGScrollEventUnitPixel, 2, py, px);
     if (!e) return;
     CGEventPost(kCGHIDEventTap, e);
@@ -485,4 +487,156 @@ void ipd_mac_release_buttons(void) {
             if (e) { CGEventPost(kCGHIDEventTap, e); CFRelease(e); }
         }
     s_buttons = 0;
+}
+
+// ---------- system audio: Core Audio process tap (macOS 14.2+) ----------
+// A private global tap mixes everything the system plays down to stereo. It is read through a
+// private aggregate device. muteBehavior decides whether the computer keeps playing it too.
+
+typedef void (*ipd_audio_cb)(void *ctx, const int16_t *pcm, size_t frames, uint32_t rate, uint32_t channels);
+
+@interface IPDAudio : NSObject {
+@public
+    AudioObjectID _tap, _agg;
+    AudioDeviceIOProcID _proc;
+    id _desc; // CATapDescription
+    ipd_audio_cb _cb;
+    void *_ctx;
+    AudioStreamBasicDescription _fmt;
+    int16_t *_buf;
+    size_t _bufSamples;
+    atomic_bool _stopped;
+}
+@end
+@implementation IPDAudio
+@end
+
+static AudioObjectPropertyAddress ipd_addr(AudioObjectPropertySelector s) {
+    return (AudioObjectPropertyAddress){s, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+}
+
+static NSString *ipd_default_output_uid(void) {
+    AudioObjectPropertyAddress a = ipd_addr(kAudioHardwarePropertyDefaultSystemOutputDevice);
+    AudioObjectID dev = 0;
+    UInt32 size = sizeof dev;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &size, &dev) != noErr || !dev) return nil;
+    a = ipd_addr(kAudioDevicePropertyDeviceUID);
+    CFStringRef uid = NULL;
+    size = sizeof uid;
+    if (AudioObjectGetPropertyData(dev, &a, 0, NULL, &size, &uid) != noErr || !uid) return nil;
+    return CFBridgingRelease(uid);
+}
+
+static void ipd_audio_teardown(IPDAudio *a) {
+    if (a->_agg && a->_proc) { AudioDeviceStop(a->_agg, a->_proc); AudioDeviceDestroyIOProcID(a->_agg, a->_proc); }
+    if (a->_agg) AudioHardwareDestroyAggregateDevice(a->_agg);
+    if (@available(macOS 14.2, *)) { if (a->_tap) AudioHardwareDestroyProcessTap(a->_tap); }
+    a->_proc = NULL; a->_agg = 0; a->_tap = 0;
+    free(a->_buf); a->_buf = NULL;
+}
+
+void *ipd_mac_audio_start(int muted, ipd_audio_cb cb, void *ctx, char *err, size_t errLen) {
+    if (@available(macOS 14.2, *)) {
+        @autoreleasepool {
+            IPDAudio *a = [IPDAudio new];
+            a->_cb = cb; a->_ctx = ctx;
+            atomic_store(&a->_stopped, false);
+
+            CATapDescription *d = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:@[]];
+            d.name = @"iPad Display";
+            d.privateTap = YES;
+            d.muteBehavior = muted ? CATapMuted : CATapUnmuted;
+            a->_desc = d;
+            OSStatus st = AudioHardwareCreateProcessTap(d, &a->_tap);
+            if (st != noErr) {
+                snprintf(err, errLen, "AudioHardwareCreateProcessTap failed (%d) — is System Audio Recording allowed for the terminal?", (int)st);
+                return NULL;
+            }
+            AudioObjectPropertyAddress fa = ipd_addr(kAudioTapPropertyFormat);
+            UInt32 size = sizeof a->_fmt;
+            st = AudioObjectGetPropertyData(a->_tap, &fa, 0, NULL, &size, &a->_fmt);
+            if (st != noErr || a->_fmt.mFormatID != kAudioFormatLinearPCM || !(a->_fmt.mFormatFlags & kAudioFormatFlagIsFloat) ||
+                a->_fmt.mBitsPerChannel != 32 || a->_fmt.mChannelsPerFrame == 0) {
+                snprintf(err, errLen, "unexpected tap format (%d)", (int)st);
+                ipd_audio_teardown(a);
+                return NULL;
+            }
+
+            NSMutableDictionary *agg = [@{
+                @kAudioAggregateDeviceUIDKey: NSUUID.UUID.UUIDString,
+                @kAudioAggregateDeviceNameKey: @"iPad Display Tap",
+                @kAudioAggregateDeviceIsPrivateKey: @YES,
+                @kAudioAggregateDeviceTapAutoStartKey: @YES,
+                @kAudioAggregateDeviceTapListKey: @[ @{ @kAudioSubTapUIDKey: d.UUID.UUIDString, @kAudioSubTapDriftCompensationKey: @YES } ],
+            } mutableCopy];
+            NSString *out = ipd_default_output_uid(); // the output device clocks the aggregate
+            if (out) {
+                agg[@kAudioAggregateDeviceMainSubDeviceKey] = out;
+                agg[@kAudioAggregateDeviceSubDeviceListKey] = @[ @{ @kAudioSubDeviceUIDKey: out } ];
+            }
+            st = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)agg, &a->_agg);
+            if (st != noErr) {
+                snprintf(err, errLen, "AudioHardwareCreateAggregateDevice failed (%d)", (int)st);
+                ipd_audio_teardown(a);
+                return NULL;
+            }
+            // small IO buffer: ~5 ms at 48 kHz
+            UInt32 frames = 256;
+            AudioObjectPropertyAddress ba = ipd_addr(kAudioDevicePropertyBufferFrameSize);
+            AudioObjectSetPropertyData(a->_agg, &ba, 0, NULL, sizeof frames, &frames);
+
+            a->_bufSamples = 8192;
+            a->_buf = malloc(a->_bufSamples * sizeof(int16_t));
+            __unsafe_unretained IPDAudio *ua = a;
+            st = AudioDeviceCreateIOProcIDWithBlock(&a->_proc, a->_agg, NULL,
+                ^(const AudioTimeStamp *now, const AudioBufferList *in, const AudioTimeStamp *inTime,
+                  AudioBufferList *outData, const AudioTimeStamp *outTime) {
+                    if (atomic_load(&ua->_stopped) || !in || in->mNumberBuffers == 0) return;
+                    UInt32 ch = ua->_fmt.mChannelsPerFrame;
+                    BOOL interleaved = !(ua->_fmt.mFormatFlags & kAudioFormatFlagIsNonInterleaved);
+                    size_t frames = interleaved ? in->mBuffers[0].mDataByteSize / (sizeof(float) * ch)
+                                                : in->mBuffers[0].mDataByteSize / sizeof(float);
+                    if (frames * ch > ua->_bufSamples) frames = ua->_bufSamples / ch;
+                    for (size_t f = 0; f < frames; f++) {
+                        for (UInt32 c = 0; c < ch; c++) {
+                            float v = interleaved ? ((const float *)in->mBuffers[0].mData)[f * ch + c]
+                                                  : (c < in->mNumberBuffers ? ((const float *)in->mBuffers[c].mData)[f] : 0);
+                            v = v > 1 ? 1 : v < -1 ? -1 : v;
+                            ua->_buf[f * ch + c] = (int16_t)lrintf(v * 32767.0f);
+                        }
+                    }
+                    ua->_cb(ua->_ctx, ua->_buf, frames, (uint32_t)ua->_fmt.mSampleRate, ch);
+                });
+            if (st == noErr) st = AudioDeviceStart(a->_agg, a->_proc);
+            if (st != noErr) {
+                snprintf(err, errLen, "starting the tap device failed (%d)", (int)st);
+                ipd_audio_teardown(a);
+                return NULL;
+            }
+            fprintf(stderr, "audio: %.0f Hz, %u ch, computer %s\n", a->_fmt.mSampleRate, (unsigned)a->_fmt.mChannelsPerFrame,
+                    muted ? "muted" : "playing");
+            return (__bridge_retained void *)a;
+        }
+    }
+    snprintf(err, errLen, "system audio capture needs macOS 14.2 or later");
+    return NULL;
+}
+
+void ipd_mac_audio_set_muted(void *h, int muted) {
+    if (@available(macOS 14.2, *)) {
+        IPDAudio *a = (__bridge IPDAudio *)h;
+        CATapDescription *d = a->_desc;
+        d.muteBehavior = muted ? CATapMuted : CATapUnmuted;
+        AudioObjectPropertyAddress da = ipd_addr(kAudioTapPropertyDescription);
+        CFTypeRef ref = (__bridge CFTypeRef)d;
+        OSStatus st = AudioObjectSetPropertyData(a->_tap, &da, 0, NULL, sizeof ref, &ref);
+        if (st != noErr) fprintf(stderr, "audio: could not change mute (%d)\n", (int)st);
+        else fprintf(stderr, "audio: computer %s\n", muted ? "muted" : "playing");
+    }
+}
+
+void ipd_mac_audio_stop(void *h) {
+    IPDAudio *a = (__bridge_transfer IPDAudio *)h;
+    atomic_store(&a->_stopped, true);
+    ipd_audio_teardown(a); // destroying the tap also unmutes the computer
 }

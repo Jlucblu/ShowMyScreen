@@ -1,12 +1,13 @@
-// Превращает касания в события мыши:
-//   тап — левый клик (два тапа — двойной клик), ведение пальцем — перетаскивание,
-//   удержание — правый клик, тап двумя пальцами — правый клик,
-//   два пальца ведут — прокрутка с инерцией.
+// Turns touches into mouse events:
+//   tap — left click (double tap — double click), finger drag — drag,
+//   long press — right click, two-finger tap — right click,
+//   two-finger pan — scrolling with inertia, three-finger tap — onThreeFingerTap.
 #import <UIKit/UIKit.h>
 #import "IPDClient.h"
 
 @interface IPDTouchMouse : NSObject
 - (instancetype)initWithView:(UIView *)view client:(IPDClient *)client;
+@property (nonatomic, copy) void (^onThreeFingerTap)(void);
 - (void)touchesBegan:(NSSet<UITouch *> *)touches;
 - (void)touchesMoved:(NSSet<UITouch *> *)touches;
 - (void)touchesEnded:(NSSet<UITouch *> *)touches;

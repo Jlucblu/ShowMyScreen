@@ -1,4 +1,5 @@
 #import "IPDClient.h"
+#import "IPDAudioPlayer.h"
 #import <CoreMedia/CoreMedia.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -10,8 +11,8 @@
 
 #define IPD_PROTOCOL_VERSION 2
 enum {
-    C2H_HELLO = 0x01, C2H_FRAME_SHOWN = 0x02, C2H_PONG = 0x03, C2H_KEYFRAME_REQ = 0x04, C2H_POINTER = 0x05, C2H_SCROLL = 0x06,
-    H2C_CONFIG = 0x81, H2C_FRAME = 0x82, H2C_PING = 0x83, H2C_STATS = 0x84,
+    C2H_HELLO = 0x01, C2H_FRAME_SHOWN = 0x02, C2H_PONG = 0x03, C2H_KEYFRAME_REQ = 0x04, C2H_POINTER = 0x05, C2H_SCROLL = 0x06, C2H_AUDIO_MODE = 0x07,
+    H2C_CONFIG = 0x81, H2C_FRAME = 0x82, H2C_PING = 0x83, H2C_STATS = 0x84, H2C_AUDIO_CONFIG = 0x85, H2C_AUDIO = 0x86, H2C_AUDIO_STATE = 0x87,
 };
 
 static BOOL readFully(int fd, void *buf, size_t n) {
@@ -45,11 +46,12 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
     BOOL _loopback;
     int _fd;
     pthread_mutex_t _sendLock;
-    CMVideoFormatDescriptionRef _fmt; // трогается только потоком чтения
+    CMVideoFormatDescriptionRef _fmt; // touched only by the reader thread
     BOOL _waitKey;
-    int _listenFd;            // под _sendLock
-    BOOL _suspended;          // под _sendLock: приложение в фоне
+    int _listenFd;            // guarded by _sendLock
+    BOOL _suspended;          // guarded by _sendLock: app is in the background
     pthread_cond_t _resumeCond;
+    IPDAudioPlayer *_audio;
 }
 
 - (instancetype)initWithLayer:(AVSampleBufferDisplayLayer *)layer port:(uint16_t)port loopbackOnly:(BOOL)loopbackOnly {
@@ -62,6 +64,7 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
         _maxFps = 60;
         pthread_mutex_init(&_sendLock, NULL);
         pthread_cond_init(&_resumeCond, NULL);
+        _audio = [IPDAudioPlayer new];
     }
     return self;
 }
@@ -107,6 +110,10 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
     [self send:C2H_SCROLL payload:p length:4];
 }
 
+- (void)sendAudioMode:(uint8_t)mode {
+    [self send:C2H_AUDIO_MODE payload:&mode length:1];
+}
+
 - (int)openListener {
     int ls = socket(AF_INET, SOCK_STREAM, 0);
     if (ls < 0) return -1;
@@ -119,7 +126,7 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
     a.sin_port = htons(_port);
     a.sin_addr.s_addr = htonl(_loopback ? INADDR_LOOPBACK : INADDR_ANY);
     if (bind(ls, (struct sockaddr *)&a, sizeof a) < 0 || listen(ls, 1) < 0) {
-        [self status:[NSString stringWithFormat:@"Порт %u занят: %s", _port, strerror(errno)]];
+        [self status:[NSString stringWithFormat:NSLocalizedString(@"Port %u is busy: %s", nil), _port, strerror(errno)]];
         close(ls);
         return -1;
     }
@@ -129,7 +136,7 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
 - (void)suspend {
     pthread_mutex_lock(&_sendLock);
     _suspended = YES;
-    // shutdown будит заблокированные accept/recv в сетевом потоке
+    // shutdown wakes accept/recv blocked in the network thread
     if (_fd >= 0) shutdown(_fd, SHUT_RDWR);
     if (_listenFd >= 0) shutdown(_listenFd, SHUT_RDWR);
     pthread_mutex_unlock(&_sendLock);
@@ -149,8 +156,8 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
     return s;
 }
 
-// Внешний цикл пересоздаёт слушающий сокет: после заморозки приложения (блокировка экрана)
-// iOS делает сокеты «мёртвыми», и accept на старом сокете больше никогда не вернёт соединение.
+// The outer loop recreates the listening socket: after the app is suspended (screen lock)
+// iOS marks its sockets defunct, and accept on the old socket never returns a connection again.
 - (void)acceptLoop {
     int one = 1;
     for (;;) {
@@ -164,17 +171,17 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
         _listenFd = ls;
         BOOL suspended = _suspended;
         pthread_mutex_unlock(&_sendLock);
-        if (!suspended) [self status:@"Ожидание хоста…"];
+        if (!suspended) [self status:NSLocalizedString(@"Waiting for host…", nil)];
 
         while (!suspended) {
             int fd = accept(ls, NULL, NULL);
             if (fd < 0) {
                 if (errno == EINTR) continue;
-                break; // сокет закрыт при уходе в фон или испорчен системой — пересоздаём
+                break; // closed on backgrounding or broken by the system — recreate it
             }
             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-            struct timeval tv = {5, 0}; // хост пингует каждые 500 мс; тишина 5 с = обрыв
+            struct timeval tv = {5, 0}; // the host pings every 500 ms; 5 s of silence = dead link
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
             pthread_mutex_lock(&_sendLock);
             suspended = _suspended;
@@ -194,14 +201,14 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
                 [layer flushAndRemoveImage];
                 [self.delegate ipdClientStats:@""];
             });
-            if (!suspended) [self status:@"Ожидание хоста…"];
+            if (!suspended) [self status:NSLocalizedString(@"Waiting for host…", nil)];
         }
 
         pthread_mutex_lock(&_sendLock);
         _listenFd = -1;
         pthread_mutex_unlock(&_sendLock);
         close(ls);
-        if (![self isSuspended]) usleep(200 * 1000); // не крутиться, если сокет сломался сам
+        if (![self isSuspended]) usleep(200 * 1000); // avoid spinning if the socket broke on its own
     }
 }
 
@@ -209,11 +216,14 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
     _waitKey = YES;
     if (_fmt) { CFRelease(_fmt); _fmt = NULL; }
 
-    uint8_t hello[7];
+    uint8_t hello[9];
     wr16(hello, IPD_PROTOCOL_VERSION);
     wr16(hello + 2, _screenWidth);
     wr16(hello + 4, _screenHeight);
     hello[6] = _maxFps;
+    // UI language iOS picked for the app: the host sends stats in the same language
+    hello[7] = [NSBundle.mainBundle.preferredLocalizations.firstObject hasPrefix:@"ru"] ? 1 : 0;
+    hello[8] = _audioEnabled ? 1 : 0; // flags: bit 0 — play system audio
     [self send:C2H_HELLO payload:hello length:sizeof hello];
 
     size_t cap = 1 << 20;
@@ -236,11 +246,26 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
                     dispatch_async(dispatch_get_main_queue(), ^{ [self.delegate ipdClientStats:s ?: @""]; });
                     break;
                 }
+                case H2C_AUDIO_CONFIG:
+                    if (_audioEnabled && plen >= 5) [_audio configureRate:rd32(buf) channels:buf[4]];
+                    break;
+                case H2C_AUDIO:
+                    if (_audioEnabled) [_audio push:buf length:plen];
+                    break;
+                case H2C_AUDIO_STATE:
+                    if (plen >= 1) {
+                        uint8_t mode = buf[0];
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if ([self.delegate respondsToSelector:@selector(ipdClientAudioMode:)]) [self.delegate ipdClientAudioMode:mode];
+                        });
+                    }
+                    break;
                 default: break;
             }
         }
     }
     free(buf);
+    [_audio stop];
 }
 
 - (void)handleConfig:(const uint8_t *)p length:(size_t)n {

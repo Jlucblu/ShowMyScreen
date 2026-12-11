@@ -2,7 +2,7 @@ CC      := xcrun clang
 SDK_IOS ?= $(abspath ../toolchain/iPhoneOS14.5.sdk)
 BUILD   := build
 CFLAGS  := -fobjc-arc -O2 -g -Wall -Wno-unused-parameter -Icommon -Werror=unguarded-availability
-DEPS    := common/IPDClient.m common/IPDClient.h
+DEPS    := common/IPDClient.m common/IPDClient.h common/IPDAudioPlayer.m common/IPDAudioPlayer.h
 APP     := $(BUILD)/ios/Payload/IPadDisplay.app
 
 all: ios viewer
@@ -12,7 +12,7 @@ ios: $(BUILD)/IPadDisplay.ipa
 
 ICON_STAMP := $(BUILD)/ios/.icons
 
-# иконки рисуются скриптом (вектор → PNG каждого размера)
+# icons are drawn by a script (vector → PNG for every size)
 $(ICON_STAMP): ios/icon/make_icon.swift
 	@mkdir -p $(APP)
 	xcrun swift ios/icon/make_icon.swift $(APP)
@@ -20,25 +20,31 @@ $(ICON_STAMP): ios/icon/make_icon.swift
 
 $(APP)/IPadDisplay: ios/main.m ios/IPDTouchMouse.m ios/IPDTouchMouse.h $(DEPS)
 	@mkdir -p $(APP)
-	$(CC) -target armv7s-apple-ios10.0 -isysroot $(SDK_IOS) $(CFLAGS) -Iios ios/main.m ios/IPDTouchMouse.m common/IPDClient.m -o $@ \
-		-framework UIKit -framework Foundation -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework CoreGraphics
+	$(CC) -target armv7s-apple-ios10.0 -isysroot $(SDK_IOS) $(CFLAGS) -Iios ios/main.m ios/IPDTouchMouse.m common/IPDClient.m common/IPDAudioPlayer.m -o $@ \
+		-framework UIKit -framework Foundation -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework CoreGraphics -framework AudioToolbox
 
 $(APP)/Info.plist: ios/Info.plist
 	@mkdir -p $(APP)
 	plutil -convert binary1 -o $@ $<
 
-$(BUILD)/IPadDisplay.ipa: $(APP)/IPadDisplay $(APP)/Info.plist $(ICON_STAMP)
-	@if command -v ldid >/dev/null; then ldid -S $(APP)/IPadDisplay; else echo "внимание: ldid не найден, бинарник без фейковой подписи"; fi
+STRINGS := $(APP)/en.lproj/Localizable.strings $(APP)/ru.lproj/Localizable.strings
+
+$(APP)/%.lproj/Localizable.strings: ios/%.lproj/Localizable.strings
+	@mkdir -p $(dir $@)
+	plutil -convert binary1 -o $@ $<
+
+$(BUILD)/IPadDisplay.ipa: $(APP)/IPadDisplay $(APP)/Info.plist $(ICON_STAMP) $(STRINGS)
+	@if command -v ldid >/dev/null; then ldid -S $(APP)/IPadDisplay; else echo "warning: ldid not found, binary is not fake-signed"; fi
 	rm -rf $(APP)/IPadDisplay.dSYM
 	cd $(BUILD)/ios && rm -f ../IPadDisplay.ipa && zip -qr ../IPadDisplay.ipa Payload
 
-# --- тестовый приёмник для Mac ---
+# --- test receiver for the Mac ---
 viewer: $(BUILD)/ipd-viewer
 
 $(BUILD)/ipd-viewer: macos-viewer/main.m $(DEPS)
 	@mkdir -p $(BUILD)
-	$(CC) -target $(shell uname -m)-apple-macos12.0 $(CFLAGS) macos-viewer/main.m common/IPDClient.m -o $@ \
-		-framework Cocoa -framework AVFoundation -framework CoreMedia -framework QuartzCore
+	$(CC) -target $(shell uname -m)-apple-macos12.0 $(CFLAGS) macos-viewer/main.m common/IPDClient.m common/IPDAudioPlayer.m -o $@ \
+		-framework Cocoa -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework AudioToolbox
 
 clean:
 	rm -rf $(BUILD)

@@ -1,10 +1,10 @@
-//! Платформенные адаптеры: виртуальный дисплей, захват + аппаратное кодирование H.264, ввод.
+//! Platform adapters: virtual display, capture + hardware H.264 encoding, input.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 
 pub struct DisplayOptions {
-    /// размер в точках
+    /// size in points
     pub width: u32,
     pub height: u32,
     pub hidpi: bool,
@@ -20,9 +20,9 @@ pub struct StreamParams {
 }
 
 pub enum Event {
-    /// параметры H.264 (SPS/PPS) — приходят перед первым кадром и при изменении
+    /// H.264 parameters (SPS/PPS) — sent before the first frame and whenever they change
     Config { sps: Vec<u8>, pps: Vec<u8> },
-    /// кадр в формате AVCC (NAL с 4-байтной длиной)
+    /// frame in AVCC format (NAL units with 4-byte lengths)
     Frame { data: Vec<u8>, capture_us: u64, keyframe: bool },
 }
 
@@ -40,10 +40,23 @@ pub enum MouseButton {
     Middle,
 }
 
-/// Куда адаптер складывает закодированные кадры.
+/// A chunk of captured system audio: interleaved signed 16-bit little-endian PCM.
+pub struct AudioPacket {
+    pub pcm: Vec<u8>,
+    pub rate: u32,
+    pub channels: u8,
+}
+
+/// Running system-audio capture; stopped in Drop (which also unmutes the computer).
+pub trait AudioCapture: Send + Sync {
+    /// true: the computer's own output is silenced while captured audio goes to the client
+    fn set_local_muted(&self, muted: bool);
+}
+
+/// Where the adapter puts encoded frames.
 pub struct Sink {
     tx: SyncSender<Event>,
-    /// выставляется, если кадр пришлось выбросить
+    /// set when a frame had to be dropped
     pub overflow: AtomicBool,
 }
 
@@ -68,21 +81,21 @@ pub trait Display: Send + Sync {
     fn describe(&self) -> String;
 }
 
-/// Активный захват; остановка — в Drop.
+/// Active capture; stopped in Drop.
 pub trait Stream: Send + Sync {
     fn request_keyframe(&self);
-    /// x, y — доля экрана 0..1
+    /// x, y are screen fractions 0..1
     fn pointer(&self, action: PointerAction, button: MouseButton, x: f64, y: f64);
-    /// сдвиг содержимого в долях экрана; dy > 0 — содержимое вниз
+    /// content offset in screen fractions; dy > 0 moves content down
     fn scroll(&self, dx: f64, dy: f64);
 }
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{create_display, now_us, run_main_loop};
+pub use macos::{create_display, now_us, run_main_loop, start_audio};
 
 #[cfg(not(target_os = "macos"))]
 mod unsupported;
 #[cfg(not(target_os = "macos"))]
-pub use unsupported::{create_display, now_us, run_main_loop};
+pub use unsupported::{create_display, now_us, run_main_loop, start_audio};
