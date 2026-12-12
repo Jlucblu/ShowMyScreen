@@ -2,6 +2,7 @@
 #import "IPDClient.h"
 #import "IPDTouchMouse.h"
 #import "IPDHostPicker.h"
+#import "IPDKeyboard.h"
 
 static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the last Wi-Fi computer
 
@@ -17,8 +18,13 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
 @implementation IPDViewController {
     IPDClient *_client;
     IPDHostPicker *_picker;
+    IPDKeyboard *_keyboard;
     NSNetService *_advert; // announces this iPad as _ipad-display._tcp
     NSString *_lastStatus; // what the client last reported, to tell it apart from our own messages
+    BOOL _userDisconnected; // "Disconnect" was tapped: no automatic return until a new session
+    BOOL _autoPending;      // an automatic connection is scheduled
+    NSTimer *_retry;
+    NSDate *_lastAutoAttempt;
     UILabel *_stats;
     IPDTouchMouse *_mouse;
     UILabel *_toast;
@@ -58,11 +64,17 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
 
     _picker = [[IPDHostPicker alloc] initWithFrame:CGRectMake(0, 0, 560, 440)];
     _picker.autoConnectName = [NSUserDefaults.standardUserDefaults stringForKey:kLastHostKey];
-    _picker.onConnect = ^(NSString *host, uint16_t port, NSString *name) { [weakSelf connectTo:host port:port name:name]; };
+    _picker.onConnect = ^(NSString *host, uint16_t port, NSString *name, BOOL byUser) { [weakSelf connectTo:host port:port name:name byUser:byUser]; };
     _picker.onDisconnect = ^{ [weakSelf disconnect]; };
+    _picker.onKeyboard = ^{ [weakSelf showKeyboard]; };
+    _keyboard = [[IPDKeyboard alloc] initWithClient:_client];
+    [self.view addSubview:_keyboard];
     [self.view addSubview:_picker];
     [_picker startBrowsing];
     [self advertise];
+    // while disconnected, keep trying to return to the last computer (if it is on the network)
+    __weak IPDViewController *weakSelf2 = self;
+    _retry = [NSTimer scheduledTimerWithTimeInterval:3 repeats:YES block:^(NSTimer *t) { [weakSelf2 tryAutoReturn]; }];
 
     _toast = [UILabel new];
     _toast.textColor = UIColor.whiteColor;
@@ -75,6 +87,7 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     _toast.userInteractionEnabled = NO;
     [self.view addSubview:_toast];
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserver:self selector:@selector(keyboardFrameWillChange:) name:UIKeyboardWillChangeFrameNotification object:nil];
     [nc addObserver:_client selector:@selector(suspend) name:UIApplicationDidEnterBackgroundNotification object:nil];
     [nc addObserver:_client selector:@selector(resume) name:UIApplicationWillEnterForegroundNotification object:nil];
     [nc addObserver:self selector:@selector(willEnterForeground) name:UIApplicationWillEnterForegroundNotification object:nil];
@@ -102,21 +115,73 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     [self advertise];
 }
 
+// Like native apps: while the keyboard covers the bottom, slide the picture up so the spot last
+// touched (usually the text field) stays visible. Touches still map correctly: UIKit accounts for
+// the view's transform.
+- (void)keyboardFrameWillChange:(NSNotification *)n {
+    CGRect kb = [self.view.window convertRect:[n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue] fromWindow:nil];
+    CGFloat screenH = self.view.window.bounds.size.height;
+    CGFloat covered = MAX(0, screenH - kb.origin.y); // 0 when hidden; an undocked/split keyboard covers less
+    if (kb.origin.y >= screenH || kb.size.height < 1) covered = 0;
+    CGFloat shift = 0;
+    if (covered > 0) {
+        CGFloat visible = screenH - covered;
+        CGFloat target = visible * 0.4; // put the touched spot in the upper part of what is left
+        shift = MIN(covered, MAX(0, _mouse.lastTouch.y - target));
+    }
+    NSTimeInterval d = [n.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    [UIView animateWithDuration:d animations:^{ self.view.transform = CGAffineTransformMakeTranslation(0, -shift); }];
+}
+
+- (void)showKeyboard {
+    _picker.hidden = YES;
+    [_keyboard show];
+}
+
 - (void)showPicker {
     _picker.connected = _client.connected;
     _picker.hidden = NO;
     [self.view bringSubviewToFront:_picker];
 }
 
-- (void)connectTo:(NSString *)host port:(uint16_t)port name:(NSString *)name {
+- (void)tryAutoReturn {
+    NSString *last = [NSUserDefaults.standardUserDefaults stringForKey:kLastHostKey];
+    if (_client.connected || _userDisconnected || _autoPending || !last) return;
+    if (_lastAutoAttempt && -_lastAutoAttempt.timeIntervalSinceNow < 6) return; // one attempt at a time (setup takes seconds)
+    _lastAutoAttempt = [NSDate date];
+    _picker.autoConnectName = last;
+    [_picker autoConnectIfVisible];
+}
+
+- (void)ipdClientConnectedTo:(NSString *)host usb:(BOOL)usb {
+    // remember the computer whichever way we reached it: the cable's computer is the one to return to
+    [NSUserDefaults.standardUserDefaults setObject:host forKey:kLastHostKey];
+    _userDisconnected = NO;
+}
+
+- (void)connectTo:(NSString *)host port:(uint16_t)port name:(NSString *)name byUser:(BOOL)byUser {
+    if (!byUser) {
+        // automatic return to the last computer: give the cable a moment to reconnect first
+        if (_autoPending) return;
+        _autoPending = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            self->_autoPending = NO;
+            if (!self->_client.connected && !self->_userDisconnected) {
+                [self->_client log:[NSString stringWithFormat:@"automatic return to %@", name]];
+                [self->_client connectToHost:host port:port byUser:NO];
+            }
+        });
+        return;
+    }
+    _userDisconnected = NO;
     [NSUserDefaults.standardUserDefaults setObject:name forKey:kLastHostKey];
     _picker.message = [NSString stringWithFormat:NSLocalizedString(@"Connecting to %@…", nil), name];
-    [_client connectToHost:host port:port];
+    [_client connectToHost:host port:port byUser:YES];
 }
 
 - (void)disconnect {
-    // stay disconnected: no automatic return to this computer until the user picks one
-    [NSUserDefaults.standardUserDefaults removeObjectForKey:kLastHostKey];
+    // stay disconnected: no automatic return until the user picks a computer or plugs in a cable
+    _userDisconnected = YES;
     _picker.autoConnectName = nil;
     [_client disconnect];
 }
@@ -204,6 +269,7 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     _picker.connected = NO;
     if (!ours) _picker.message = status;
     [self showPicker];
+    [self tryAutoReturn]; // the session ended: head back to the last computer (after a grace period)
 }
 
 - (void)ipdClientStats:(NSString *)stats {
@@ -232,6 +298,7 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
 @implementation IPDAppDelegate
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)options {
     app.idleTimerDisabled = YES; // keep the screen on while used as a monitor
+    NSLog(@"ipd: app launched");
     self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     self.window.rootViewController = [IPDViewController new];
     [self.window makeKeyAndVisible];

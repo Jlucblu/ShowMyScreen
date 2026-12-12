@@ -128,8 +128,10 @@ uint32_t ipd_mac_display_create(uint32_t w, uint32_t h, int hidpi, uint32_t refr
         desc.productID = 0x1A04;
         desc.serialNum = 0x0001;
 
+        uint64_t t0 = ipd_mac_now_us();
         CGVirtualDisplay *disp = [[DispC alloc] initWithDescriptor:desc];
         if (!disp) { snprintf(info, infoLen, "initWithDescriptor returned nil"); return 0; }
+        uint64_t t1 = ipd_mac_now_us();
 
         CGVirtualDisplaySettings *s = [[SetC alloc] init];
         s.hiDPI = hidpi ? 1 : 0;
@@ -140,20 +142,34 @@ uint32_t ipd_mac_display_create(uint32_t w, uint32_t h, int hidpi, uint32_t refr
         if (![disp applySettings:s]) { snprintf(info, infoLen, "applySettings failed"); return 0; }
         gVirtualDisplay = disp;
         uint32_t did = disp.displayID;
+        uint64_t t2 = ipd_mac_now_us();
 
-        // The display appears asynchronously — wait for it and pick the mode.
+        // The display appears asynchronously. macOS usually restores the HiDPI mode it remembers for this
+        // display by itself; configuring the mode can block for 10 s, so only do it when needed.
+        gWantW = w; gWantH = h; gWantHiDPI = hidpi != 0;
         BOOL ok = NO;
+        for (int i = 0; i < 50 && !ok; i++) { // up to 2.5 s for the remembered mode to show up (seen at ~1.5 s)
+            CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
+            ok = m && CGDisplayModeGetWidth(m) == w && CGDisplayModeGetHeight(m) == h &&
+                 CGDisplayModeGetPixelWidth(m) == (hidpi ? w * 2 : w);
+            if (m) CGDisplayModeRelease(m);
+            if (!ok) usleep(50 * 1000);
+        }
+        [log appendString:ok ? @"remembered mode; " : @"mode set; "];
         for (int i = 0; i < 30 && !ok; i++) {
             ok = selectMode(did, w, h, hidpi, i == 29 ? log : nil);
             if (!ok) usleep(100 * 1000);
         }
-        gWantW = w; gWantH = h; gWantHiDPI = hidpi != 0;
+        uint64_t t3 = ipd_mac_now_us();
         // The mode switch also lands asynchronously (the display may briefly report 1x1):
         // do not hand the display to capture until the wanted mode is really in effect.
         for (int i = 0; ok && i < 20 && !modeIsWanted(did); i++) {
             if (i == 10) selectMode(did, w, h, hidpi, nil); // nudge once more halfway
             usleep(100 * 1000);
         }
+        uint64_t t4 = ipd_mac_now_us();
+        [log appendFormat:@"[create %llu ms, settings %llu ms, mode %llu ms, settle %llu ms] ",
+            (t1 - t0) / 1000, (t2 - t1) / 1000, (t3 - t2) / 1000, (t4 - t3) / 1000];
         gWatchDid = did;
         CGDisplayRegisterReconfigurationCallback(reconfigured, NULL);
         // fallback in case a revert arrives without a notification
@@ -186,6 +202,7 @@ void ipd_mac_display_destroy(void) {
 }
 
 // ---------- capture + encoding ----------
+static atomic_int gInputSinceFrame; // defined below with the input code: pointer events since the last frame
 @interface IPDStream : NSObject <SCStreamOutput, SCStreamDelegate> {
 @public
     SCStream *_stream;
@@ -201,11 +218,21 @@ void ipd_mac_display_destroy(void) {
     CVPixelBufferRef _lastPb;
     uint64_t _lastFrameUs;
     int _refreshes;
+    uint32_t _displayID;           // for restarting capture
+    SCStreamConfiguration *_cfg;
+    // diagnostics (capture queue only), reported when frames stop
+    uint32_t _cbComplete, _cbIdle, _cbOther, _lastOtherStatus;
+    atomic_int _encInFlight;
+    uint32_t _encErrors;
+    uint64_t _diagSince;
+    uint64_t _lastCompleteUs, _lastRestartUs;
 }
 @end
 
 static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeInfoFlags flags, CMSampleBufferRef sb) {
     IPDStream *s = (__bridge IPDStream *)refcon;
+    atomic_fetch_sub(&s->_encInFlight, 1);
+    if (st != noErr && s->_encErrors++ < 5) fprintf(stderr, "encoder: output error %d\n", (int)st);
     if (st != noErr || !sb || atomic_load(&s->_stopped)) return;
     uint64_t cap = (uint64_t)(uintptr_t)srcRefcon;
 
@@ -224,11 +251,10 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
         if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, 0, &sps, &spsLen, &count, &nalHdr) == noErr &&
             CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, 1, &pps, &ppsLen, NULL, NULL) == noErr) {
             NSData *ns = [NSData dataWithBytes:sps length:spsLen], *np = [NSData dataWithBytes:pps length:ppsLen];
-            if (![ns isEqualToData:s->_lastSps] || ![np isEqualToData:s->_lastPps]) {
-                s->_lastSps = ns;
-                s->_lastPps = np;
-                s->_cfgcb(s->_ctx, sps, spsLen, pps, ppsLen);
-            }
+            // with every keyframe: a client that joined a running pipeline needs them too
+            s->_lastSps = ns;
+            s->_lastPps = np;
+            s->_cfgcb(s->_ctx, sps, spsLen, pps, ppsLen);
         }
     }
 
@@ -251,7 +277,12 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
     NSDictionary *props = nil;
     if (atomic_exchange(&_forceKey, false)) props = @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES};
     CMTime pts = CMClockGetTime(CMClockGetHostTimeClock());
-    VTCompressionSessionEncodeFrame(_enc, pb, pts, kCMTimeInvalid, (__bridge CFDictionaryRef)props, (void *)(uintptr_t)cap, NULL);
+    atomic_fetch_add(&_encInFlight, 1);
+    OSStatus st = VTCompressionSessionEncodeFrame(_enc, pb, pts, kCMTimeInvalid, (__bridge CFDictionaryRef)props, (void *)(uintptr_t)cap, NULL);
+    if (st != noErr) {
+        atomic_fetch_sub(&_encInFlight, 1);
+        if (_encErrors++ < 5) fprintf(stderr, "encoder: EncodeFrame failed (%d)\n", (int)st);
+    }
 }
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sb ofType:(SCStreamOutputType)type {
@@ -261,7 +292,14 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
     NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(att, 0);
     NSNumber *status = info[SCStreamFrameInfoStatus];
     // Idle = the screen did not change: send nothing, the client keeps the last frame.
-    if (!status || status.integerValue != SCFrameStatusComplete) return;
+    if (!status || status.integerValue != SCFrameStatusComplete) {
+        if (status && status.integerValue == SCFrameStatusIdle) _cbIdle++;
+        else { _cbOther++; _lastOtherStatus = (uint32_t)status.integerValue; }
+        return;
+    }
+    _cbComplete++;
+    atomic_store(&gInputSinceFrame, 0);
+    _lastCompleteUs = ipd_mac_now_us();
     CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
     if (!pb) return;
     NSNumber *dt = info[SCStreamFrameInfoDisplayTime];
@@ -278,7 +316,27 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
 // Runs every 50 ms on _q: after motion stops it re-sends a couple of frames of the same image
 // (the encoder refines quality) and serves a deferred keyframe request.
 - (void)tick {
-    if (atomic_load(&_stopped) || !_lastPb) return;
+    if (atomic_load(&_stopped)) return;
+    uint64_t t = ipd_mac_now_us();
+    if (!_diagSince) _diagSince = t;
+    if (t - _diagSince >= 3000000) { // every 3 s: if no complete frame came, say what did
+        if (_cbComplete == 0 && atomic_load(&gInputSinceFrame) > 0) // only when the user is moving the cursor
+            fprintf(stderr, "capture: no new frames for 3 s (idle %u, other %u [status %u], encoder in flight %d, errors %u)\n",
+                    _cbIdle, _cbOther, _lastOtherStatus, atomic_load(&_encInFlight), _encErrors);
+        _cbComplete = _cbIdle = _cbOther = 0;
+        _diagSince = t;
+    }
+    // watchdog: the user is moving the cursor on this display, yet capture reports "no change" for 2 s
+    // — ScreenCaptureKit has silently stalled; restart it (at most every 5 s)
+    if (_lastCompleteUs && t - _lastCompleteUs > 2000000 && atomic_load(&gInputSinceFrame) > 10 && t - _lastRestartUs > 5000000) {
+        _lastRestartUs = t;
+        fprintf(stderr, "capture: input but no frames for 2 s (idle %u, other %u) — restarting capture\n", _cbIdle, _cbOther);
+        atomic_store(&gInputSinceFrame, 0);
+        SCStream *old = _stream;
+        [old stopCaptureWithCompletionHandler:^(NSError *e) {}];
+        [self restartCapture:10];
+    }
+    if (!_lastPb) return;
     uint64_t now = ipd_mac_now_us(), idle = now - _lastFrameUs;
     BOOL force = atomic_load(&_forceKey) && idle > 50000;
     if (force || (idle > 120000 && _refreshes < 2)) {
@@ -290,6 +348,43 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     fprintf(stderr, "ScreenCaptureKit stopped the stream: %s\n", error.localizedDescription.UTF8String);
+    if (atomic_load(&_stopped)) return;
+    // e.g. the display was briefly reconfigured: capture it again, the encoder keeps running
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), _q, ^{ [self restartCapture:10]; });
+}
+
+- (void)restartCapture:(int)attempts {
+    if (atomic_load(&_stopped)) return;
+    [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *c, NSError *e) {
+        SCDisplay *target = nil;
+        for (SCDisplay *d in c.displays) if (d.displayID == self->_displayID) target = d;
+        dispatch_async(self->_q, ^{
+            if (atomic_load(&self->_stopped)) return;
+            if (!target) {
+                if (attempts > 1) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), self->_q, ^{ [self restartCapture:attempts - 1]; });
+                } else {
+                    fprintf(stderr, "capture: the virtual display did not come back\n");
+                }
+                return;
+            }
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+            SCStream *st = [[SCStream alloc] initWithFilter:filter configuration:self->_cfg delegate:self];
+            NSError *addErr = nil;
+            if (![st addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:self->_q error:&addErr]) {
+                fprintf(stderr, "capture restart: %s\n", addErr.localizedDescription.UTF8String);
+                return;
+            }
+            self->_stream = st;
+            [st startCaptureWithCompletionHandler:^(NSError *e3) {
+                if (e3) fprintf(stderr, "capture restart: %s\n", e3.localizedDescription.UTF8String);
+                else {
+                    fprintf(stderr, "capture restarted\n");
+                    atomic_store(&self->_forceKey, true); // the client needs a fresh keyframe
+                }
+            }];
+        });
+    }];
 }
 @end
 
@@ -343,7 +438,7 @@ void *ipd_mac_stream_start(uint32_t displayID, uint32_t w, uint32_t h, uint32_t 
             }];
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
             if (scErr) break;
-            if (!target) usleep(200 * 1000);
+            if (!target) usleep(100 * 1000);
         }
         if (!target) {
             snprintf(err, errLen, "%s", scErr ? [NSString stringWithFormat:@"ScreenCaptureKit: %@ (Screen Recording permission required)", scErr.localizedDescription].UTF8String
@@ -360,6 +455,8 @@ void *ipd_mac_stream_start(uint32_t displayID, uint32_t w, uint32_t h, uint32_t 
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange; // NV12 — the encoder's native format
         cfg.queueDepth = 5;
         cfg.showsCursor = YES;
+        s->_cfg = cfg;
+        s->_displayID = displayID;
         s->_stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:s];
         NSError *addErr = nil;
         if (![s->_stream addStreamOutput:s type:SCStreamOutputTypeScreen sampleHandlerQueue:s->_q error:&addErr]) {
@@ -420,6 +517,7 @@ void ipd_mac_stream_stop(void *h) {
 // ---------- input: mouse events from the client ----------
 // Called only from the session reader thread, so state lives in plain statics.
 static int s_buttons;                 // bitmask of held buttons (1 << button)
+// gInputSinceFrame (declared above): pointer events since the last captured frame
 static int s_lastButton = -1;
 static CFAbsoluteTime s_lastDownTime;
 static CGPoint s_lastDownPoint;
@@ -466,6 +564,7 @@ static CGEventType ipd_type(int action, int button) {
 
 void ipd_mac_pointer(uint32_t displayID, int action, int button, double x, double y) {
     if (button < 0 || button > 2) button = 0;
+    atomic_fetch_add(&gInputSinceFrame, 1);
     CGPoint p = ipd_point(displayID, x, y);
     if (action == 0) { // move: with a button held this is a drag
         if (s_buttons & 1) ipd_post_mouse(kCGEventLeftMouseDragged, p, 0, 0);
@@ -682,4 +781,44 @@ int ipd_mac_bonjour_register(const char *name, const char *type, uint16_t port, 
                                                htons(port), txtLen, txt, NULL, NULL);
     if (e != kDNSServiceErr_NoError) { gBonjour = NULL; return (int)e; }
     return 0;
+}
+
+// ---------- keyboard ----------
+
+static CGEventFlags ipd_flags(int mods) {
+    CGEventFlags f = 0;
+    if (mods & 1) f |= kCGEventFlagMaskControl;
+    if (mods & 2) f |= kCGEventFlagMaskShift;
+    if (mods & 4) f |= kCGEventFlagMaskAlternate;
+    if (mods & 8) f |= kCGEventFlagMaskCommand;
+    return f;
+}
+
+// A key press with modifiers (Cmd+C etc.). Flags are set on the events themselves, so no modifier
+// can get stuck down.
+void ipd_mac_key(uint16_t keycode, int mods) {
+    for (int down = 1; down >= 0; down--) {
+        CGEventRef e = CGEventCreateKeyboardEvent(ipd_source(), keycode, down);
+        if (!e) return;
+        CGEventSetFlags(e, ipd_flags(mods));
+        CGEventPost(kCGHIDEventTap, e);
+        CFRelease(e);
+    }
+}
+
+// Types text as characters, whatever the Mac's keyboard layout is (Cyrillic, emoji…).
+void ipd_mac_key_text(const uint16_t *s, size_t n) {
+    for (size_t i = 0; i < n;) {
+        size_t len = n - i < 16 ? n - i : 16;
+        if (len > 1 && s[i + len - 1] >= 0xD800 && s[i + len - 1] < 0xDC00) len--; // keep surrogate pairs together
+        for (int down = 1; down >= 0; down--) {
+            CGEventRef e = CGEventCreateKeyboardEvent(ipd_source(), 0, down);
+            if (!e) return;
+            CGEventSetFlags(e, 0);
+            CGEventKeyboardSetUnicodeString(e, len, s + i);
+            CGEventPost(kCGHIDEventTap, e);
+            CFRelease(e);
+        }
+        i += len;
+    }
 }

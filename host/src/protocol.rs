@@ -13,11 +13,17 @@ pub mod c2h {
     pub const POINTER: u8 = 0x05;
     pub const SCROLL: u8 = 0x06;
     pub const AUDIO_MODE: u8 = 0x07;
+    pub const KEY_TEXT: u8 = 0x08;
+    pub const KEY: u8 = 0x09;
     pub const SEC_HELLO: u8 = 0x10;
     pub const SEC_NONCE: u8 = 0x11;
     pub const SEC_CONFIRM: u8 = 0x12;
     pub const IDENTITY: u8 = 0x13;
     pub const BUSY: u8 = 0x14;
+    pub const UDP: u8 = 0x15;
+    pub const UDP_OFF: u8 = 0x16;
+    pub const NACK: u8 = 0x17;
+    pub const LOG: u8 = 0x18;
 }
 
 pub mod h2c {
@@ -33,6 +39,7 @@ pub mod h2c {
     pub const SEC_CONFIRM: u8 = 0x92;
     pub const IDENTITY: u8 = 0x93;
     pub const BUSY: u8 = 0x88;
+    pub const UDP_READY: u8 = 0x89;
 }
 
 /// Writes a message with a single write to avoid small packets.

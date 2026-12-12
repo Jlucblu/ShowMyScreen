@@ -5,6 +5,7 @@ use crate::platform::{
 use crate::protocol::{c2h, h2c, read_msg, AudioMode, Hello, VERSION};
 use crate::hub::{Hub, Link};
 use crate::secure::{Rx, Security, Tx};
+use crate::udp::{self, UdpTx};
 
 /// The iPad answered "charge only" to this computer's USB connection.
 #[derive(Debug)]
@@ -21,7 +22,7 @@ use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Frame queue between the encoder and the socket. Deliberately small: if the link falls behind,
@@ -38,13 +39,25 @@ struct RateControl {
     max: u32,
     cur: u32,
     calm: u32,
+    /// p95 above this backs off, below `calm_ms` counts as calm (Wi-Fi is noisier than USB)
+    congested_ms: f64,
+    calm_ms: f64,
+    /// back off to cur * backoff / 100; after `calm_needed` calm seconds grow by `grow` percent
+    backoff: u32,
+    grow: u32,
+    calm_needed: u32,
 }
 
 impl RateControl {
     const MIN_KBPS: u32 = 2000;
 
     fn new(max: u32) -> Self {
-        RateControl { max, cur: max, calm: 0 }
+        RateControl { max, cur: max, calm: 0, congested_ms: 80.0, calm_ms: 35.0, backoff: 70, grow: 15, calm_needed: 2 }
+    }
+
+    fn for_wifi(max: u32) -> Self {
+        // Wi-Fi blips are frequent and short: back off gently and climb back quickly
+        RateControl { congested_ms: 100.0, calm_ms: 50.0, backoff: 80, grow: 20, calm_needed: 1, ..Self::new(max) }
     }
 
     /// Called once per second with the window just measured; returns a new target if it changed.
@@ -52,12 +65,14 @@ impl RateControl {
         if w.frames < 10 {
             return None; // static screen: nothing to judge
         }
-        let next = if w.dropped > 0 || w.p95_ms > 80.0 {
+        // silence is congestion too: few frames confirmed, or pings no longer answered
+        let starving = w.acked * 2 < w.frames || w.pong_age_ms > 1000.0;
+        let next = if w.dropped > 0 || w.p95_ms > self.congested_ms || starving {
             self.calm = 0;
-            (self.cur * 7 / 10).max(Self::MIN_KBPS)
-        } else if w.p95_ms < 35.0 {
+            (self.cur * self.backoff / 100).max(Self::MIN_KBPS)
+        } else if w.p95_ms < self.calm_ms {
             self.calm += 1;
-            if self.calm >= 2 { (self.cur * 115 / 100).min(self.max) } else { self.cur }
+            if self.calm >= self.calm_needed { (self.cur * (100 + self.grow) / 100).min(self.max) } else { self.cur }
         } else {
             self.calm = 0;
             self.cur
@@ -83,6 +98,10 @@ struct Stats {
     target_kbps: u32,
     /// "USB" or "Wi-Fi", shown first in the overlay
     link: &'static str,
+    /// "TCP" or "UDP": how video travels right now
+    transport: &'static str,
+    acked: u32,
+    last_pong_us: u64,
     /// the window that the last report() summarized, for the bitrate controller
     last: Window,
 }
@@ -92,6 +111,10 @@ struct Window {
     frames: u32,
     p95_ms: f64,
     dropped: u32,
+    /// frames the client confirmed in this window
+    acked: u32,
+    /// time since the last PONG, ms
+    pong_age_ms: f64,
 }
 
 impl Stats {
@@ -112,13 +135,16 @@ impl Stats {
         );
         let tgt = self.target_kbps as f64 / 1000.0;
         let link = self.link;
+        let transport = self.transport;
         let ru = format!(
-            "{link} · {fps} fps  {mbps:.1}/{tgt:.0} Мбит/с  задержка {lat:.1} мс (p95 {p95:.1})  захват+кодер {enc:.1} мс  rtt {rtt:.1} мс  пропущено {dropped}"
+            "{link} · {transport} · {fps} fps  {mbps:.1}/{tgt:.0} Мбит/с  задержка {lat:.1} мс (p95 {p95:.1})  захват+кодер {enc:.1} мс  rtt {rtt:.1} мс  пропущено {dropped}"
         );
         let en = format!(
-            "{link} · {fps} fps  {mbps:.1}/{tgt:.0} Mbit/s  latency {lat:.1} ms (p95 {p95:.1})  capture+encode {enc:.1} ms  rtt {rtt:.1} ms  dropped {dropped}"
+            "{link} · {transport} · {fps} fps  {mbps:.1}/{tgt:.0} Mbit/s  latency {lat:.1} ms (p95 {p95:.1})  capture+encode {enc:.1} ms  rtt {rtt:.1} ms  dropped {dropped}"
         );
-        self.last = Window { frames: self.frames, p95_ms: p95, dropped: self.dropped };
+        let pong_age_ms = if self.last_pong_us == 0 { 0.0 } else { now_us().saturating_sub(self.last_pong_us) as f64 / 1000.0 };
+        self.last = Window { frames: self.frames, p95_ms: p95, dropped: self.dropped, acked: self.acked, pong_age_ms };
+        self.acked = 0;
         let s = (en.clone(), if client_ru { ru } else { en });
         self.latency.clear();
         self.encode.clear();
@@ -173,11 +199,15 @@ pub fn run(
     require_secure: bool,
     link: Link,
     hub: &Hub,
+    wifi_kbps: u32,
 ) -> Result<()> {
+    let t0 = std::time::Instant::now();
     conn.tune();
     conn.set_read_timeout_conn(Some(Duration::from_secs(5)))?;
     let mut reader = conn.try_clone_conn()?;
     let cancel = conn.try_clone_conn()?;
+    let peer_addr = conn.peer_addr_conn();
+    let mut udp_key: Option<[u8; 32]> = None;
     let mut writer = conn;
 
     // Over the network the client opens with the secure handshake; over USB it introduces itself
@@ -200,7 +230,9 @@ pub fn run(
     let (mut link_rx, link_tx, ty, payload) = if ty == c2h::SEC_HELLO {
         let (txc, rxc, name, key) = sec.handshake(&mut reader, &mut writer, &payload)?;
         peer = Some(key);
-        reader.set_read_timeout_conn(Some(Duration::from_secs(5)))?;
+        udp_key = Some(txc.udp_key());
+        // the iPad's Wi-Fi drops out for seconds at a time; ride that out instead of ending the session
+        reader.set_read_timeout_conn(Some(Duration::from_secs(15)))?;
         eprintln!("link: encrypted, device '{name}'");
         let mut rx = Rx { conn: reader, cipher: Some(rxc) };
         let (ty, payload) = rx.recv()?;
@@ -239,10 +271,12 @@ pub fn run(
             return Err(e);
         }
     };
-    let display = hub.take_display(make_display)?;
+    eprintln!("session ready to stream after {} ms (handshake + HELLO)", t0.elapsed().as_millis());
+    let pipe = hub.take_pipeline(&params, make_display)?;
     let (tx, rx) = sync_channel(QUEUE_DEPTH);
-    let sink = Arc::new(Sink::new(tx));
-    let stream: Box<dyn Stream> = display.start_stream(&params, sink.clone())?;
+    pipe.sink.attach(tx);
+    pipe.stream.request_keyframe(); // a reused pipeline re-sends its last image as a keyframe
+    let (sink, stream): (&Sink, &dyn Stream) = (&pipe.sink, &*pipe.stream);
     eprintln!("stream: {}x{} @ {} fps, {} kbit/s", params.width, params.height, params.fps, params.bitrate_kbps);
 
     let (atx, arx) = sync_channel::<AudioPacket>(AUDIO_QUEUE_DEPTH);
@@ -252,20 +286,23 @@ pub fn run(
         send(&writer, h2c::AUDIO_STATE, &[&[m as u8]])?;
     }
 
+    // video and audio over UDP once the client asks for it (network sessions only)
+    let udp: Mutex<Option<UdpTx>> = Mutex::new(None);
+    let media = Media { udp: &udp, key: udp_key, peer: peer_addr };
     let alive = AtomicBool::new(true);
     let stats = Mutex::new(Stats { link: if link == Link::Usb { "USB" } else { "Wi-Fi" }, ..Default::default() });
     let res = std::thread::scope(|sc| {
         let rd = sc.spawn(|| {
-            let r = reader_loop(&mut link_rx, &*stream, &stats, &audio, &writer);
+            let r = reader_loop(&mut link_rx, stream, &stats, &audio, &writer, &media);
             alive.store(false, Ordering::SeqCst);
             r
         });
         let au = sc.spawn(|| {
-            let r = audio_loop(arx, &writer, &alive);
+            let r = audio_loop(arx, &writer, &alive, &udp);
             alive.store(false, Ordering::SeqCst);
             r
         });
-        let res = writer_loop(&writer, rx, &sink, &*stream, &stats, &alive, &params, hello.russian);
+        let res = writer_loop(&writer, rx, sink, stream, &stats, &alive, &params, hello.russian, &udp, wifi_kbps);
         alive.store(false, Ordering::SeqCst);
         writer.lock().unwrap().conn.shutdown_conn();
         let rres = rd.join().unwrap_or_else(|_| bail!("reader thread panicked"));
@@ -273,13 +310,40 @@ pub fn run(
         res.and(rres).and(ares)
     });
     *audio.capture.lock().unwrap() = None; // stop audio first: it unmutes the computer
-    drop(stream); // stops capture and the encoder
-    hub.return_display(display); // kept briefly so a reconnect is quick
+    hub.return_pipeline(pipe); // kept briefly so a reconnect is quick
     res
 }
 
+/// Local time as HH:MM:SS for the log, so moments the user remembers can be found.
+fn wall_clock() -> String {
+    #[repr(C)]
+    struct Tm {
+        sec: i32, min: i32, hour: i32, mday: i32, mon: i32, year: i32, wday: i32, yday: i32, isdst: i32,
+        gmtoff: i64, zone: *const std::ffi::c_char,
+    }
+    extern "C" {
+        fn time(t: *mut i64) -> i64;
+        fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+    }
+    unsafe {
+        let now = time(std::ptr::null_mut());
+        let mut tm: Tm = std::mem::zeroed();
+        if localtime_r(&now, &mut tm).is_null() {
+            return String::new();
+        }
+        format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec)
+    }
+}
+
+/// What a session needs to move media to UDP.
+struct Media<'a> {
+    udp: &'a Mutex<Option<UdpTx>>,
+    key: Option<[u8; 32]>,
+    peer: Option<std::net::SocketAddr>,
+}
+
 /// Sends captured audio as it arrives; the format goes out first and whenever it changes.
-fn audio_loop(rx: Receiver<AudioPacket>, w: &Mutex<Tx>, alive: &AtomicBool) -> Result<()> {
+fn audio_loop(rx: Receiver<AudioPacket>, w: &Mutex<Tx>, alive: &AtomicBool, udp: &Mutex<Option<UdpTx>>) -> Result<()> {
     let mut format = (0u32, 0u8);
     while alive.load(Ordering::SeqCst) {
         let pkt = match rx.recv_timeout(Duration::from_millis(100)) {
@@ -290,7 +354,14 @@ fn audio_loop(rx: Receiver<AudioPacket>, w: &Mutex<Tx>, alive: &AtomicBool) -> R
             format = (pkt.rate, pkt.channels);
             send(w, h2c::AUDIO_CONFIG, &[&pkt.rate.to_be_bytes(), &[pkt.channels]])?;
         }
-        send(w, h2c::AUDIO, &[&pkt.pcm])?;
+        let mut u = udp.lock().unwrap();
+        match u.as_mut() {
+            Some(u) => u.send_audio(&pkt.pcm)?,
+            None => {
+                drop(u);
+                send(w, h2c::AUDIO, &[&pkt.pcm])?;
+            }
+        }
     }
     Ok(())
 }
@@ -304,12 +375,20 @@ fn writer_loop(
     alive: &AtomicBool,
     p: &StreamParams,
     client_ru: bool,
+    udp: &Mutex<Option<UdpTx>>,
+    wifi_kbps: u32,
 ) -> Result<()> {
+    let mut config: Option<(Vec<u8>, Vec<u8>)> = None; // latest SPS/PPS, prefixed to keyframes over UDP
+    let mut udp_sock: Option<std::net::UdpSocket> = None; // paced sending happens outside the lock
     let mut frame_id: u32 = 0;
     let mut waiting_key = true;
     let mut next_ping = 0u64;
     let mut next_report = now_us() + 1_000_000;
-    let mut rate = RateControl::new(p.bitrate_kbps);
+    let wifi = stats.lock().unwrap().link == "Wi-Fi";
+    let t_start = std::time::Instant::now();
+    let mut first_frame = true;
+    let mut rate = if wifi { RateControl::for_wifi(p.bitrate_kbps.min(wifi_kbps)) } else { RateControl::new(p.bitrate_kbps) };
+    stream.set_bitrate(rate.cur); // Wi-Fi starts at its own cap (the pipeline may come from a USB session)
 
     while alive.load(Ordering::SeqCst) {
         let now = now_us();
@@ -319,16 +398,28 @@ fn writer_loop(
             next_ping = now + PING_INTERVAL_US;
         }
         if now >= next_report {
+            let clock = wall_clock();
             let (log, text, window) = {
                 let mut s = stats.lock().unwrap();
                 s.target_kbps = rate.cur;
+                s.transport = if udp.lock().unwrap().is_some() { "UDP" } else { "TCP" };
                 let (log, text) = s.report(client_ru);
                 (log, text, s.last)
             };
+            let mut window = window;
+            if let Some(u) = udp.lock().unwrap().as_mut() {
+                let (sent, resent) = u.take_counts();
+                // Wi-Fi loses packets at random (interference); FEC and NACKs repair that, so resends are
+                // not congestion. Only an extreme share counts; lost frames (keyframe requests) and
+                // latency are the real signals.
+                if resent >= 50 && resent * 3 > sent {
+                    window.dropped += 1;
+                }
+            }
             if let Some(kbps) = rate.update(window) {
                 stream.set_bitrate(kbps);
             }
-            eprintln!("{log}");
+            eprintln!("{clock} {log}");
             send(
                     w, h2c::STATS, &[text.as_bytes()])?;
             next_report = now + 1_000_000;
@@ -340,6 +431,11 @@ fn writer_loop(
         };
         match ev {
             Event::Config { sps, pps } => {
+                let over_udp = udp.lock().unwrap().is_some();
+                config = Some((sps.clone(), pps.clone()));
+                if over_udp {
+                    continue; // goes out with the keyframe that follows
+                }
                 send(
                     w,
                     h2c::CONFIG,
@@ -365,6 +461,10 @@ fn writer_loop(
                     continue;
                 }
                 waiting_key = false;
+                if first_frame {
+                    first_frame = false;
+                    eprintln!("first frame sent {} ms after capture setup", t_start.elapsed().as_millis());
+                }
                 frame_id = frame_id.wrapping_add(1);
                 {
                     let mut s = stats.lock().unwrap();
@@ -376,8 +476,27 @@ fn writer_loop(
                     s.frames += 1;
                     s.bytes += data.len() as u64;
                 }
-                send(
-                    w, h2c::FRAME, &[&frame_id.to_be_bytes(), &[keyframe as u8], &data])?;
+                let prepared = {
+                    let mut u = udp.lock().unwrap();
+                    match u.as_mut() {
+                        Some(u) => {
+                            let cfg = if keyframe { config.as_ref().map(|(s, p)| (s.as_slice(), p.as_slice())) } else { None };
+                            if udp_sock.is_none() {
+                                udp_sock = u.socket().ok();
+                            }
+                            Some(u.prepare_frame(frame_id, keyframe, cfg, &data))
+                        }
+                        None => {
+                            udp_sock = None;
+                            None
+                        }
+                    }
+                };
+                match (prepared, udp_sock.as_ref()) {
+                    // pace at ~4× the current target (at least 40 Mbit/s): fast enough not to add much delay
+                    (Some(dgs), Some(sock)) => udp::send_paced(sock, &dgs, (rate.cur * 4).max(40_000))?,
+                    _ => send(w, h2c::FRAME, &[&frame_id.to_be_bytes(), &[keyframe as u8], &data])?,
+                }
             }
         }
     }
@@ -390,6 +509,7 @@ fn reader_loop(
     stats: &Mutex<Stats>,
     audio: &Audio,
     w: &Mutex<Tx>,
+    media: &Media,
 ) -> Result<()> {
     loop {
         let (ty, p) = r.recv()?;
@@ -399,15 +519,22 @@ fn reader_loop(
                 let now = now_us();
                 let mut s = stats.lock().unwrap();
                 if let Some(cap) = s.inflight.remove(&id) {
+                    s.acked += 1;
                     let one_way = s.rtt_us / 2;
                     s.latency.push(now.saturating_sub(cap).saturating_sub(one_way));
                 }
             }
             c2h::PONG if p.len() >= 8 => {
                 let sent = u64::from_be_bytes(p[..8].try_into().unwrap());
-                stats.lock().unwrap().rtt_us = now_us().saturating_sub(sent);
+                let mut s = stats.lock().unwrap();
+                let now = now_us();
+                s.rtt_us = now.saturating_sub(sent);
+                s.last_pong_us = now;
             }
-            c2h::KEYFRAME_REQ => stream.request_keyframe(),
+            c2h::KEYFRAME_REQ => {
+                stream.request_keyframe();
+                stats.lock().unwrap().dropped += 1; // the client lost a frame: counts for rate control
+            }
             c2h::POINTER if p.len() >= 6 => {
                 let action = match p[0] {
                     0 => PointerAction::Move,
@@ -428,6 +555,47 @@ fn reader_loop(
                 let dy = i16::from_be_bytes([p[2], p[3]]) as f64 / 32767.0;
                 stream.scroll(dx, dy);
             }
+            c2h::UDP if p.len() >= 2 => {
+                let port = u16::from_be_bytes([p[0], p[1]]);
+                if let (Some(key), Some(mut addr)) = (media.key, media.peer) {
+                    addr.set_port(port);
+                    match UdpTx::new(addr, key) {
+                        Ok(mut u) => {
+                            // tell the client over TCP (it starts its "is UDP getting through?" clock
+                            // only now) and send a first datagram right away
+                            send(w, h2c::UDP_READY, &[])?;
+                            let _ = u.send_probe();
+                            *media.udp.lock().unwrap() = Some(u);
+                            stream.request_keyframe(); // the client starts decoding from UDP
+                            eprintln!("media over UDP to {addr}");
+                        }
+                        Err(e) => eprintln!("UDP unavailable: {e}"),
+                    }
+                }
+            }
+            c2h::UDP_OFF => {
+                if media.udp.lock().unwrap().take().is_some() {
+                    stream.request_keyframe();
+                    eprintln!("no UDP reached the client: media back over TCP");
+                }
+            }
+            c2h::NACK if p.len() >= 6 => {
+                let frame = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
+                let n = u16::from_be_bytes([p[4], p[5]]) as usize;
+                let idx: Vec<u16> = p[6..].chunks_exact(2).take(n).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                if let Some(u) = media.udp.lock().unwrap().as_mut() {
+                    u.resend(frame, &idx)?;
+                }
+            }
+            c2h::LOG => eprintln!("iPad: {}", String::from_utf8_lossy(&p)),
+            c2h::KEY_TEXT => {
+                if let Ok(text) = std::str::from_utf8(&p) {
+                    stream.key_text(text);
+                }
+            }
+            c2h::KEY if p.len() >= 3 => {
+                stream.key(u16::from_be_bytes([p[0], p[1]]), p[2]);
+            }
             c2h::AUDIO_MODE if !p.is_empty() => {
                 audio.mode.store(AudioMode::from_u8(p[0]) as u8, Ordering::SeqCst);
                 let m = audio.apply();
@@ -444,7 +612,7 @@ mod tests {
     use super::*;
 
     fn w(frames: u32, p95_ms: f64, dropped: u32) -> Window {
-        Window { frames, p95_ms, dropped }
+        Window { frames, p95_ms, dropped, acked: frames, pong_age_ms: 100.0 }
     }
 
     #[test]
@@ -464,5 +632,34 @@ mod tests {
             rc.update(w(58, 300.0, 0));
         }
         assert_eq!(rc.cur, RateControl::MIN_KBPS);
+    }
+
+    #[test]
+    fn wifi_rate_control_recovers_at_typical_wifi_latency() {
+        let mut rc = RateControl::for_wifi(20000);
+        assert_eq!(rc.update(w(50, 200.0, 0)), Some(16000)); // a blip: gentle back-off
+        for _ in 0..3 {
+            rc.update(w(50, 45.0, 0)); // ordinary Wi-Fi p95
+        }
+        assert_eq!(rc.cur, 20000); // back at the top within a few seconds
+        for _ in 0..20 {
+            rc.update(w(50, 300.0, 0));
+        }
+        assert_eq!(rc.cur, RateControl::MIN_KBPS);
+        let mut secs = 0;
+        while rc.cur < 20000 {
+            rc.update(w(50, 45.0, 0));
+            secs += 1;
+        }
+        assert!(secs <= 14, "2 → 20 Mbit/s took {secs} s");
+    }
+
+    #[test]
+    fn silence_counts_as_congestion() {
+        let mut rc = RateControl::for_wifi(12000);
+        // frames go out but none are confirmed and the latency sample is empty: back off, never grow
+        let silent = Window { frames: 24, p95_ms: 0.0, dropped: 0, acked: 0, pong_age_ms: 2500.0 };
+        assert_eq!(rc.update(silent), Some(9600));
+        assert_eq!(rc.update(silent), Some(7680));
     }
 }

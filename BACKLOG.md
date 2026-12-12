@@ -3,13 +3,47 @@
 ## Done
 
 ### 2026-12-12
+- **Packet pacing over Wi-Fi:** frames larger than 16 datagrams go out in bursts of 8 at ~4× the target
+  bitrate (≥ 40 Mbit/s) instead of one burst; sending happens outside the lock so audio is not delayed.
+- **Faster first connection:** cable polled every 0.3 s; the iPad returns to its last computer after 1.5 s
+  and retries every 3 s. Cold start over the cable, measured: app launch → picture 2.6 s (port 0.44 s,
+  host connects 0.14 s later, display 0.57 s, capture start 1.8 s). Timings logged on both sides.
+- **No more 10 s display setups:** setting the HiDPI mode (CGCompleteDisplayConfiguration, permanent)
+  sometimes blocks for exactly 10 s. macOS restores the remembered mode by itself after ~1.5 s, so the
+  host now waits up to 2.5 s for that and configures only if it does not happen.
+- Wi-Fi with pacing: RTT 117 → 12 ms, average latency 69 → 36 ms, lost frames 10 → 1 per ~2 min.
+- **On-screen keyboard:** the iOS keyboard types into the computer (menu → Keyboard). Text goes as
+  characters (any layout, emoji); a bar adds Esc, Tab, one-shot Ctrl/⌥/⌘ and arrows; shortcuts map by key
+  position (⌘ + «с» = ⌘C). The picture slides up so the spot last clicked stays above the keyboard.
+- **Capture watchdog:** if the cursor moves on the display but ScreenCaptureKit reports no change for 2 s,
+  capture restarts. Diagnostics in the log when frames stop (idle/other statuses, encoder in flight).
+- Connection setup timing in the log (host side ≈ 2 s on a cold start: display 0.5 s, capture 1.5 s).
+- **UDP media over Wi-Fi:** video and audio as encrypted datagrams, one XOR parity per 10 chunks, NACKs
+  for the rest, frames dropped after 150 ms instead of stalling the stream; falls back to TCP if no UDP
+  arrives. Measured: ~20 ms average, p95 30–50 ms, no multi-second stalls (TCP: stalls up to 2 s).
+- **Rate control per link:** Wi-Fi is capped at 12 Mbit/s (`--wifi-bitrate`; more fills the iPad's radio
+  and latency climbs), backs off −20% at p95 > 100 ms and climbs +20% per calm second (p95 < 50 ms).
+  Silence counts as congestion: fewer than half the frames confirmed or no PONG for 1 s backs off
+  (before, missing acks looked "calm" and the rate grew until the session timed out). Resent UDP chunks
+  are not a congestion signal (Wi-Fi loses packets at random; FEC/NACK repair that).
+- UDP fallback clock starts at the host's UDP_READY (capture setup used to trip it); a session that fell
+  back to TCP offers UDP again every 15 s.
+- **Capture restart:** if ScreenCaptureKit stops (display briefly reconfigured), capture restarts on the
+  same display and sends a fresh keyframe.
+- **Automatic return** to the last computer (remembered from any session, USB included) every 5 s while
+  disconnected, unless the user tapped "Disconnect".
+- Stats line shows link and transport: `USB · TCP`, `Wi-Fi · UDP`, `Wi-Fi · TCP`.
 - **Automatic USB / Wi-Fi** (host `--target auto`, the default): USB whenever the cable is in; the iPad can
   connect over Wi-Fi from its menu. Plugging the cable into the same computer switches over silently;
   a device reconnecting replaces its own previous session.
 - **Host picker on the iPad:** computers found over Bonjour (`_ipd-host._tcp`), marked paired / new;
   automatic return to the last computer; three-finger hold opens it during a session, with "Disconnect".
-- **Virtual display only while needed:** created once a client is accepted, kept 10 s after it leaves
-  (quick reconnects), then removed. The host waits until macOS has really applied the HiDPI mode.
+- **Virtual display only while needed:** created once a client is accepted; the whole capture pipeline
+  (display, capture, encoder) is kept 10 s after a session, so reconnects take 1–2 s and re-send the last
+  image as a keyframe (a fresh capture of a static screen delivers nothing). The host waits until macOS
+  has really applied the HiDPI mode.
+- Fixed a USB/Wi-Fi ping-pong: Wi-Fi never replaces a USB session; the iPad returns to its last computer
+  only after 3 s without a session and never replaces a running one unless the user picks a computer.
 - **Connection type** (USB / Wi-Fi) at the start of the stats line.
 - Fixed: announcing the host's own name over mDNS made macOS rename the computer (`…-2`); the host now
   registers only the service through the system responder.
@@ -44,14 +78,24 @@
    not yet tested (needs a second computer with the host).
 2. **Host-initiated connection and switching.** A computer can "knock" over Wi-Fi; the iPad asks before
    switching from another computer.
-3. **Low-latency Wi-Fi transport.** UDP with FEC and NACK, late frames dropped instead of retransmitted,
+3. ~~**Low-latency Wi-Fi transport.**~~ done 2026-12-12 (UDP). Still possible: UDP with FEC and NACK, late frames dropped instead of retransmitted,
    intra-refresh instead of large keyframes. TCP turns a 1–2 s Wi-Fi blip into a multi-second stall.
-4. **On-screen keyboard** on the iPad that types into the computer.
-5. **Windows host** (IddCx virtual display, DXGI Desktop Duplication, Media Foundation, SendInput,
+4. ~~**On-screen keyboard**~~ done 2026-12-12.
+5. **macOS host as an app.** Today the CLI host inherits Screen Recording, System Audio Recording and
+   Accessibility from the terminal that starts it (so the terminal holds those rights, and the host dies
+   with its window). Package it as a menu-bar app (bundle id, icon, usage descriptions, ad-hoc signed,
+   login item) so the permissions belong to "iPad Display Host" and it runs without a terminal.
+6. **Windows host** (IddCx virtual display, DXGI Desktop Duplication, Media Foundation, SendInput,
    WASAPI loopback). Required.
-6. **Linux host** (PipeWire, virtual output, VAAPI/x264, uinput).
+7. **Linux host** (PipeWire, virtual output, VAAPI/x264, uinput).
 
 ## Known issues
+- The iPad 4's Wi-Fi drops out for several seconds at a time (seen: 7 s with almost nothing received).
+  Wi-Fi sessions now survive 15 s of silence and the iPad resyncs video by itself afterwards.
+  Cause found for one case: Bluetooth headphones on the iPad share the 2.4 GHz radio with Wi-Fi; under
+  the video stream both dropped out. On a 5 GHz network both work. To re-measure latency on 5 GHz.
+- The iOS 10 keyboard covers about half the screen; the split / undocked keyboard (hold the hide key) is smaller.
+- Wi-Fi → cable switch shows a short hitch (new session waits for a keyframe); could keep both links until the first USB frame.
 - Over Wi-Fi the iPad's first connection after a pause can take a few seconds (display creation + capture start).
 - The Linux/Windows Bonjour path (mdns-sd) is written but not compiled yet.
 - Wi-Fi: occasional 1–2 s stalls when the iPad radio drops out (seen with RTT jumping to 100+ ms).
