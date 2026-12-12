@@ -12,6 +12,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #include <mach/mach_time.h>
 #include <stdatomic.h>
+#include <pthread.h>
 
 typedef void (*ipd_config_cb)(void *ctx, const uint8_t *sps, size_t sps_len, const uint8_t *pps, size_t pps_len);
 typedef void (*ipd_frame_cb)(void *ctx, const uint8_t *data, size_t len, uint64_t capture_us, int keyframe);
@@ -88,12 +89,21 @@ static BOOL modeIsWanted(uint32_t did) {
     return ok;
 }
 
+static CFAbsoluteTime gWrongSince; // when the display was first seen in a wrong mode (0 = it is fine)
+
 static void checkMode(void) {
-    if (!gWatchDid || modeIsWanted(gWatchDid)) return;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - gLastFix < 2) return; // do not fight the system in a loop
-    gLastFix = now;
+    if (!gWatchDid || modeIsWanted(gWatchDid)) { gWrongSince = 0; return; }
     CGRect b = CGDisplayBounds(gWatchDid);
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    // A display that reports a tiny size is in the middle of a reconfiguration. Reconfiguring it then
+    // crashed WindowServer once (assert creating a menu-bar surface, 2026-12-12): leave it alone.
+    if (b.size.width < 64 || b.size.height < 64) { gWrongSince = 0; return; }
+    // only act on a wrong mode that has lasted: transient states during reconfiguration pass by themselves
+    if (!gWrongSince) { gWrongSince = now; return; }
+    if (now - gWrongSince < 2) return;
+    if (now - gLastFix < 5) return; // do not fight the system in a loop
+    gLastFix = now;
+    gWrongSince = 0;
     fprintf(stderr, "display mode was reset by the system (%.0fx%.0f) — restoring %ux%u%s\n",
             b.size.width, b.size.height, gWantW, gWantH, gWantHiDPI ? " HiDPI" : "");
     NSMutableString *log = [NSMutableString string];
@@ -148,13 +158,16 @@ uint32_t ipd_mac_display_create(uint32_t w, uint32_t h, int hidpi, uint32_t refr
         // display by itself; configuring the mode can block for 10 s, so only do it when needed.
         gWantW = w; gWantH = h; gWantHiDPI = hidpi != 0;
         BOOL ok = NO;
-        for (int i = 0; i < 50 && !ok; i++) { // up to 2.5 s for the remembered mode to show up (seen at ~1.5 s)
+        int stable = 0; // the remembered mode must hold for 300 ms: right after creation it can flicker
+        for (int i = 0; i < 56 && stable < 6; i++) { // up to 2.8 s (the mode shows up at ~1.5 s)
             CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
-            ok = m && CGDisplayModeGetWidth(m) == w && CGDisplayModeGetHeight(m) == h &&
-                 CGDisplayModeGetPixelWidth(m) == (hidpi ? w * 2 : w);
+            BOOL right = m && CGDisplayModeGetWidth(m) == w && CGDisplayModeGetHeight(m) == h &&
+                         CGDisplayModeGetPixelWidth(m) == (hidpi ? w * 2 : w);
             if (m) CGDisplayModeRelease(m);
-            if (!ok) usleep(50 * 1000);
+            stable = right ? stable + 1 : 0;
+            usleep(50 * 1000);
         }
+        ok = stable >= 6;
         [log appendString:ok ? @"remembered mode; " : @"mode set; "];
         for (int i = 0; i < 30 && !ok; i++) {
             ok = selectMode(did, w, h, hidpi, i == 29 ? log : nil);
@@ -202,7 +215,13 @@ void ipd_mac_display_destroy(void) {
 }
 
 // ---------- capture + encoding ----------
-static atomic_int gInputSinceFrame; // defined below with the input code: pointer events since the last frame
+static atomic_int gInputSinceFrame;
+// Where the virtual display really is, refreshed from ScreenCaptureKit: CGDisplayBounds in a long-running
+// process can keep a stale arrangement (seen after closing and opening the lid), which sent touches to
+// the wrong screen.
+static pthread_mutex_t gFrameLock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t gFrameDisplay;
+static CGRect gFrame; // defined below with the input code: pointer events since the last frame
 @interface IPDStream : NSObject <SCStreamOutput, SCStreamDelegate> {
 @public
     SCStream *_stream;
@@ -225,7 +244,7 @@ static atomic_int gInputSinceFrame; // defined below with the input code: pointe
     atomic_int _encInFlight;
     uint32_t _encErrors;
     uint64_t _diagSince;
-    uint64_t _lastCompleteUs, _lastRestartUs;
+    uint64_t _lastCompleteUs, _lastRestartUs, _lastFrameQueryUs;
 }
 @end
 
@@ -326,6 +345,21 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
         _cbComplete = _cbIdle = _cbOther = 0;
         _diagSince = t;
     }
+    if (t - _lastFrameQueryUs > 1000000) { // where is the display now?
+        _lastFrameQueryUs = t;
+        uint32_t did = _displayID;
+        [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *c, NSError *e) {
+            for (SCDisplay *d in c.displays) {
+                if (d.displayID != did || d.frame.size.width < 64) continue; // mid-reconfiguration
+                pthread_mutex_lock(&gFrameLock);
+                BOOL moved = gFrameDisplay == did && !CGRectEqualToRect(gFrame, d.frame);
+                gFrameDisplay = did;
+                gFrame = d.frame;
+                pthread_mutex_unlock(&gFrameLock);
+                if (moved) fprintf(stderr, "display moved to %.0f,%.0f %.0fx%.0f\n", d.frame.origin.x, d.frame.origin.y, d.frame.size.width, d.frame.size.height);
+            }
+        }];
+    }
     // watchdog: the user is moving the cursor on this display, yet capture reports "no change" for 2 s
     // — ScreenCaptureKit has silently stalled; restart it (at most every 5 s)
     if (_lastCompleteUs && t - _lastCompleteUs > 2000000 && atomic_load(&gInputSinceFrame) > 10 && t - _lastRestartUs > 5000000) {
@@ -361,11 +395,12 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
         dispatch_async(self->_q, ^{
             if (atomic_load(&self->_stopped)) return;
             if (!target) {
-                if (attempts > 1) {
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), self->_q, ^{ [self restartCapture:attempts - 1]; });
-                } else {
-                    fprintf(stderr, "capture: the virtual display did not come back\n");
-                }
+                // While the Mac's screens sleep (idle dimming, lock) ScreenCaptureKit does not list the
+                // virtual display. Keep waiting for it — quickly at first, then once a second — instead
+                // of giving up and leaving a frozen picture after the screens wake.
+                if (attempts == 1) fprintf(stderr, "capture: the virtual display is gone (screens asleep?) — waiting for it\n");
+                int64_t delay = attempts > 1 ? 300 : 1000;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_MSEC), self->_q, ^{ [self restartCapture:attempts > 1 ? attempts - 1 : 1]; });
                 return;
             }
             SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
@@ -524,8 +559,16 @@ static CGPoint s_lastDownPoint;
 static int64_t s_clickCount;
 static double s_scrollRemX, s_scrollRemY;
 
+static CGRect ipd_display_frame(uint32_t displayID) {
+    pthread_mutex_lock(&gFrameLock);
+    BOOL fresh = gFrameDisplay == displayID && gFrame.size.width > 0;
+    CGRect f = gFrame;
+    pthread_mutex_unlock(&gFrameLock);
+    return fresh ? f : CGDisplayBounds(displayID);
+}
+
 static CGPoint ipd_point(uint32_t displayID, double x, double y) {
-    CGRect b = CGDisplayBounds(displayID);
+    CGRect b = ipd_display_frame(displayID);
     x = fmin(fmax(x, 0), 1); y = fmin(fmax(y, 0), 1);
     return CGPointMake(b.origin.x + fmin(x * b.size.width, b.size.width - 1),
                        b.origin.y + fmin(y * b.size.height, b.size.height - 1));
@@ -552,6 +595,7 @@ static void ipd_post_mouse(CGEventType t, CGPoint p, int button, int64_t clicks)
     CGWarpMouseCursorPosition(p);
     CGEventRef e = CGEventCreateMouseEvent(ipd_source(), t, p, ipd_cg_button(button));
     if (!e) return;
+    CGEventSetFlags(e, 0); // a click is a plain click, whatever modifier state the source holds
     if (clicks > 0) CGEventSetIntegerValueField(e, kCGMouseEventClickState, clicks);
     CGEventPost(kCGHIDEventTap, e);
     CFRelease(e);
@@ -580,7 +624,7 @@ void ipd_mac_pointer(uint32_t displayID, int action, int button, double x, doubl
         s_clickCount = (button == s_lastButton && now - s_lastDownTime < 0.5 && near) ? s_clickCount + 1 : 1;
         s_lastButton = button; s_lastDownTime = now; s_lastDownPoint = p;
         s_buttons |= 1 << button;
-        CGRect b = CGDisplayBounds(displayID);
+        CGRect b = ipd_display_frame(displayID);
         fprintf(stderr, "%s click: touch %.3f,%.3f → %.0f,%.0f (display %.0f,%.0f %.0fx%.0f)\n",
                 button == 1 ? "right" : "left", x, y, p.x, p.y, b.origin.x, b.origin.y, b.size.width, b.size.height);
     } else {
@@ -591,7 +635,7 @@ void ipd_mac_pointer(uint32_t displayID, int action, int button, double x, doubl
 }
 
 void ipd_mac_scroll(uint32_t displayID, double dx, double dy) {
-    CGRect b = CGDisplayBounds(displayID);
+    CGRect b = ipd_display_frame(displayID);
     // accumulate fractional pixels, otherwise slow scrolling is lost
     s_scrollRemX += dx * b.size.width;
     s_scrollRemY += dy * b.size.height;
@@ -785,25 +829,41 @@ int ipd_mac_bonjour_register(const char *name, const char *type, uint16_t port, 
 
 // ---------- keyboard ----------
 
-static CGEventFlags ipd_flags(int mods) {
-    CGEventFlags f = 0;
-    if (mods & 1) f |= kCGEventFlagMaskControl;
-    if (mods & 2) f |= kCGEventFlagMaskShift;
-    if (mods & 4) f |= kCGEventFlagMaskAlternate;
-    if (mods & 8) f |= kCGEventFlagMaskCommand;
-    return f;
+
+static void ipd_post_key(uint16_t keycode, bool down, CGEventFlags flags) {
+    CGEventRef e = CGEventCreateKeyboardEvent(ipd_source(), keycode, down);
+    if (!e) return;
+    CGEventSetFlags(e, flags);
+    CGEventPost(kCGHIDEventTap, e);
+    CFRelease(e);
 }
 
-// A key press with modifiers (Cmd+C etc.). Flags are set on the events themselves, so no modifier
-// can get stuck down.
+// A key press with modifiers (Cmd+C, Ctrl+→…), typed like a person would: modifier keys down, the key,
+// modifiers up. Only flagging the key event made the event source remember Control as held, and every
+// later click became a Control-click (a right click).
 void ipd_mac_key(uint16_t keycode, int mods) {
-    for (int down = 1; down >= 0; down--) {
-        CGEventRef e = CGEventCreateKeyboardEvent(ipd_source(), keycode, down);
-        if (!e) return;
-        CGEventSetFlags(e, ipd_flags(mods));
-        CGEventPost(kCGHIDEventTap, e);
-        CFRelease(e);
-    }
+    static const struct { int bit; uint16_t code; CGEventFlags flag; } M[] = {
+        {1, 59, kCGEventFlagMaskControl}, {2, 56, kCGEventFlagMaskShift},
+        {4, 58, kCGEventFlagMaskAlternate}, {8, 55, kCGEventFlagMaskCommand},
+    };
+    CGEventFlags flags = 0;
+    for (int i = 0; i < 4; i++) if (mods & M[i].bit) { flags |= M[i].flag; ipd_post_key(M[i].code, true, flags); }
+    // Real arrow / F / navigation keys carry Fn (and arrows the keypad flag); without them macOS does not
+    // recognize its own shortcuts such as Ctrl+arrow for Mission Control and Spaces.
+    CGEventFlags keyFlags = flags;
+    if (keycode >= 123 && keycode <= 126) keyFlags |= kCGEventFlagMaskSecondaryFn | kCGEventFlagMaskNumericPad;
+    else if ((keycode >= 115 && keycode <= 122) || keycode == 96 || keycode == 97 || keycode == 98 || keycode == 99 ||
+             keycode == 100 || keycode == 101 || keycode == 103 || keycode == 109 || keycode == 111)
+        keyFlags |= kCGEventFlagMaskSecondaryFn;
+    ipd_post_key(keycode, true, keyFlags);
+    ipd_post_key(keycode, false, keyFlags);
+    for (int i = 3; i >= 0; i--) if (mods & M[i].bit) { flags &= ~M[i].flag; ipd_post_key(M[i].code, false, flags); }
+}
+
+// Releases any modifier the event source might still consider held (from an older host version).
+void ipd_mac_reset_modifiers(void) {
+    const uint16_t codes[] = {59, 56, 58, 55, 62, 60, 61, 54};
+    for (int i = 0; i < 8; i++) ipd_post_key(codes[i], false, 0);
 }
 
 // Types text as characters, whatever the Mac's keyboard layout is (Cyrillic, emoji…).

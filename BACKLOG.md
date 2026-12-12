@@ -3,6 +3,16 @@
 ## Done
 
 ### 2026-12-12
+- **Long press holds the left button** (until the finger lifts; moving drags) for apps that act while the
+  button is held; right click stays on the two-finger tap. Fast double taps read as two touches are
+  now a double click instead of a right click.
+- **Three-finger swipes** like the Mac trackpad: left/right switch desktops and full-screen apps
+  (Ctrl+→/←), up opens Mission Control (Ctrl+↑), down App Exposé (Ctrl+↓). Two fixes were needed: shortcuts
+  press the modifier keys for real (flag-only Control stuck and turned taps into right clicks), and
+  arrow/F keys carry the Fn and keypad flags hardware keys have (without them macOS ignores Ctrl+arrow).
+- Fixed: after closing and opening the lid touches landed on the Mac's own screen — CGDisplayBounds in the
+  host kept the arrangement from when the iPad display was main. The display's position now comes from
+  ScreenCaptureKit once a second.
 - **Packet pacing over Wi-Fi:** frames larger than 16 datagrams go out in bursts of 8 at ~4× the target
   bitrate (≥ 40 Mbit/s) instead of one burst; sending happens outside the lock so audio is not delayed.
 - **Faster first connection:** cable polled every 0.3 s; the iPad returns to its last computer after 1.5 s
@@ -90,6 +100,13 @@
 7. **Linux host** (PipeWire, virtual output, VAAPI/x264, uinput).
 
 ## Known issues
+- Frozen picture after the Mac's screens slept (idle dimming): ScreenCaptureKit stops with "no displays
+  to capture" and does not list the virtual display while asleep; the restart gave up after 3 s. It now
+  keeps waiting (once a second) and resumes when the screens wake. To confirm on the device.
+- 2026-12-12 16:48: WindowServer crashed (assert creating a menu-bar IOSurface) right after the host
+  re-set the HiDPI mode on a virtual display that briefly reported 1×1 during a reconnect. The mode
+  watchdog now ignores tiny transient sizes, acts only on a wrong mode that lasts 2 s, at most every 5 s,
+  and the remembered mode must hold 300 ms before it is trusted. Watch for a recurrence.
 - The iPad 4's Wi-Fi drops out for several seconds at a time (seen: 7 s with almost nothing received).
   Wi-Fi sessions now survive 15 s of silence and the iPad resyncs video by itself afterwards.
   Cause found for one case: Bluetooth headphones on the iPad share the 2.4 GHz radio with Wi-Fi; under

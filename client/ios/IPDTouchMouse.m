@@ -13,8 +13,10 @@ typedef NS_ENUM(int, TMState) {
 static const CGFloat kSlop = 10;              // pt: moving further means it is not a tap
 static const NSTimeInterval kLongPress = 0.45;
 static const NSTimeInterval kTwoTapMax = 0.3;
+static const CGFloat kDoubleTapSpread = 45; // pt: two "fingers" this close are one finger tapping twice
 static const NSTimeInterval kThreeTapMax = 0.5;
 static const NSTimeInterval kThreeHold = 0.8;
+static const CGFloat kSwipeDistance = 60; // pt the three fingers travel for a swipe
 static const CGFloat kInertiaMin = 120;       // pt/s: slower means no inertia
 static const CGFloat kInertiaStop = 15;
 
@@ -29,6 +31,7 @@ static const CGFloat kInertiaStop = 15;
     // two fingers
     NSTimeInterval _twoStart;
     CGPoint _twoStartC, _lastC;
+    CGFloat _twoSpread; // distance between the two fingers when the second landed
     BOOL _twoMoved;
     NSTimeInterval _threeStart;
     CGPoint _threeStartC;
@@ -103,7 +106,10 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     } else if (_state == TMPending) {
         [self enterTwo];
     } else if (_state == TMTwo && _touches.count > 2) {
-        if (_touches.count == 3 && !_twoMoved) [self enterThree];
+        // fingers never land together: a third one soon after the second makes it a three-finger
+        // gesture even if the two have started to scroll a little
+        BOOL soon = CACurrentMediaTime() - _twoStart < 0.3;
+        if (_touches.count == 3 && (!_twoMoved || soon)) [self enterThree];
         else _state = TMDone; // more fingers, or the two were already scrolling
     } else if (_state == TMThree && _touches.count > 3) {
         _state = TMDone; // four or more fingers — not our gesture
@@ -117,6 +123,8 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     _state = TMTwo;
     _twoStart = CACurrentMediaTime();
     _twoStartC = _lastC = [self centroid];
+    NSArray<UITouch *> *two = _touches.allObjects;
+    _twoSpread = dist([self loc:two[0]], [self loc:two[1]]);
     _twoMoved = NO;
     _vel = CGPointZero;
     _lastMoveT = _twoStart;
@@ -139,11 +147,14 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     if (self.onThreeFingerHold) self.onThreeFingerHold();
 }
 
+// Holding a finger still holds the left button down (apps that act while the button is held);
+// moving afterwards drags, lifting releases. Right click is the two-finger tap.
 - (void)longPress {
     _longTimer = nil;
     if (_state != TMPending) return;
-    [self click:IPDMouseRight at:_start];
-    _state = TMDone;
+    [self pointer:IPDPointerDown button:IPDMouseLeft at:_start];
+    _last = _start;
+    _state = TMDrag;
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches {
@@ -181,7 +192,19 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
         break;
     }
     case TMThree:
-        if (dist([self centroid], _threeStartC) > kSlop * 2) { _state = TMDone; [_longTimer invalidate]; _longTimer = nil; } // a swipe
+        {
+            CGPoint c = [self centroid];
+            CGFloat dx = c.x - _threeStartC.x, dy = c.y - _threeStartC.y;
+            if (hypot(dx, dy) > kSwipeDistance) { // a swipe: fire once, ignore the rest of the gesture
+                [_longTimer invalidate]; _longTimer = nil;
+                _state = TMDone;
+                int sx = 0, sy = 0;
+                if (fabs(dx) > fabs(dy)) sx = dx > 0 ? 1 : -1; else sy = dy > 0 ? 1 : -1;
+                if (self.onThreeFingerSwipe) self.onThreeFingerSwipe(sx, sy);
+            } else if (hypot(dx, dy) > kSlop * 2) {
+                [_longTimer invalidate]; _longTimer = nil; // moving: not a hold
+            }
+        }
         break;
     default:
         break;
@@ -213,7 +236,13 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
         if (_touches.count) { _lastC = [self centroid]; break; } // one finger lifted — avoid a jump
         if (!cancelled) {
             NSTimeInterval now = CACurrentMediaTime();
-            if (!_twoMoved && now - _twoStart < kTwoTapMax) {
+            if (!_twoMoved && now - _twoStart < kTwoTapMax && _twoSpread < kDoubleTapSpread) {
+                // not two fingers but a fast double tap: the screen had not yet reported the first
+                // finger lifting when the second tap began — two left clicks make a double click
+                [self click:IPDMouseLeft at:_twoStartC];
+                [self click:IPDMouseLeft at:_twoStartC];
+                [_client log:[NSString stringWithFormat:@"two touches %.0f pt apart: taken as a double tap", _twoSpread]];
+            } else if (!_twoMoved && now - _twoStart < kTwoTapMax) {
                 [self click:IPDMouseRight at:_twoStartC];
             } else if (_twoMoved && now - _lastMoveT < 0.08 && hypot(_vel.x, _vel.y) > kInertiaMin) {
                 [self startInertia];
