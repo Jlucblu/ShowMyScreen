@@ -253,8 +253,15 @@
        uncompressed PCM, a constant 1.5 Mbit/s — about 40% of the Wi-Fi traffic** at the median video rate;
        AAC-ELD or Opus would need 64–128 kbit/s. Intra-refresh instead of keyframes (no bursts). Fewer pings
        if the radio stays awake anyway (see 9).
-    4. *Input over Wi-Fi rides TCP*: one lost packet delays every touch behind it; measure, move to UDP with
-       resend if it shows.
+    4. ~~*Input over Wi-Fi rides TCP*~~ measured and moved to UDP 2026-12-15 (to check on the device): with a
+       finger moving, half the seconds had a pause of 100–480 ms between moves (uplink p95 +70 ms median,
+       +227 ms at the 90th percentile) while the Mac needed 9 ms from a move to a frame showing it. Moves,
+       frame acknowledgements and NACKs now go over UDP; presses over both, numbered (PROTOCOL.md, UDP input).
+       The touch measurement stays in the host log ("touch … moves, gap max …").
+       After the move (22:19–22:21) moves still arrived in bunches ~100 ms apart (uplink p95 +76 ms). Not
+       ours: plain ping from the Mac to the **router** showed the same 40–90 ms spikes every ~0.5 s (to the
+       iPad 40–145 ms) with awdl0 active — the Mac's own radio leaves the channel. See 11 (AWDL, by decision
+       left alone); a Mac on Ethernet, or USB, avoids it.
     5. *A6X decoder limit (H.264 level 4.2)*: not latency, but sharpness — 1664×1248 stretched to 2048×1536.
 
 11. **Wi-Fi drop-outs and stalls: shorten them, do not fight them** (logs 2026-12-15 04:45–07:07).
@@ -288,7 +295,9 @@
        the cap). Also seen 17:42–17:44: at 2 Mbit/s repairs kept p95 at 50–100 ms, which never counted as calm. Every keyframe request counts as a
        drop; the rate fell to 2 Mbit/s for 40+ s and the losses went on (only a blurry picture). Tell them
        apart: bursty loss with a low RTT → keep the rate (or a mild cut, quick recovery).
-    4. *Host: no video into silence.* During the 15 s blackout it sent 58 fps. After ~1 s without a PONG
+    4. ~~*Host: no video into silence.*~~ done 2026-12-15 (to check on the device): after 1 s without a PONG
+       the host holds video (pings go on), the first PONG resumes it with a keyframe; no frames, so rate
+       control does not cut the bitrate for the blackout. During the 15 s blackout it sent 58 fps. After ~1 s without a PONG
        send only pings; on the first PONG send a keyframe.
     5. ~~*Client: a short trip to the background ends the session.*~~ done 2026-12-15 (to check on the device):
        a background task keeps the session for 30 s (video and audio dropped, pings answered, no keyframe
