@@ -251,7 +251,8 @@
        before the frame is done; large frames (keyframes, full-screen changes) make the 17 ms tail.
     3. *Wi-Fi: the iPad 4 radio (802.11n, one antenna)* makes the tail. Free air time: **audio is
        uncompressed PCM, a constant 1.5 Mbit/s — about 40% of the Wi-Fi traffic** at the median video rate;
-       AAC-ELD or Opus would need 64–128 kbit/s. Intra-refresh instead of keyframes (no bursts). Fewer pings
+       ~~AAC-ELD or Opus would need 64–128 kbit/s~~ Opus since 2026-12-15 (libopus vendored for every host
+       and the iPad, 10 ms packets, ~96 kbit/s; PCM stays for older clients). Intra-refresh instead of keyframes (no bursts). Fewer pings
        if the radio stays awake anyway (see 9).
     4. ~~*Input over Wi-Fi rides TCP*~~ measured and moved to UDP 2026-12-15 (to check on the device): with a
        finger moving, half the seconds had a pause of 100–480 ms between moves (uplink p95 +70 ms median,
@@ -305,11 +306,13 @@
        Meanwhile the host sees no FRAME_SHOWN and backs off to 2 Mbit/s (climbs back in ~10 s; see 4). Keep the socket for a few seconds with
        `beginBackgroundTask` (no video while in the background); a glance at another app no longer
        reconnects.
-    6. *The 12 Mbit/s Wi-Fi cap may be too high for the iPad 4* — try 8 Mbit/s and compare, but only after
+    6. ~~*The 12 Mbit/s Wi-Fi cap may be too high for the iPad 4*~~ cap lowered to 8 Mbit/s 2026-12-15
+       (`--wifi-bitrate` sets it; to compare on the device: lost frames, p95, picture). — try 8 Mbit/s and compare, but only after
        1–3: they may change the picture a lot.
     7. *Each loss costs a whole keyframe* (a burst that causes more loss) — intra-refresh / slices, see 10.3.
 
-12. **Sound switch in the desktop app.** Where the sound plays (iPad / computer) can only be changed on
+12. ~~**Sound switch in the desktop app.**~~ done 2026-12-15 for the macOS menu ("Sound on iPad" / "Sound on
+    This Computer", also between sessions); Linux and Windows when they get a menu. Where the sound plays (iPad / computer) can only be changed on
     the iPad today (C2H AUDIO_MODE). Add it to the host's menu (macOS menu bar; Linux and Windows when they
     get one) for the running session: the host applies the mode and sends H2C AUDIO_STATE (exists: today
     the reply to AUDIO_MODE), so the iPad's switch shows the same state.

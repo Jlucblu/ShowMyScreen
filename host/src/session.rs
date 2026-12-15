@@ -296,10 +296,42 @@ impl Stats {
     }
 }
 
+/// Where system audio plays, kept across sessions. The client (AUDIO_MODE) and the computer's menu both
+/// switch it; the running session applies a switch and tells the client (AUDIO_STATE).
+pub struct AudioSwitch {
+    mode: AtomicU8,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl AudioSwitch {
+    pub const fn new(mode: AudioMode) -> Self {
+        AudioSwitch { mode: AtomicU8::new(mode as u8), generation: std::sync::atomic::AtomicU64::new(0) }
+    }
+    pub fn set(&self, mode: AudioMode) {
+        self.mode.store(mode as u8, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn get(&self) -> AudioMode {
+        AudioMode::from_u8(self.mode.load(Ordering::SeqCst))
+    }
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+    /// True once per switch since `seen` (a switch to the same mode counts: the client waits for an answer).
+    fn changed(&self, seen: &mut u64) -> bool {
+        let g = self.generation();
+        let c = g != *seen;
+        *seen = g;
+        c
+    }
+}
+
+pub static AUDIO_SWITCH: AudioSwitch = AudioSwitch::new(AudioMode::Computer);
+
 /// System audio for one session: starts/stops capture as the mode changes.
 struct Audio<'a> {
     wanted: bool,
-    mode: &'a AtomicU8,
+    mode: &'a AudioSwitch,
     tx: SyncSender<AudioPacket>,
     capture: Mutex<Option<Box<dyn AudioCapture>>>,
 }
@@ -307,7 +339,7 @@ struct Audio<'a> {
 impl Audio<'_> {
     /// Applies the current mode and returns what is actually in effect.
     fn apply(&self) -> AudioMode {
-        let mode = AudioMode::from_u8(self.mode.load(Ordering::SeqCst));
+        let mode = self.mode.get();
         let mut cap = self.capture.lock().unwrap();
         if !self.wanted || mode == AudioMode::Computer {
             *cap = None; // dropping the capture unmutes the computer
@@ -335,7 +367,6 @@ pub fn run(
     conn: Box<dyn Conn>,
     make_display: &dyn Fn() -> Result<Box<dyn Display>>,
     base: &StreamParams,
-    audio_mode: &AtomicU8,
     sec: &Security,
     require_secure: bool,
     link: Link,
@@ -457,7 +488,8 @@ pub fn run(
     eprintln!("stream: {}x{} @ {} fps, {} kbit/s", params.width, params.height, params.fps, params.bitrate_kbps);
 
     let (atx, arx) = sync_channel::<AudioPacket>(AUDIO_QUEUE_DEPTH);
-    let audio = Audio { wanted: hello.wants_audio, mode: audio_mode, tx: atx, capture: Mutex::new(None) };
+    let audio = Audio { wanted: hello.wants_audio, mode: &AUDIO_SWITCH, tx: atx, capture: Mutex::new(None) };
+    let mut audio_seen = AUDIO_SWITCH.generation(); // applied just below: later switches come from the writer
     if hello.wants_audio {
         let m = audio.apply();
         send(&writer, h2c::AUDIO_STATE, &[&[m as u8]])?;
@@ -477,12 +509,12 @@ pub fn run(
             r
         });
         let au = sc.spawn(|| {
-            let r = audio_loop(arx, &writer, &alive, &udp);
+            let r = audio_loop(arx, &writer, &alive, &udp, hello.opus);
             alive.store(false, Ordering::SeqCst);
             r
         });
         let inp = sc.spawn(|| input_loop(&media, stream, &stats, &writer, &alive));
-        let res = writer_loop(&writer, rx, sink, stream, &stats, &alive, &params, hello.russian, &udp, wifi_kbps);
+        let res = writer_loop(&writer, rx, sink, stream, &stats, &alive, &params, hello.russian, &udp, wifi_kbps, &audio, &mut audio_seen);
         alive.store(false, Ordering::SeqCst);
         writer.lock().unwrap().conn.shutdown_conn();
         let rres = rd.join().unwrap_or_else(|_| bail!("reader thread panicked"));
@@ -619,8 +651,9 @@ fn nack(media: &Media, p: &[u8]) -> std::io::Result<()> {
 }
 
 /// Sends captured audio as it arrives; the format goes out first and whenever it changes.
-fn audio_loop(rx: Receiver<AudioPacket>, w: &Mutex<Tx>, alive: &AtomicBool, udp: &Mutex<Option<UdpTx>>) -> Result<()> {
+fn audio_loop(rx: Receiver<AudioPacket>, w: &Mutex<Tx>, alive: &AtomicBool, udp: &Mutex<Option<UdpTx>>, opus: bool) -> Result<()> {
     let mut format = (0u32, 0u8);
+    let mut enc: Option<crate::audio_codec::OpusEnc> = None; // None: PCM (an older client, or a rate Opus does not take)
     while alive.load(Ordering::SeqCst) {
         let pkt = match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(p) => p,
@@ -628,14 +661,23 @@ fn audio_loop(rx: Receiver<AudioPacket>, w: &Mutex<Tx>, alive: &AtomicBool, udp:
         };
         if (pkt.rate, pkt.channels) != format {
             format = (pkt.rate, pkt.channels);
-            send(w, h2c::AUDIO_CONFIG, &[&pkt.rate.to_be_bytes(), &[pkt.channels]])?;
+            enc = if opus { crate::audio_codec::OpusEnc::new(pkt.rate, pkt.channels) } else { None };
+            let codec = if enc.is_some() { crate::audio_codec::CODEC_OPUS } else { crate::audio_codec::CODEC_PCM };
+            eprintln!("audio out: {} Hz, {} ch, {}", pkt.rate, pkt.channels, if enc.is_some() { "Opus" } else { "PCM" });
+            send(w, h2c::AUDIO_CONFIG, &[&pkt.rate.to_be_bytes(), &[pkt.channels, codec]])?;
         }
-        let mut u = udp.lock().unwrap();
-        match u.as_mut() {
-            Some(u) => u.send_audio(&pkt.pcm)?,
-            None => {
-                drop(u);
-                send(w, h2c::AUDIO, &[&pkt.pcm])?;
+        let packets = match enc.as_mut() {
+            Some(e) => e.push(&pkt.pcm),
+            None => vec![pkt.pcm],
+        };
+        for p in packets {
+            let mut u = udp.lock().unwrap();
+            match u.as_mut() {
+                Some(u) => u.send_audio(&p)?,
+                None => {
+                    drop(u);
+                    send(w, h2c::AUDIO, &[&p])?;
+                }
             }
         }
     }
@@ -653,6 +695,8 @@ fn writer_loop(
     client_ru: bool,
     udp: &Mutex<Option<UdpTx>>,
     wifi_kbps: u32,
+    audio: &Audio,
+    audio_seen: &mut u64,
 ) -> Result<()> {
     let mut config: Option<(Vec<u8>, Vec<u8>)> = None; // latest SPS/PPS, prefixed to keyframes over UDP
     let mut udp_sock: Option<std::net::UdpSocket> = None; // paced sending happens outside the lock
@@ -683,6 +727,12 @@ fn writer_loop(
                 asleep = Some(a);
             }
             next_power = now + 100_000;
+        }
+        if AUDIO_SWITCH.changed(audio_seen) {
+            // switched on the iPad or in the computer's menu: apply here, tell the iPad what is in effect
+            let m = audio.apply();
+            eprintln!("audio mode: {m:?}");
+            send(w, h2c::AUDIO_STATE, &[&[m as u8]])?;
         }
         if now >= next_ping {
             send(
@@ -951,10 +1001,7 @@ fn reader_loop(
                 stream.key(hid, mods);
             }
             c2h::AUDIO_MODE if !p.is_empty() => {
-                audio.mode.store(AudioMode::from_u8(p[0]) as u8, Ordering::SeqCst);
-                let m = audio.apply();
-                eprintln!("audio mode: {m:?}");
-                send(w, h2c::AUDIO_STATE, &[&[m as u8]])?;
+                audio.mode.set(AudioMode::from_u8(p[0])); // the writer applies it and answers
             }
             _ => {}
         }
@@ -1125,6 +1172,19 @@ mod tests {
         assert_eq!(g.update(9_010_000, 9_005_000), Some(Silence::Ended));
         assert!(!g.silent());
         assert_eq!(g.update(9_020_000, 9_005_000), None);
+    }
+
+    #[test]
+    fn audio_switch_reports_each_change_once() {
+        let s = AudioSwitch::new(AudioMode::Computer);
+        let mut seen = s.generation();
+        assert!(!s.changed(&mut seen));
+        s.set(AudioMode::Ipad); // from the menu
+        assert_eq!(s.get(), AudioMode::Ipad);
+        assert!(s.changed(&mut seen));
+        assert!(!s.changed(&mut seen));
+        s.set(AudioMode::Ipad); // the iPad asks for what is already set: it still wants an answer
+        assert!(s.changed(&mut seen));
     }
 
     #[test]

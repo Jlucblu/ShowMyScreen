@@ -1,3 +1,4 @@
+mod audio_codec;
 mod conn;
 mod hub;
 mod input;
@@ -46,8 +47,9 @@ struct Args {
     /// Bitrate, kbit/s
     #[arg(long, default_value_t = 20000)]
     bitrate: u32,
-    /// Bitrate cap over Wi-Fi, kbit/s (more fills the iPad's radio and latency climbs)
-    #[arg(long, default_value_t = 12000)]
+    /// Bitrate cap over Wi-Fi, kbit/s (more fills the iPad's radio and latency climbs; 12000 was the cap
+    /// until 2026-12-15, 8000 leaves the 802.11n single-antenna radio air time for repairs and input)
+    #[arg(long, default_value_t = 8000)]
     wifi_bitrate: u32,
     /// Where system audio plays: the iPad (computer muted) or the computer; a three-finger tap on the iPad toggles it
     #[arg(long, value_enum, default_value = "ipad")]
@@ -143,14 +145,14 @@ fn run(args: Args) -> Result<()> {
     };
     let params = platform::StreamParams { width: ew & !1, height: eh & !1, fps: args.fps, bitrate_kbps: args.bitrate };
 
-    let audio_mode = std::sync::atomic::AtomicU8::new(args.audio as u8);
+    session::AUDIO_SWITCH.set(args.audio);
     // lives as long as the process; the menu asks it whether a device is paired
     let sec: &'static secure::Security = Box::leak(Box::new(secure::Security::load(args.name.clone(), args.pair)?));
     knock::set_security(sec);
     let hub = hub::Hub::new();
     let run_session = |c: Box<dyn Conn>, link: hub::Link| {
         let secure = link == hub::Link::Net;
-        session::run(c, &make_display, &params, &audio_mode, sec, secure, link, &hub, args.wifi_bitrate)
+        session::run(c, &make_display, &params, sec, secure, link, &hub, args.wifi_bitrate)
     };
 
     if let Some(addr) = args.target.strip_prefix("tcp:") {
