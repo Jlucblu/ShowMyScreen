@@ -3,6 +3,25 @@
 ## Done
 
 ### 2026-12-15
+- **Linux: NVENC on NVIDIA** — capture + encode 12–14 ms → 6.7 ms (p95 7.4–9 ms), measured with
+  `ipd-probe` over loopback at 60 fps. The Radeon 680M's VA-API encoder alone took ~9 ms a frame at
+  1664×1248; NVENC takes ~2.5 ms. The frame goes `glupload → glcolorconvert → glcolorscale` (OpenGL on
+  the NVIDIA card, where GNOME renders too) into `nvh264enc` (p1, ultra-low-latency, no B-frames).
+  Bitrate changes apply in place (no keyframe). Order: NVENC, VA-API, x264; `IPD_ENCODER=nv|va|x264`
+  overrides; if NVENC fails the host switches to VA-API for the rest of its run. To check on the iPad.
+- **Safety net for reconnects** (host on macOS and Linux; Windows: stub): when a Wi-Fi session ends without
+  the iPad leaving for another computer and the iPad does not come back by itself, the host knocks on it.
+  It knocks only on an iPad that has announced `auto=1` (free, not disconnected by its user, not
+  connecting to a computer the user picked) for 8 s in a row — an iPad that just came back (unlocked,
+  app reopened) returns by itself first — at most every 15 s, for up to 10 minutes; it stops when the
+  iPad declines or shows another computer. iPads are found through `platform::find_ipads`: macOS uses
+  the system's Bonjour (dns_sd), Linux mdns-sd. Tested on the Mac: Wi-Fi off and on, lock and unlock —
+  the iPad came back by itself every time and the host did not knock (the knock itself not seen yet).
+- **WindowServer crash on reconnect** (macOS 26, 2026-12-15 03:15): the iPad returned right as its kept
+  display expired, the host created a new display while macOS was still restoring the configuration,
+  and WindowServer hit an assert creating a menu-bar surface (the same assert as 2026-12-12 16:48). A new
+  virtual display now waits until 3 s have passed since the last one was removed. The iPad also started
+  two automatic returns at once (its retry timer and Bonjour each started one); now one at a time.
 - **The iPad sleeps with the computer** (macOS): when the Mac's screens sleep (idle, Sleep) or the Mac goes
   to sleep, the host sends SLEEP; the iPad goes black at minimum brightness and may auto-lock. The first
   touch wakes the Mac's screens (WAKE → `IOPMAssertionDeclareUserActivity`) instead of clicking; waking the
@@ -166,9 +185,7 @@
 
 1. ~~**"Switch / Charge only"**~~ tested 2026-12-15 (Mac + Linux).
 2. ~~**Host-initiated connection and switching**~~ done 2026-12-15 (knock, question on the iPad, "Show on
-   iPad" in the Mac menu). Left: a safety net for reconnects — a host with no session knocks on the last
-   iPad by itself (seen 2026-12-15: an iPad that missed its automatic return was brought back this way);
-   needs the client to refuse knocks after the user tapped "Disconnect".
+   iPad" in the Mac menu). Safety net for reconnects done (macOS, Linux; Windows to do).
 3. ~~**Low-latency Wi-Fi transport.**~~ done 2026-12-12 (UDP). Still possible: UDP with FEC and NACK, late frames dropped instead of retransmitted,
    intra-refresh instead of large keyframes. TCP turns a 1–2 s Wi-Fi blip into a multi-second stall.
 4. ~~**On-screen keyboard**~~ done 2026-12-12.
@@ -178,9 +195,9 @@
 7. ~~**Linux host**~~ done 2026-12-15 for GNOME on Wayland. Other compositors (KDE, wlroots) would need
    their own virtual-output and input paths.
 
-8. **Linux capture latency.** Capture + encode takes 12–13 ms (USB total ~15 ms vs 3–9 ms on the Mac): the
-   frame is copied through the CPU (PipeWire SHM → our buffer → GStreamer) and scaled from 2560×1920. Could
-   take DMA-BUF frames from PipeWire straight into VA-API and draw the cursor on the GPU.
+8. **Linux capture latency.** ~~12–13 ms~~ 6.7 ms with NVENC (2026-12-15). Left: the frame is still copied
+   through the CPU (PipeWire SHM → our buffer → OpenGL); DMA-BUF frames from PipeWire imported into OpenGL,
+   with the cursor drawn there, would save the copies (~3 ms). Laptops without NVIDIA still use VA-API.
 
 ## Known issues
 - Frozen picture after the Mac's screens slept (idle dimming): ScreenCaptureKit stops with "no displays
@@ -189,7 +206,8 @@
 - 2026-12-12 16:48: WindowServer crashed (assert creating a menu-bar IOSurface) right after the host
   re-set the HiDPI mode on a virtual display that briefly reported 1×1 during a reconnect. The mode
   watchdog now ignores tiny transient sizes, acts only on a wrong mode that lasts 2 s, at most every 5 s,
-  and the remembered mode must hold 300 ms before it is trusted. Watch for a recurrence.
+  and the remembered mode must hold 300 ms before it is trusted. Watch for a recurrence. The same assert
+  hit again on 2026-12-15 when a display was created right after one was removed (see Done).
 - The iPad 4's Wi-Fi drops out for several seconds at a time (seen: 7 s with almost nothing received).
   Wi-Fi sessions now survive 15 s of silence and the iPad resyncs video by itself afterwards.
   Cause found for one case: Bluetooth headphones on the iPad share the 2.4 GHz radio with Wi-Fi; under

@@ -33,6 +33,8 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     BOOL _audioModeKnown;
     UIControl *_sleepView;  // covers everything while the computer's screens sleep
     BOOL _dark;
+    NSDate *_lastAutoConnect; // when an automatic return last went out (timer and Bonjour both start one)
+    BOOL _userConnecting;   // connecting to a computer the user picked: no safety-net knocks meanwhile
     NSUInteger _darkEpoch;  // counts dark spells, so a timer from an earlier one does nothing
     CGFloat _savedBrightness;
 }
@@ -111,7 +113,8 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
 }
 
 // TXT record for computers that list iPads: id = this iPad's key prefix (paired or not), at / atn = the
-// computer shown now (its id and name), absent when free.
+// computer shown now (its id and name), absent when free; auto=1 when free and not disconnected by the
+// user: the last computer may then knock by itself if the automatic return did not bring it back.
 - (void)updateAdvert {
     if (!_advert) return;
     uint8_t sk[32], pk[32];
@@ -124,6 +127,8 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     if (at) {
         t[@"at"] = [at dataUsingEncoding:NSUTF8StringEncoding];
         t[@"atn"] = [(_picker.connectedName ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+    } else if (!_userDisconnected && !_userConnecting) {
+        t[@"auto"] = [@"1" dataUsingEncoding:NSUTF8StringEncoding];
     }
     [_advert setTXTRecordData:[NSNetService dataFromTXTRecordDictionary:t]];
 }
@@ -189,6 +194,7 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     [NSUserDefaults.standardUserDefaults setObject:host forKey:kLastHostKey];
     _picker.connectedName = host;
     _userDisconnected = NO;
+    _userConnecting = NO;
     [self updateAdvert];
 }
 
@@ -245,7 +251,9 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
         _autoPending = YES;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             self->_autoPending = NO;
+            if (self->_lastAutoConnect && -self->_lastAutoConnect.timeIntervalSinceNow < 5) return; // one at a time
             if (!self->_client.connected && !self->_userDisconnected) {
+                self->_lastAutoConnect = [NSDate date];
                 [self->_client log:[NSString stringWithFormat:@"automatic return to %@", name]];
                 [self->_client connectToHost:host port:port byUser:NO];
             }
@@ -253,6 +261,8 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
         return;
     }
     _userDisconnected = NO;
+    _userConnecting = YES;
+    [self updateAdvert];
     [NSUserDefaults.standardUserDefaults setObject:name forKey:kLastHostKey];
     _picker.message = [NSString stringWithFormat:NSLocalizedString(@"Connecting to %@…", nil), name];
     [_client connectToHost:host port:port byUser:YES];
@@ -261,11 +271,14 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
 - (void)disconnect {
     // stay disconnected: no automatic return until the user picks a computer or plugs in a cable
     _userDisconnected = YES;
+    [self updateAdvert];
     _picker.autoConnectName = nil;
     [_client disconnect];
 }
 
 - (void)ipdClientConnectFailed:(NSString *)reason {
+    _userConnecting = NO;
+    [self updateAdvert];
     _picker.message = reason;
     [self showPicker];
 }
