@@ -7,17 +7,30 @@ use crate::hub::{Hub, Link};
 use crate::secure::{Rx, Security, Tx};
 use crate::udp::{self, UdpTx};
 
-/// The iPad answered "charge only" to this computer's USB connection.
+/// The iPad answered "charge only" to this computer's USB connection, or declined a knock over Wi-Fi.
 #[derive(Debug)]
 pub struct Declined;
 
 impl std::fmt::Display for Declined {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the iPad chose charge only")
+        f.write_str("the iPad stays with its current session")
     }
 }
 
 impl std::error::Error for Declined {}
+
+/// The iPad left this session for another computer (picked by its user): over the cable, leave it alone
+/// until it is plugged in again.
+#[derive(Debug)]
+pub struct Left;
+
+impl std::fmt::Display for Left {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the iPad switched to another computer")
+    }
+}
+
+impl std::error::Error for Left {}
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -238,7 +251,13 @@ pub fn run(
         reader.set_read_timeout_conn(Some(Duration::from_secs(15)))?;
         eprintln!("link: encrypted, device '{name}'");
         let mut rx = Rx { conn: reader, cipher: Some(rxc) };
+        // the iPad may be showing another computer and ask its user first (up to 30 s)
+        rx.conn.set_read_timeout_conn(Some(Duration::from_secs(60)))?;
         let (ty, payload) = rx.recv()?;
+        rx.conn.set_read_timeout_conn(Some(Duration::from_secs(15)))?;
+        if ty == c2h::BUSY {
+            return Err(Declined.into());
+        }
         (rx, Tx { conn: writer, cipher: Some(txc) }, ty, payload)
     } else {
         if require_secure {
@@ -276,7 +295,27 @@ pub fn run(
     };
     eprintln!("session ready to stream after {} ms (handshake + HELLO)", t0.elapsed().as_millis());
     crate::platform::set_status(crate::platform::Status::Connected(&device, if link == Link::Usb { "USB" } else { "Wi-Fi" }));
-    let pipe = hub.take_pipeline(&params, make_display)?;
+    // GNOME refuses new screencast sessions while the screen is locked: keep the link, let the iPad go
+    // dark (SLEEP) and try again every second until the screen is unlocked or the iPad goes away
+    let mut waiting = false;
+    let pipe = loop {
+        match hub.take_pipeline(&params, make_display) {
+            Ok(p) => break p,
+            Err(e) if crate::platform::display_retry_later(&e) => {
+                if !waiting {
+                    waiting = true;
+                    eprintln!("{} screen locked: waiting for it to be unlocked (the iPad stays dark)", wall_clock());
+                    send(&writer, h2c::SLEEP, &[&[1]])?;
+                }
+                send(&writer, h2c::PING, &[&now_us().to_be_bytes()])?; // a gone iPad ends the wait
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    if waiting {
+        eprintln!("{} screen unlocked: starting the stream", wall_clock());
+    }
     let (tx, rx) = sync_channel(QUEUE_DEPTH);
     pipe.sink.attach(tx);
     pipe.stream.request_keyframe(); // a reused pipeline re-sends its last image as a keyframe
@@ -294,10 +333,11 @@ pub fn run(
     let udp: Mutex<Option<UdpTx>> = Mutex::new(None);
     let media = Media { udp: &udp, key: udp_key, peer: peer_addr };
     let alive = AtomicBool::new(true);
+    let left = AtomicBool::new(false);
     let stats = Mutex::new(Stats { link: if link == Link::Usb { "USB" } else { "Wi-Fi" }, ..Default::default() });
     let res = std::thread::scope(|sc| {
         let rd = sc.spawn(|| {
-            let r = reader_loop(&mut link_rx, stream, &stats, &audio, &writer, &media);
+            let r = reader_loop(&mut link_rx, stream, &stats, &audio, &writer, &media, &left);
             alive.store(false, Ordering::SeqCst);
             r
         });
@@ -315,6 +355,9 @@ pub fn run(
     });
     *audio.capture.lock().unwrap() = None; // stop audio first: it unmutes the computer
     hub.return_pipeline(pipe); // kept briefly so a reconnect is quick
+    if left.load(Ordering::SeqCst) {
+        return Err(Left.into());
+    }
     res
 }
 
@@ -394,8 +437,22 @@ fn writer_loop(
     let mut rate = if wifi { RateControl::for_wifi(p.bitrate_kbps.min(wifi_kbps)) } else { RateControl::new(p.bitrate_kbps) };
     stream.set_bitrate(rate.cur); // Wi-Fi starts at its own cap (the pipeline may come from a USB session)
 
+    let mut asleep: Option<bool> = None; // what the client was last told
+    let mut next_power = 0u64;
     while alive.load(Ordering::SeqCst) {
         let now = now_us();
+        if now >= next_power {
+            // the computer's screens went to sleep (or woke): the iPad goes dark with them
+            let a = crate::platform::screens_asleep();
+            if asleep != Some(a) {
+                if asleep.is_some() || a {
+                    eprintln!("{} screens {}", wall_clock(), if a { "asleep: telling the iPad" } else { "awake" });
+                }
+                send(w, h2c::SLEEP, &[&[a as u8]])?;
+                asleep = Some(a);
+            }
+            next_power = now + 100_000;
+        }
         if now >= next_ping {
             send(
                     w, h2c::PING, &[&now.to_be_bytes()])?;
@@ -514,6 +571,7 @@ fn reader_loop(
     audio: &Audio,
     w: &Mutex<Tx>,
     media: &Media,
+    left: &AtomicBool,
 ) -> Result<()> {
     loop {
         let (ty, p) = r.recv()?;
@@ -590,6 +648,14 @@ fn reader_loop(
                 if let Some(u) = media.udp.lock().unwrap().as_mut() {
                     u.resend(frame, &idx)?;
                 }
+            }
+            c2h::LEAVING => {
+                eprintln!("iPad: switching to another computer");
+                left.store(true, Ordering::SeqCst);
+            }
+            c2h::WAKE => {
+                eprintln!("{} iPad touched: waking the screens", wall_clock());
+                crate::platform::wake_screens();
             }
             c2h::LOG => eprintln!("iPad: {}", String::from_utf8_lossy(&p)),
             c2h::KEY_TEXT => {

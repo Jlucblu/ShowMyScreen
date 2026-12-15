@@ -5,6 +5,7 @@ use crate::platform::{Display, Sink, Stream, StreamParams};
 use std::sync::Arc;
 use anyhow::{bail, Result};
 use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long the capture pipeline (virtual display, capture, encoder) outlives a session: reconnecting,
@@ -38,6 +39,10 @@ pub struct Hub {
     active: Mutex<Option<Active>>,
     /// the pipeline of the last session, kept for a short while
     spare: Mutex<Option<(Pipeline, Instant)>>,
+    /// set when an iPad starts a session over the network: the cable watcher forgets the cables it was
+    /// told to leave alone (Charge only, or the iPad left for another computer) — the user has picked
+    /// this computer again, and the cable beats Wi-Fi
+    pub cable_recheck: AtomicBool,
 }
 
 /// Held for the lifetime of a session; dropping it frees the display for the next one.
@@ -55,7 +60,7 @@ impl Drop for Holding<'_> {
 
 impl Hub {
     pub fn new() -> Self {
-        Hub { display: Mutex::new(()), active: Mutex::new(None), spare: Mutex::new(None) }
+        Hub { display: Mutex::new(()), active: Mutex::new(None), spare: Mutex::new(None), cable_recheck: AtomicBool::new(false) }
     }
 
     /// The kept pipeline if its parameters match, otherwise a new one (reusing the display if any).
@@ -97,12 +102,26 @@ impl Hub {
     }
 
     /// Removes the kept display once it has waited long enough; call periodically.
+    /// While the lid is closed the display stays: the iPad may be the computer's only screen, and
+    /// removing it would put a laptop in clamshell mode to sleep (no way back without opening the lid).
     pub fn expire_display(&self) {
+        static HELD_FOR_LID: AtomicBool = AtomicBool::new(false);
         let mut spare = self.spare.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.as_ref().is_some_and(|(p, since)| since.elapsed() >= DISPLAY_LINGER || !p.stream.alive()) {
+        let Some((p, since)) = spare.as_ref() else { return };
+        let due = since.elapsed() >= DISPLAY_LINGER;
+        let lid = due && p.stream.alive() && crate::platform::lid_closed();
+        if HELD_FOR_LID.swap(lid, Ordering::SeqCst) != lid {
+            eprintln!("{}", if lid { "lid closed: keeping the virtual display" } else { "lid open" });
+        }
+        if (due && !lid) || !p.stream.alive() {
             *spare = None; // stops capture, removes the display; windows move back to the other screens
             eprintln!("virtual display removed");
         }
+    }
+
+    /// Whether a session is running.
+    pub fn busy(&self) -> bool {
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// Claims the display. A USB session ends a running Wi-Fi one, and a device reconnecting
@@ -127,6 +146,9 @@ impl Hub {
         }
         let guard = self.display.lock().unwrap_or_else(|e| e.into_inner());
         *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(Active { link, peer, cancel });
+        if link == Link::Net {
+            self.cable_recheck.store(true, Ordering::SeqCst);
+        }
         Ok(Holding { hub: self, _display: guard })
     }
 }

@@ -3,6 +3,41 @@
 ## Done
 
 ### 2026-12-15
+- **The iPad sleeps with the computer** (macOS): when the Mac's screens sleep (idle, Sleep) or the Mac goes
+  to sleep, the host sends SLEEP; the iPad goes black at minimum brightness and may auto-lock. The first
+  touch wakes the Mac's screens (WAKE → `IOPMAssertionDeclareUserActivity`) instead of clicking; waking the
+  Mac from its own keyboard lights the iPad up. The lock-screen password can be typed from the iPad.
+  Tested over USB and Wi-Fi. Fixed after the first test: a fallback timer from an earlier dark spell lit
+  the iPad up during the next one (frozen picture over Wi-Fi). Other platforms: no-op stubs for now.
+- **"Show on iPad" in the Mac menu:** iPads found over Bonjour (`_ipad-display._tcp`) with their state from
+  the iPad's TXT record — connected to this Mac / connected to “…” / free, and “new” when not paired. A click
+  knocks on that iPad (the iPad asks if it shows another computer); the menu shows “Knocking on…”, “… stayed
+  with another computer” or “… did not answer”. The iPad now announces its key id and the computer it is
+  connected to (`id`, `at`, `atn`) and updates them on every connect and disconnect.
+- **The cable no longer pulls the iPad back:** when the user moves the iPad to another computer (picked in its
+  menu or a knock accepted), it sends LEAVING to the old host; a host on the cable then leaves it alone until
+  the cable is plugged in again (as after “Charge only”). The cable question comes only on a new connection.
+  Picking this computer again on the iPad (or a knock from it) makes the host try the cable again, so the
+  session moves from Wi-Fi back to the cable (before, it stayed on Wi-Fi with the cable plugged in).
+- **Switching on a knock:** a computer that connects to the iPad over Wi-Fi while it shows another one
+  gets a question on the iPad (“… wants to show its screen here” — Switch / Stay, 30 s, then stays).
+  Staying answers BUSY and the knocking host stops (it used to retry every second). An
+  automatic return or the same computer never replaces a session. Host side: `--target tcp:<ipad>:47800`.
+- **Lid closed (iPad as the only screen):** while the lid is closed the host keeps the virtual display
+  even when the iPad disconnects or locks; removing it would put the Mac to sleep. Tested: lock the iPad,
+  unlock, the picture returns and the Mac stays awake.
+- **Linux: sleep with the computer, wake from the iPad.** The host reports blanked screens (Mutter
+  `PowerSaveMode`, the screen shield) and a suspend (logind) as SLEEP; WAKE lifts the blank like a key press;
+  the lid state comes from logind. Tested: the iPad went dark with the laptop and a touch woke its screens.
+- **Linux: a locked screen no longer ends sessions in a loop.** GNOME refuses new screencast sessions while
+  locked ("Session creation inhibited"); the session now keeps the link, tells the iPad to go dark and
+  retries every second until the screen is unlocked. When GNOME closes the session on lock, the host
+  first tells the iPad to go dark, then ends it (the iPad used to flash its picker). Tested over USB and
+  Wi-Fi: the iPad goes dark at once and the picture returns after unlocking.
+- **One host per user session** (lock file in `$XDG_RUNTIME_DIR`). Two hosts at once meant two virtual
+  displays: on a laptop whose panel runs on NVIDIA, a second 2560×1920 display appearing while the first
+  went away ran out of video memory and crashed GNOME Shell (seen once, with a test host knocking beside
+  the main one).
 - **Linux host (GNOME on Wayland)** — `host/src/platform/linux.rs`, no root, no portal dialogs:
   - virtual monitor through Mutter's own D-Bus API (`ScreenCast.RecordVirtual`, a real monitor of the
     desktop), input through `RemoteDesktop` (absolute pointer, buttons, scroll, keycodes and keysyms);
@@ -129,13 +164,11 @@
 
 ## Next (agreed order)
 
-1. **"Switch / Charge only"** prompt when another computer is plugged in during a session — written,
-   not yet tested (needs a second computer with the host).
-2. **Host-initiated connection and switching.** A computer can "knock" over Wi-Fi; the iPad asks before
-   switching from another computer. Also a safety net for reconnects: a host with no session knocks on the
-   last iPad (seen 2026-12-15: an iPad that missed its automatic return was brought back this way). Needs
-   the client to refuse knocks after the user tapped "Disconnect".
-   *Check on the Mac first:* the client changes of 2026-12-15 (Connected label, return after background).
+1. ~~**"Switch / Charge only"**~~ tested 2026-12-15 (Mac + Linux).
+2. ~~**Host-initiated connection and switching**~~ done 2026-12-15 (knock, question on the iPad, "Show on
+   iPad" in the Mac menu). Left: a safety net for reconnects — a host with no session knocks on the last
+   iPad by itself (seen 2026-12-15: an iPad that missed its automatic return was brought back this way);
+   needs the client to refuse knocks after the user tapped "Disconnect".
 3. ~~**Low-latency Wi-Fi transport.**~~ done 2026-12-12 (UDP). Still possible: UDP with FEC and NACK, late frames dropped instead of retransmitted,
    intra-refresh instead of large keyframes. TCP turns a 1–2 s Wi-Fi blip into a multi-second stall.
 4. ~~**On-screen keyboard**~~ done 2026-12-12.
@@ -144,6 +177,10 @@
    WASAPI loopback). Required.
 7. ~~**Linux host**~~ done 2026-12-15 for GNOME on Wayland. Other compositors (KDE, wlroots) would need
    their own virtual-output and input paths.
+
+8. **Linux capture latency.** Capture + encode takes 12–13 ms (USB total ~15 ms vs 3–9 ms on the Mac): the
+   frame is copied through the CPU (PipeWire SHM → our buffer → GStreamer) and scaled from 2560×1920. Could
+   take DMA-BUF frames from PipeWire straight into VA-API and draw the cursor on the GPU.
 
 ## Known issues
 - Frozen picture after the Mac's screens slept (idle dimming): ScreenCaptureKit stops with "no displays

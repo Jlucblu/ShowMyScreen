@@ -120,6 +120,12 @@ pub enum Status<'a> {
     Waiting,
     Connected(&'a str, &'a str),
     Error(&'a str),
+    /// knocking on this iPad (from the menu)
+    Knocking(&'a str),
+    /// the iPad stayed with its current computer
+    Declined(&'a str),
+    /// the iPad could not be reached
+    Unreachable(&'a str),
 }
 
 static GUI: AtomicBool = AtomicBool::new(false);
@@ -137,6 +143,36 @@ pub fn gui() -> bool {
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{advertise, ask_pairing, create_display, is_app_bundle, now_us, run_app, run_main_loop, set_status, start_app_mode, start_audio};
+
+// Power: whether the computer's screens sleep, waking them, the lid. Platforms without support keep
+// the defaults (screens always awake, lid open), so the iPad simply never goes dark with them.
+#[cfg(target_os = "macos")]
+pub use macos::{lid_closed, screens_asleep, wake_screens, watch_power};
+#[cfg(target_os = "linux")]
+pub use linux::{lid_closed, screens_asleep, wake_screens, watch_power};
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub use power_default::*;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+mod power_default {
+    /// starts tracking sleep and wake (call once at startup)
+    pub fn watch_power() {}
+    /// true while the screens (or the whole computer) are going to sleep or asleep
+    pub fn screens_asleep() -> bool {
+        false
+    }
+    /// wakes the screens, like a key press on the computer
+    pub fn wake_screens() {}
+    /// true while a laptop's lid is closed
+    pub fn lid_closed() -> bool {
+        false
+    }
+}
+
+/// The display cannot be created right now but can be later (Linux: GNOME inhibits screencast sessions
+/// while the screen is locked); the session waits instead of ending.
+pub fn display_retry_later(e: &anyhow::Error) -> bool {
+    cfg!(target_os = "linux") && format!("{e:#}").contains("inhibited")
+}
 
 #[cfg(not(target_os = "macos"))]
 mod mdns;

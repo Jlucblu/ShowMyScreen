@@ -9,6 +9,10 @@ type FrameCb = extern "C" fn(*mut c_void, *const u8, usize, u64, i32);
 type AudioCb = extern "C" fn(*mut c_void, *const i16, usize, u32, u32);
 
 extern "C" {
+    fn ipd_mac_watch_power();
+    fn ipd_mac_screens_asleep() -> i32;
+    fn ipd_mac_wake_screens();
+    fn ipd_mac_lid_closed() -> i32;
     fn ipd_mac_now_us() -> u64;
     fn ipd_mac_run_main_loop();
     fn ipd_mac_display_create(w: u32, h: u32, hidpi: i32, refresh: u32, info: *mut c_char, info_len: usize) -> u32;
@@ -67,6 +71,22 @@ pub fn run_app() -> ! {
 }
 
 /// Menu-bar status: Connected(device, link), Waiting or Error(message). No-op outside app mode.
+pub fn watch_power() {
+    unsafe { ipd_mac_watch_power() }
+}
+
+pub fn screens_asleep() -> bool {
+    unsafe { ipd_mac_screens_asleep() != 0 }
+}
+
+pub fn wake_screens() {
+    unsafe { ipd_mac_wake_screens() }
+}
+
+pub fn lid_closed() -> bool {
+    unsafe { ipd_mac_lid_closed() != 0 }
+}
+
 pub fn set_status(s: super::Status) {
     if !super::gui() {
         return;
@@ -75,6 +95,9 @@ pub fn set_status(s: super::Status) {
         super::Status::Waiting => (0, String::new(), String::new()),
         super::Status::Connected(d, l) => (1, d.to_string(), l.to_string()),
         super::Status::Error(m) => (2, m.to_string(), String::new()),
+        super::Status::Knocking(d) => (3, d.to_string(), String::new()),
+        super::Status::Declined(d) => (4, d.to_string(), String::new()),
+        super::Status::Unreachable(d) => (5, d.to_string(), String::new()),
     };
     let (a, b) = (c(&a), c(&b));
     unsafe { ipd_mac_set_status(state, a.as_ptr(), b.as_ptr()) };
@@ -311,4 +334,36 @@ fn mac_keycode(hid: u16) -> Option<u16> {
         0x52 => 126, // Up
         _ => return None,
     })
+}
+
+// ---------- called from the menu (macos_app.m) ----------
+
+fn from_c(p: *const c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+/// "Show on iPad" was picked: connect to that iPad.
+#[no_mangle]
+pub extern "C" fn ipd_rust_knock(addr: *const c_char, port: u16, name: *const c_char) {
+    crate::knock::request(crate::knock::Knock { addr: from_c(addr), port, name: from_c(name) });
+}
+
+/// 1 if a device announcing this id is paired with this computer.
+#[no_mangle]
+pub extern "C" fn ipd_rust_is_paired(id: *const c_char) -> i32 {
+    crate::knock::is_paired(&from_c(id)) as i32
+}
+
+/// This computer's Bonjour id into buf (NUL-terminated).
+#[no_mangle]
+pub extern "C" fn ipd_rust_my_id(buf: *mut c_char, len: usize) {
+    let id = crate::knock::my_id();
+    let n = id.len().min(len.saturating_sub(1));
+    unsafe {
+        std::ptr::copy_nonoverlapping(id.as_ptr() as *const c_char, buf, n);
+        *buf.add(n) = 0;
+    }
 }

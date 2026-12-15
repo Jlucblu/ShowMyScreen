@@ -1,5 +1,6 @@
 mod conn;
 mod hub;
+mod knock;
 mod platform;
 mod protocol;
 mod secure;
@@ -99,7 +100,22 @@ fn main() -> Result<()> {
     platform::run_main_loop()
 }
 
+/// Holds an exclusive lock on a file in the runtime directory for as long as the host runs.
+fn single_instance() -> Result<std::fs::File> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let path = dir.join("ipd-host.lock");
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("cannot open {}", path.display()))?;
+    if f.try_lock().is_err() {
+        bail!("another ipd-host is already running in this session ({} is locked)", path.display());
+    }
+    Ok(f)
+}
+
 fn run(args: Args) -> Result<()> {
+    // One host per user session: two hosts mean two virtual displays at once, and on Linux a second
+    // one appearing while the first goes away crashed GNOME Shell (out of video memory on NVIDIA).
+    let _single = single_instance()?;
+    platform::watch_power();
     // The virtual display exists only while a client is connected and accepted.
     let display_opts = platform::DisplayOptions {
         width: args.display.0,
@@ -126,11 +142,13 @@ fn run(args: Args) -> Result<()> {
     let params = platform::StreamParams { width: ew & !1, height: eh & !1, fps: args.fps, bitrate_kbps: args.bitrate };
 
     let audio_mode = std::sync::atomic::AtomicU8::new(args.audio as u8);
-    let sec = secure::Security::load(args.name.clone(), args.pair)?;
+    // lives as long as the process; the menu asks it whether a device is paired
+    let sec: &'static secure::Security = Box::leak(Box::new(secure::Security::load(args.name.clone(), args.pair)?));
+    knock::set_security(sec);
     let hub = hub::Hub::new();
     let run_session = |c: Box<dyn Conn>, link: hub::Link| {
         let secure = link == hub::Link::Net;
-        session::run(c, &make_display, &params, &audio_mode, &sec, secure, link, &hub, args.wifi_bitrate)
+        session::run(c, &make_display, &params, &audio_mode, sec, secure, link, &hub, args.wifi_bitrate)
     };
 
     if let Some(addr) = args.target.strip_prefix("tcp:") {
@@ -141,8 +159,15 @@ fn run(args: Args) -> Result<()> {
                 Ok(c) => {
                     last_err.clear();
                     eprintln!("client connected");
-                    if let Err(e) = run_session(Box::new(c), hub::Link::Net) {
-                        eprintln!("session ended: {e:#}");
+                    match run_session(Box::new(c), hub::Link::Net) {
+                        Err(e) if e.downcast_ref::<session::Declined>().is_some() => {
+                            // the iPad stays with its current computer (answered, or nobody did): a refusal
+                            // is final, knocking on would only ask the user again and again
+                            eprintln!("the iPad declined: it stays with its current computer — not knocking again");
+                            return Ok(());
+                        }
+                        Err(e) => eprintln!("session ended: {e:#}"),
+                        Ok(()) => {}
                     }
                 }
                 Err(e) => log_once(&mut last_err, format!("waiting for client: {e:#}")),
@@ -158,9 +183,12 @@ fn run(args: Args) -> Result<()> {
         if args.target == "auto" {
             let listener = std::net::TcpListener::bind(("0.0.0.0", args.listen))
                 .with_context(|| format!("cannot listen on port {}", args.listen))?;
-            advertise(&sec, args.listen);
+            advertise(sec, args.listen);
             eprintln!("listening for iPads over Wi-Fi on port {} as '{}'", args.listen, sec.name);
             let run_session = &run_session;
+            let knocks = knock::channel();
+            let hub_ref = &hub;
+            sc.spawn(move || knock::serve(knocks, hub_ref, run_session));
             sc.spawn(move || {
                 for c in listener.incoming().flatten() {
                     let peer = c.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
@@ -201,6 +229,10 @@ fn usb_watch(args: &Args, hub: &hub::Hub, run_session: &dyn Fn(Box<dyn Conn>, hu
                     .filter(|d| args.udid.as_deref().map_or(true, |u| d.serial.eq_ignore_ascii_case(u)))
                     .collect();
                 declined.retain(|id| usb.iter().any(|d| d.id == *id));
+                if hub.cable_recheck.swap(false, std::sync::atomic::Ordering::SeqCst) && !declined.is_empty() {
+                    eprintln!("an iPad picked this computer over Wi-Fi: trying the cable again");
+                    declined.clear();
+                }
                 if let Some(d) = usb.iter().find(|d| !declined.contains(&d.id)) {
                     match usbmux::connect_id(d.id, args.port) {
                         Ok(c) => {
@@ -209,6 +241,10 @@ fn usb_watch(args: &Args, hub: &hub::Hub, run_session: &dyn Fn(Box<dyn Conn>, hu
                             match run_session(c, hub::Link::Usb) {
                                 Err(e) if e.downcast_ref::<session::Declined>().is_some() => {
                                     eprintln!("the iPad chose charge only — leaving it alone until the cable is plugged in again");
+                                    declined.insert(d.id);
+                                }
+                                Err(e) if e.downcast_ref::<session::Left>().is_some() => {
+                                    eprintln!("the iPad switched to another computer — leaving it alone until the cable is plugged in again");
                                     declined.insert(d.id);
                                 }
                                 Err(e) => eprintln!("USB session ended: {e:#}"),
@@ -230,7 +266,7 @@ fn usb_watch(args: &Args, hub: &hub::Hub, run_session: &dyn Fn(Box<dyn Conn>, hu
 
 /// Announces this computer on the local network (_ipd-host._tcp) so iPads can list it.
 fn advertise(sec: &secure::Security, port: u16) {
-    let id: String = sec.public_key()[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let id = sec.id();
     if let Err(e) = platform::advertise(&sec.name, "_ipd-host._tcp", port, &[("id", &id), ("v", "2")]) {
         eprintln!("Bonjour unavailable: {e:#}");
     }

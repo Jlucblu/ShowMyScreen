@@ -3,6 +3,7 @@
 #import "IPDTouchMouse.h"
 #import "IPDHostPicker.h"
 #import "IPDKeyboard.h"
+#import "IPDSecure.h"
 
 static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the last Wi-Fi computer
 
@@ -30,6 +31,10 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     UILabel *_toast;
     uint8_t _audioMode;
     BOOL _audioModeKnown;
+    UIControl *_sleepView;  // covers everything while the computer's screens sleep
+    BOOL _dark;
+    NSUInteger _darkEpoch;  // counts dark spells, so a timer from an earlier one does nothing
+    CGFloat _savedBrightness;
 }
 
 - (void)loadView {
@@ -102,9 +107,29 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     [_advert stop];
     _advert = [[NSNetService alloc] initWithDomain:@"local." type:@"_ipad-display._tcp." name:UIDevice.currentDevice.name port:IPD_DEFAULT_PORT];
     [_advert publish];
+    [self updateAdvert];
+}
+
+// TXT record for computers that list iPads: id = this iPad's key prefix (paired or not), at / atn = the
+// computer shown now (its id and name), absent when free.
+- (void)updateAdvert {
+    if (!_advert) return;
+    uint8_t sk[32], pk[32];
+    [IPDSecure.shared copySecretKey:sk publicKey:pk];
+    ipd_wipe(sk, 32);
+    NSMutableString *myId = [NSMutableString string];
+    for (int i = 0; i < 8; i++) [myId appendFormat:@"%02x", pk[i]];
+    NSMutableDictionary *t = [NSMutableDictionary dictionaryWithObject:[myId dataUsingEncoding:NSUTF8StringEncoding] forKey:@"id"];
+    NSString *at = _client.sessionHostId;
+    if (at) {
+        t[@"at"] = [at dataUsingEncoding:NSUTF8StringEncoding];
+        t[@"atn"] = [(_picker.connectedName ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    [_advert setTXTRecordData:[NSNetService dataFromTXTRecordDictionary:t]];
 }
 
 - (void)didEnterBackground {
+    [self leaveDark]; // gives the brightness back; the computer says again whether it sleeps on reconnect
     [_picker stopBrowsing];
     [_advert stop];
 }
@@ -164,6 +189,53 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     [NSUserDefaults.standardUserDefaults setObject:host forKey:kLastHostKey];
     _picker.connectedName = host;
     _userDisconnected = NO;
+    [self updateAdvert];
+}
+
+#pragma mark - sleeping with the computer
+
+// The computer's screens went to sleep: go dark too and let the iPad lock itself after its auto-lock
+// time. The first touch only wakes the computer (it is not a click).
+- (void)ipdClientHostAsleep:(BOOL)asleep {
+    if (asleep) [self goDark];
+    else [self leaveDark];
+}
+
+- (void)goDark {
+    if (_dark) return;
+    _dark = YES;
+    _darkEpoch++;
+    if (!_sleepView) {
+        _sleepView = [UIControl new];
+        _sleepView.backgroundColor = UIColor.blackColor;
+        _sleepView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [_sleepView addTarget:self action:@selector(sleepTouched) forControlEvents:UIControlEventTouchDown];
+    }
+    UIView *top = self.view.window ?: self.view; // the window: the picture may be shifted for the keyboard
+    _sleepView.frame = top.bounds;
+    [top addSubview:_sleepView];
+    _savedBrightness = UIScreen.mainScreen.brightness;
+    UIScreen.mainScreen.brightness = 0;
+    UIApplication.sharedApplication.idleTimerDisabled = NO;
+    [_client log:@"computer asleep: screen dark"];
+}
+
+- (void)leaveDark {
+    if (!_dark) return;
+    _dark = NO;
+    [_sleepView removeFromSuperview];
+    UIScreen.mainScreen.brightness = _savedBrightness;
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
+}
+
+- (void)sleepTouched {
+    if (!_client.connected) { [self leaveDark]; return; } // nothing to wake: show the picker
+    [_client sendWake];
+    // the computer answers by waking its screens; if it cannot (it went to sleep completely), light up anyway
+    NSUInteger epoch = _darkEpoch;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (self->_darkEpoch == epoch) [self leaveDark]; // not if the computer woke and has gone to sleep again since
+    });
 }
 
 - (void)connectTo:(NSString *)host port:(uint16_t)port name:(NSString *)name byUser:(BOOL)byUser {
@@ -204,6 +276,16 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
                                                         preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Charge only", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { reply(NO); }]];
     [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Switch", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { reply(YES); }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)ipdClientKnockFrom:(NSString *)host reply:(void (^)(BOOL))reply {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:NSLocalizedString(@"“%@” wants to show its screen here", nil), host]
+                                                               message:NSLocalizedString(@"Switch from the current computer?", nil)
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Stay", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { reply(NO); }]];
+    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Switch", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { reply(YES); }]];
+    [self leaveDark]; // a question on a black screen would go unseen
     [self presentViewController:a animated:YES completion:nil];
 }
 
@@ -283,6 +365,7 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     }
     _picker.connected = NO;
     _picker.connectedName = nil;
+    [self updateAdvert];
     if (!ours) _picker.message = status;
     [self showPicker];
     [self tryAutoReturn]; // the session ended: head back to the last computer (after a grace period)
