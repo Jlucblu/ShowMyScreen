@@ -3,6 +3,11 @@
 ## Done
 
 ### 2026-12-15
+- **A dead cable session no longer locks the iPad out** (seen 04:42: the USB link stalled, the host kept
+  the session for 36 s and refused the iPad's Wi-Fi attempts as "busy" four times): when the reader stops,
+  the host closes the link so a writer blocked on it gives up at once (~5 s instead of ~36 s); and the
+  iPad on the cable dialing over Wi-Fi replaces its cable session (to the iPad it is dead) — the cable
+  takes the session back once it reconnects. Not reproduced on purpose; watch the log.
 - **Linux: typing from the iPad works in any layout.** Mutter types a keysym only if the active layout
   has it: with RU active no Latin letter came through, and Cyrillic never did (it was sent as Unicode
   keysyms, the ru layout lists Cyrillic_a…). Cyrillic now goes as the layout's keysyms; before a letter of
@@ -216,6 +221,89 @@
 8. **Linux capture latency.** ~~12–13 ms~~ 6.7 ms with NVENC (2026-12-15). Left: the frame is still copied
    through the CPU (PipeWire SHM → our buffer → OpenGL); DMA-BUF frames from PipeWire imported into OpenGL,
    with the cursor drawn there, would save the copies (~3 ms). Laptops without NVIDIA still use VA-API.
+
+9. **Battery life: frequent polling.** Every periodic wake-up costs battery on both sides; check each one,
+   measure (Energy Impact on the Mac, battery drain on the iPad over an hour), then slow down or make
+   event-driven what does not need to be frequent. Inventory (2026-12-15):
+   - *iPad:* the screen never sleeps while the app is open (`idleTimerDisabled` stays on even with no
+     session, e.g. sitting in the computer list); PONG for every ping (10/s); the Wi-Fi radio is kept awake
+     on purpose by those pings; automatic-return timer every 3 s even while connected; continuous Bonjour
+     browsing in the computer list; FRAME_SHOWN for every frame.
+   - *Mac host, always:* usbmuxd device list every 300 ms even with no iPad (a notification from usbmuxd —
+     `Listen` — would replace it); expire loop every 1 s.
+   - *Mac host, per session:* writer loop wakes every 20 ms; pings and the sleep check 10/s each; audio
+     loop 100 ms; capture tick timer every 50 ms (`IPDStream tick`, also while the display lingers);
+     HiDPI mode check every 1 s while a virtual display exists.
+   - *Safety net:* a Bonjour look (2–3 s) every 4 s for up to 10 minutes after a lost Wi-Fi session.
+   Ideas: let the iPad screen sleep when no session runs; pings every 250–500 ms on USB (only Wi-Fi needs
+   them to keep the radio up) and an adaptive rate on Wi-Fi; event-driven USB detection; stop the 3 s timer
+   while connected; FRAME_SHOWN batched or every Nth frame.
+
+10. **Bottlenecks between host and client** (measured 2026-12-15, seconds with ≥ 20 fps: USB 48 min,
+    Wi-Fi 51 min). USB: latency median 8.7 ms (90%: 10.3), p95 17 ms, capture + encode 6.1 ms, RTT 1.9 ms,
+    28 lost frames. Wi-Fi: 16.4 ms (90%: 30.4), p95 55 ms, capture + encode 5.8 ms, RTT 5.4 ms (90%: 30),
+    544 lost frames (one per ~6 s); video median 2.5 Mbit/s. In order:
+    1. *Measure what is not measured* — probably the largest share of real latency: the wait for the Mac's
+       compositor before capture and for the iPad's refresh after decode (up to 16.7 ms each at 60 Hz), the
+       iPad 4's decode time (decode with VTDecompressionSession to time it), touch → photon.
+    2. *USB: capture + encode is ~70% of the measured latency* (6 of 8.7 ms; transfer 1–2 ms). Capture at
+       the stream size (1664×1248) instead of scaling from 2048×1536; slice encoding so the transfer starts
+       before the frame is done; large frames (keyframes, full-screen changes) make the 17 ms tail.
+    3. *Wi-Fi: the iPad 4 radio (802.11n, one antenna)* makes the tail. Free air time: **audio is
+       uncompressed PCM, a constant 1.5 Mbit/s — about 40% of the Wi-Fi traffic** at the median video rate;
+       AAC-ELD or Opus would need 64–128 kbit/s. Intra-refresh instead of keyframes (no bursts). Fewer pings
+       if the radio stays awake anyway (see 9).
+    4. *Input over Wi-Fi rides TCP*: one lost packet delays every touch behind it; measure, move to UDP with
+       resend if it shows.
+    5. *A6X decoder limit (H.264 level 4.2)*: not latency, but sharpness — 1664×1248 stretched to 2048×1536.
+
+11. **Wi-Fi drop-outs and stalls: shorten them, do not fight them** (logs 2026-12-15 04:45–07:07).
+    Findings:
+    - Session ends: a cable pulled (normal); 05:31:50 the iPad went silent both ways for 15 s at
+      12 Mbit/s and 59 fps (radio blackout, session timed out); 05:33:22 and ~07:01:30 the iPad closed the
+      socket after a second or two in the background (`display layer failed: Operation Interrupted` on
+      return).
+    - 07:02:34–07:03:25: 137 lost frames and 12 one-second resyncs **at 2 Mbit/s with RTT 4–10 ms** — not
+      a lack of bandwidth but bursts of total loss (0.5–1 s) that FEC and the 3 NACKs (all within ~100 ms)
+      cannot repair. Earlier session: 149 lost frames, 14 resyncs in 46 min, 90% of the time at the
+      10–12 Mbit/s cap.
+    - Environment: the Mac is on Wi-Fi too (each packet crosses the air twice: Mac → router → iPad); AWDL
+      is active (channel hopping for AirDrop / Universal Control — left as it is, by decision); another
+      network shares channel 36. Not ours to fix, but our code makes each burst look much longer:
+    In order:
+    0. *Found while writing the tests:* waiting for a keyframe, the client sent a request for **every** P-frame
+       that arrived (60/s): the host made frame after frame a keyframe and counted every request as a lost
+       frame — part of why the rate fell to 2 Mbit/s. Also two heap overflows in the reassembly (one frame
+       with contradicting headers). Fixed with 1–2 (2026-12-15, `client/tests`, `make -C client test`).
+    1. ~~*Client: no chain of waits after a loss.*~~ done 2026-12-15 (to check on the device). While it waits for a keyframe it still waits 150 ms for
+       each following incomplete frame in turn (6 frames ≈ 0.9 s, then the 1 s watchdog) — the one-second
+       freezes in the log. On a loss drop all incomplete non-key frames at once and wait only for a
+       keyframe. Small, the largest gain.
+    2. ~~*Client: more patience for keyframes.*~~ done 2026-12-15 (to check on the device). They get the same 150 ms and 3 NACKs as a small frame while
+       being tens of times larger, so they fall into a burst most often and the cycle starts over. Wait
+       ~400–500 ms and NACK more while a keyframe is the newest frame.
+    3. ~~*Host: rate control mistakes a radio burst for congestion.*~~ done 2026-12-15 (to check on the device):
+       on Wi-Fi congestion is a rising RTT (window median vs. the lowest of the last 30 s), a host queue
+       overflow or silence; lost frames with a low RTT hold the rate (a mild cut if they go on, not below half
+       the cap). Also seen 17:42–17:44: at 2 Mbit/s repairs kept p95 at 50–100 ms, which never counted as calm. Every keyframe request counts as a
+       drop; the rate fell to 2 Mbit/s for 40+ s and the losses went on (only a blurry picture). Tell them
+       apart: bursty loss with a low RTT → keep the rate (or a mild cut, quick recovery).
+    4. *Host: no video into silence.* During the 15 s blackout it sent 58 fps. After ~1 s without a PONG
+       send only pings; on the first PONG send a keyframe.
+    5. ~~*Client: a short trip to the background ends the session.*~~ done 2026-12-15 (to check on the device):
+       a background task keeps the session for 30 s (video and audio dropped, pings answered, no keyframe
+       requests); on return a keyframe is asked for and the dark screen comes back if the computer sleeps.
+       Meanwhile the host sees no FRAME_SHOWN and backs off to 2 Mbit/s (climbs back in ~10 s; see 4). Keep the socket for a few seconds with
+       `beginBackgroundTask` (no video while in the background); a glance at another app no longer
+       reconnects.
+    6. *The 12 Mbit/s Wi-Fi cap may be too high for the iPad 4* — try 8 Mbit/s and compare, but only after
+       1–3: they may change the picture a lot.
+    7. *Each loss costs a whole keyframe* (a burst that causes more loss) — intra-refresh / slices, see 10.3.
+
+12. **Sound switch in the desktop app.** Where the sound plays (iPad / computer) can only be changed on
+    the iPad today (C2H AUDIO_MODE). Add it to the host's menu (macOS menu bar; Linux and Windows when they
+    get one) for the running session: the host applies the mode and sends H2C AUDIO_STATE (exists: today
+    the reply to AUDIO_MODE), so the iPad's switch shows the same state.
 
 ## Known issues
 - Frozen picture after the Mac's screens slept (idle dimming): ScreenCaptureKit stops with "no displays
