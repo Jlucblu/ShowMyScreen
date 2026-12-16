@@ -3,6 +3,32 @@
 ## Done
 
 ### 2026-12-16
+- **"Disconnect" over the cable works** (checked 21:03: redial refused, host left the cable alone; replug / pick brings it back). It never held: the host redialed the cable
+  0.3 s later (20:52:08, ended and accepted in the same second). Now the client refuses that one redial
+  with BUSY for 3 s after the user ends a cable session; the host leaves the cable alone until it is
+  plugged in again or the iPad picks the computer over Wi-Fi. The disconnect timer uses the same path.
+- **Disconnect timer** (checked 20:27: alert, session ended, cable answered BUSY, the iPad locked). Menu row "Disconnect timer": off / 15 / 30 min / 1 / 2 h,
+  remembered. The period runs from the session start; a touch on the iPad or "Continue" starts it over (a
+  low-latency restart does not). When it is up an alert counts down 60 s with "Continue" and "Disconnect";
+  at 0 the session ends like "Disconnect" (no automatic return, no knock) and the client answers a cable
+  dial with BUSY, so the host leaves the cable alone and the iPad locks after its auto-lock time. Picking
+  a computer or coming back from the lock screen lets the cable in again. While the computer sleeps the
+  iPad is dark and locks anyway: no alert then. Logic in ios/IPDSleepTimer.c (tests/test_sleep.c).
+  First try (20:11–20:24) never fired: each sleep/wake of the computer's screens restarted the session and
+  with it the period. Now a reconnect keeps the period; only a touch, "Continue", the menu, a picked
+  computer or unlocking the iPad start it over. The overlay shows the time left until the alert (then the alert's
+  countdown) top right next to the battery (moved there), and lost its dark background (text with a shadow).
+- **Wi-Fi pings back to 10/s during video** (measured: one session 07:11–10:48, silences 7, 2, 0, 0 an hour). After the battery change (03:30, 4/s
+  while frames flow) one-second silences rose from ~0–11 to 27, 51, 92, 119 an hour; at 06:55 a PONG came
+  back 9.8 s late (packets queued for a dozing radio, not lost). The battery measurement showed no gain
+  inside a session, so the radio gets its 10/s again; USB stays at 2/s. Count the silences an hour again.
+- **Client: dials with a 4 s limit, one automatic dial at a time** (to check on the device). Found with the new
+  log lines (07:00): a 15 s radio blackout ended the Wi-Fi session; the iPad's automatic returns at
+  07:00:23, :30 and :36 each hung in connect() (the system's SYN retries) and fired together with a picked
+  one when the radio came back at 07:00:40 — the host refused two as "not replacing", the picked one
+  replaced the running session; ~40 s without a picture. Same pattern as the slow return after the cable
+  pull at 05:44. `ipd_dial` (non-blocking connect + poll, `client/tests/test_dial.c`); while a dial is
+  under way automatic returns are skipped, a picked computer always dials.
 - **Client: the picture stays while the low-latency switch restarts a session** (checked on the device
   05:53, 8 switches over the cable on the Mac: no empty screen, back in < 1 s). The
   picker was not the flash on the Mac over the cable: the ending session cleared the image

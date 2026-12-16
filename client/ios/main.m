@@ -4,9 +4,11 @@
 #import "IPDHostPicker.h"
 #import "IPDKeyboard.h"
 #import "IPDIcons.h"
+#import "IPDSleepTimer.h"
 
 static NSString *const kStatsHiddenKey = @"statsHidden";
 static NSString *const kLowLatencyKey = @"lowLatency";
+static NSString *const kSleepMinutesKey = @"sleepMinutes"; // the disconnect timer, 0 = off
 #import "IPDSecure.h"
 
 static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the last Wi-Fi computer
@@ -50,6 +52,12 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     BOOL _inBackground;
     UIBackgroundTaskIdentifier _bgTask; // keeps the session through a short trip to the background
     NSUInteger _bgEpoch;    // counts trips to the background, so a timer from an earlier one does nothing
+    int _sleepMinutes;      // the disconnect timer (menu), 0 = off
+    NSDate *_sleepFrom;     // its period runs from here: the session start, a touch, "Continue"
+    NSTimer *_sleepTimer;   // one shot at the warning, then once a second through the countdown
+    UIAlertController *_sleepAlert;
+    NSTimer *_cornerTick;   // once a second while the timer runs: the time left in the corner
+    UILabel *_corner;       // top right: the timer and the battery
 }
 
 - (void)loadView {
@@ -64,12 +72,15 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     [super viewDidLoad];
     _stats = [UILabel new];
     _stats.textColor = [UIColor colorWithRed:0.4 green:1 blue:0.4 alpha:1];
-    _stats.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
     _stats.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightRegular];
     _stats.userInteractionEnabled = NO;
     _statsHidden = [NSUserDefaults.standardUserDefaults boolForKey:kStatsHiddenKey];
     _stats.hidden = _statsHidden;
     [self.view addSubview:_stats];
+    _corner = [UILabel new];
+    _corner.userInteractionEnabled = NO;
+    _corner.hidden = _statsHidden;
+    [self.view addSubview:_corner];
     // the charging icon in the overlay follows the iPad's own battery state, not the cable: a computer's
     // port does not always charge it
     UIDevice.currentDevice.batteryMonitoringEnabled = YES;
@@ -100,6 +111,9 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     _picker.onStats = ^(BOOL shown) { [weakSelf setStatsShown:shown]; };
     _picker.lowLatency = _client.lowLatency;
     _picker.onLowLatency = ^(BOOL on) { [weakSelf setLowLatency:on]; };
+    _sleepMinutes = (int)[NSUserDefaults.standardUserDefaults integerForKey:kSleepMinutesKey];
+    _picker.sleepMinutes = _sleepMinutes;
+    _picker.onSleepTimer = ^(int minutes) { [weakSelf setSleepMinutes:minutes]; };
     _keyboard = [[IPDKeyboard alloc] initWithClient:_client];
     [self.view addSubview:_keyboard];
     [self.view addSubview:_picker];
@@ -192,6 +206,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
 - (void)willEnterForeground {
     _inBackground = NO;
     _bgEpoch++;
+    _sleepFrom = _client.connected ? [NSDate date] : nil; // someone unlocked it: the period starts over
     [self endBackgroundTask];
     [_client resume];
     [_client resumeMedia];
@@ -333,6 +348,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     }
     _userDisconnected = NO;
     _userConnecting = YES;
+    _sleepFrom = nil; // starts with the session
     [self updateAdvert];
     [NSUserDefaults.standardUserDefaults setObject:name forKey:kLastHostKey];
     _picker.message = [NSString stringWithFormat:NSLocalizedString(@"Connecting to %@…", nil), name];
@@ -342,6 +358,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
 - (void)disconnect {
     // stay disconnected: no automatic return until the user picks a computer or plugs in a cable
     _userDisconnected = YES;
+    _sleepFrom = nil;
     [self updateAdvert];
     _picker.autoConnectName = nil;
     [_client disconnect];
@@ -379,7 +396,9 @@ static const NSTimeInterval kBackgroundGrace = 30;
     _picker.center = CGPointMake(b.width / 2, b.height / 2);
     (void)p;
     [_stats sizeToFit];
-    _stats.frame = CGRectMake(0, 0, _stats.frame.size.width + 4, _stats.attributedText.length ? _stats.frame.size.height + 4 : 0);
+    _stats.frame = CGRectMake(6, 4, _stats.frame.size.width, _stats.frame.size.height);
+    [_corner sizeToFit];
+    _corner.frame = CGRectMake(b.width - _corner.frame.size.width - 8, 4, _corner.frame.size.width, _corner.frame.size.height);
 }
 
 // Like the Mac trackpad: swipe left/right switches desktops and full-screen apps, up opens Mission
@@ -448,11 +467,16 @@ static const NSTimeInterval kBackgroundGrace = 30;
         [self setRetrying:NO];
         UIApplication.sharedApplication.idleTimerDisabled = !_dark; // a monitor does not lock by itself
         if (_modeToast) { [self showToast:_modeToast]; _modeToast = nil; }
+        // a reconnect (the computer's screens slept and woke, a low-latency restart) keeps the period: only a
+        // touch, "Continue", the menu, a picked computer or the lock screen start it over
+        if (!_sleepFrom) _sleepFrom = [NSDate date];
         _restartUntil = nil;
+        [self armSleepTimer];
         return;
     }
     _picker.connected = NO;
     _picker.connectedName = nil;
+    [self armSleepTimer]; // no session: off, and the countdown alert goes away
     [self setRetrying:YES];
     // no session: the screen may sleep (auto-lock); the automatic return still runs while it is on
     UIApplication.sharedApplication.idleTimerDisabled = NO;
@@ -493,39 +517,156 @@ static const NSTimeInterval kBackgroundGrace = 30;
     }
 }
 
+#pragma mark - disconnect timer
+
+- (void)setSleepMinutes:(int)minutes {
+    _sleepMinutes = minutes;
+    [NSUserDefaults.standardUserDefaults setInteger:minutes forKey:kSleepMinutesKey];
+    _sleepFrom = [NSDate date];
+    [self armSleepTimer];
+}
+
+// Looks where the timer stands and schedules the next look: the warning, a countdown tick, or the end.
+- (void)armSleepTimer {
+    [_sleepTimer invalidate];
+    _sleepTimer = nil;
+    int left = 0;
+    IPDSleepPhase phase = _client.connected && _sleepFrom
+        ? ipd_sleep_phase(_sleepMinutes, _sleepFrom.timeIntervalSinceReferenceDate, NSDate.timeIntervalSinceReferenceDate, &left)
+        : IPD_SLEEP_OFF;
+    if (phase == IPD_SLEEP_WARNING && _dark) {
+        // the computer sleeps and the iPad is dark: it locks by itself after its auto-lock time
+        _sleepFrom = [NSDate date];
+        phase = ipd_sleep_phase(_sleepMinutes, _sleepFrom.timeIntervalSinceReferenceDate, NSDate.timeIntervalSinceReferenceDate, &left);
+    }
+    if (phase != IPD_SLEEP_WARNING) [self dismissSleepAlert];
+    BOOL tick = (phase == IPD_SLEEP_WAITING || phase == IPD_SLEEP_WARNING) && !_statsHidden;
+    if (tick != (_cornerTick != nil)) {
+        [_cornerTick invalidate];
+        _cornerTick = nil;
+        __weak IPDViewController *weakSelf = self;
+        if (tick) _cornerTick = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) { [weakSelf showCorner]; }];
+    }
+    [self showCorner];
+    if (phase == IPD_SLEEP_OFF) return;
+    if (phase == IPD_SLEEP_EXPIRED) { [self sleepTimerDisconnect]; return; }
+    if (phase == IPD_SLEEP_WARNING) [self showSleepAlert:left];
+    __weak IPDViewController *weakSelf = self;
+    _sleepTimer = [NSTimer scheduledTimerWithTimeInterval:phase == IPD_SLEEP_WARNING ? 1 : left repeats:NO
+                                                    block:^(NSTimer *t) { [weakSelf armSleepTimer]; }];
+    if (phase == IPD_SLEEP_WAITING) _sleepTimer.tolerance = 5; // lets iOS group the wake-up with others
+}
+
+- (NSString *)sleepAlertText:(int)left {
+    return [NSString stringWithFormat:NSLocalizedString(@"The broadcast will be disconnected in %d s.", nil), left];
+}
+
+- (void)showSleepAlert:(int)left {
+    if (_sleepAlert && self.presentedViewController == _sleepAlert) { _sleepAlert.message = [self sleepAlertText:left]; return; }
+    _sleepAlert = nil; // dismissed from elsewhere
+    if (self.presentedViewController) return; // another question is open: the countdown runs on without the alert
+    [self leaveDark];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"Disconnect timer", nil)
+                                                               message:[self sleepAlertText:left]
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    __weak IPDViewController *weakSelf = self;
+    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Continue", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
+        IPDViewController *s = weakSelf;
+        if (!s) return;
+        s->_sleepAlert = nil;
+        s->_sleepFrom = [NSDate date];
+        [s->_client log:@"disconnect timer: continued"];
+        [s armSleepTimer];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Disconnect now", nil) style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+        IPDViewController *s = weakSelf;
+        if (!s) return;
+        s->_sleepAlert = nil;
+        [s sleepTimerDisconnect];
+    }]];
+    _sleepAlert = a;
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)dismissSleepAlert {
+    if (!_sleepAlert) return;
+    if (self.presentedViewController == _sleepAlert) [self dismissViewControllerAnimated:YES completion:nil];
+    _sleepAlert = nil;
+}
+
+// Ends the session like "Disconnect" (the cable does not bring it back), so the iPad can lock.
+- (void)sleepTimerDisconnect {
+    [_sleepTimer invalidate];
+    _sleepTimer = nil;
+    [self dismissSleepAlert];
+    _sleepFrom = nil;
+    [_client log:@"disconnect timer: session ended so the iPad can lock"];
+    [self disconnect];
+}
+
 - (void)setStatsShown:(BOOL)shown {
     _statsHidden = !shown;
     [NSUserDefaults.standardUserDefaults setBool:_statsHidden forKey:kStatsHiddenKey];
     _stats.hidden = _statsHidden;
+    _corner.hidden = _statsHidden;
+    [self armSleepTimer];
 }
 
-// The host's line, then the battery: a bolt while the iPad charges, otherwise its level.
+// Top left the host's line; top right the disconnect timer (when set) and the battery: a bolt while the
+// iPad charges, otherwise its level. Text only, with a shadow to read over the picture.
+- (NSDictionary *)overlayAttributes {
+    NSShadow *sh = [NSShadow new];
+    sh.shadowColor = [UIColor colorWithWhite:0 alpha:0.9];
+    sh.shadowOffset = CGSizeMake(0, 1);
+    sh.shadowBlurRadius = 2;
+    return @{NSFontAttributeName: _stats.font, NSForegroundColorAttributeName: _stats.textColor, NSShadowAttributeName: sh};
+}
+
+- (NSAttributedString *)overlayIcon:(void (^)(CGContextRef c, CGFloat w, CGFloat h))draw w:(CGFloat)w h:(CGFloat)h {
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(w, h), NO, 0);
+    draw(UIGraphicsGetCurrentContext(), w, h);
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    NSTextAttachment *att = [NSTextAttachment new];
+    att.image = img;
+    att.bounds = CGRectMake(0, (_stats.font.capHeight - h) / 2, w, h); // centred on the digits
+    return [NSAttributedString attributedStringWithAttachment:att];
+}
+
 - (void)showStats {
+    NSDictionary *a = [self overlayAttributes];
+    _stats.attributedText = _statsText ? [[NSAttributedString alloc] initWithString:_statsText attributes:a] : nil;
+    [self showCorner];
+}
+
+- (void)showCorner {
     if (!_statsText) {
-        _stats.attributedText = nil;
+        _corner.attributedText = nil;
         [self.view setNeedsLayout];
         return;
+    }
+    NSDictionary *a = [self overlayAttributes];
+    CGColorRef color = _stats.textColor.CGColor;
+    NSMutableAttributedString *s = [NSMutableAttributedString new];
+    // until the alert, then the alert's own countdown
+    int left = 0;
+    IPDSleepPhase phase = _sleepFrom ? ipd_sleep_phase(_sleepMinutes, _sleepFrom.timeIntervalSinceReferenceDate, NSDate.timeIntervalSinceReferenceDate, &left) : IPD_SLEEP_OFF;
+    if (phase == IPD_SLEEP_WAITING || phase == IPD_SLEEP_WARNING) {
+        char t[16];
+        ipd_sleep_format(left, t, sizeof t);
+        [s appendAttributedString:[self overlayIcon:^(CGContextRef c, CGFloat w, CGFloat h) { ipd_icon_timer(c, w, color); } w:12 h:12]];
+        [s appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@" %s   ", t] attributes:a]];
     }
     UIDevice *d = UIDevice.currentDevice;
     BOOL charging = d.batteryState == UIDeviceBatteryStateCharging;
     double level = d.batteryState == UIDeviceBatteryStateUnknown ? -1 : d.batteryLevel;
-    const CGFloat w = 22, h = 11;
-    UIGraphicsBeginImageContextWithOptions(CGSizeMake(w, h), NO, 0);
-    ipd_icon_battery(UIGraphicsGetCurrentContext(), w, h, _stats.textColor.CGColor, level, charging);
-    UIImage *battery = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    NSTextAttachment *att = [NSTextAttachment new];
-    att.image = battery;
-    att.bounds = CGRectMake(0, (_stats.font.capHeight - h) / 2, w, h); // centred on the digits
-    NSMutableAttributedString *s = [[NSMutableAttributedString alloc] initWithString:[NSString stringWithFormat:@" %@  ", _statsText]
-        attributes:@{NSFontAttributeName: _stats.font, NSForegroundColorAttributeName: _stats.textColor}];
-    [s appendAttributedString:[NSAttributedString attributedStringWithAttachment:att]];
-    [s appendAttributedString:[[NSAttributedString alloc] initWithString:@" " attributes:@{NSFontAttributeName: _stats.font}]];
-    _stats.attributedText = s;
+    [s appendAttributedString:[self overlayIcon:^(CGContextRef c, CGFloat w, CGFloat h) { ipd_icon_battery(c, w, h, color, level, charging); } w:22 h:11]];
+    _corner.attributedText = s;
     [self.view setNeedsLayout];
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_sleepFrom && !_sleepAlert) _sleepFrom = [NSDate date]; // someone is using the iPad: the period starts over
     // a tap outside the open picker closes it while a session runs
     if (!_picker.hidden && _client.connected && ![_picker pointInside:[touches.anyObject locationInView:_picker] withEvent:event]) {
         _picker.hidden = YES;
