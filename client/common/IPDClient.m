@@ -69,6 +69,7 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
     int _fd;                  // lock: socket of the active session, -1 if none
     int _listenFd;            // lock
     BOOL _suspended;          // lock: app is in the background
+    BOOL _keepPicture;        // lock: the session ends for a restart (low-latency switch): keep the last image
     BOOL _ready, _secure;     // lock: the session is past the handshake / encrypted
     BOOL _sessionUSB;         // lock
     BOOL _hasSessionHost;     // lock
@@ -96,6 +97,7 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
     struct sockaddr_storage _udpHost; // set before _udpHostKnown
     volatile BOOL _udpHostKnown;
     volatile BOOL _udpInput;          // the host confirmed that it gets them
+    volatile BOOL _shownAt;           // ... and takes "shown at" datagrams (frame id + our clock)
     uint8_t _upKey[32];               // under _upLock
     uint64_t _upSeq;                  // under _upLock
     IPDPresses _presses;              // under _upLock
@@ -152,7 +154,7 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
 }
 
 - (void)send:(uint8_t)type payload:(const uint8_t *)p length:(size_t)n {
-    uint8_t buf[128];
+    uint8_t buf[512]; // the largest message is a log line (400 bytes)
     if (n + 5 + 16 > sizeof buf) return;
     buf[4] = type;
     if (n) memcpy(buf + 5, p, n);
@@ -192,9 +194,23 @@ static void wr32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = (v >> 16) & 0x
     }
 }
 
+// Kept for the next session even while one runs: the line about a session's end would otherwise go
+// out over the connection that just died.
+- (void)logLater:(NSString *)line {
+    NSLog(@"ipd: %@", line);
+    static NSDateFormatter *fmt;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ fmt = [NSDateFormatter new]; fmt.dateFormat = @"HH:mm:ss"; });
+    @synchronized (self) {
+        if (!_pendingLog) _pendingLog = [NSMutableArray array];
+        [_pendingLog addObject:[NSString stringWithFormat:@"[%@] %@", [fmt stringFromDate:[NSDate date]], line]];
+        if (_pendingLog.count > 40) [_pendingLog removeObjectAtIndex:0];
+    }
+}
+
 - (void)sendLogLine:(NSString *)line {
     NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
-    [self send:C2H_LOG payload:d.bytes length:MIN(d.length, (NSUInteger)100)];
+    [self send:C2H_LOG payload:d.bytes length:MIN(d.length, (NSUInteger)400)];
 }
 
 - (void)flushPendingLog {
@@ -320,6 +336,41 @@ static uint32_t clientMs(void) { return (uint32_t)(uint64_t)(nowSec() * 1000.0);
     pthread_mutex_unlock(&_lock);
 }
 
+- (void)clearPicture {
+    pthread_mutex_lock(&_lock);
+    _keepPicture = NO;
+    pthread_mutex_unlock(&_lock);
+    AVSampleBufferDisplayLayer *layer = _layer;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [layer flushAndRemoveImage];
+        [self.delegate ipdClientStats:@""];
+    });
+}
+
+- (void)restartSession {
+    pthread_mutex_lock(&_lock);
+    int fd = _fd;
+    BOOL usb = _sessionUSB;
+    if (fd >= 0) _keepPicture = YES; // the next session follows at once: no empty screen meanwhile
+    struct sockaddr_storage peer;
+    socklen_t pl = sizeof peer;
+    BOOL known = fd >= 0 && !usb && getpeername(fd, (struct sockaddr *)&peer, &pl) == 0;
+    if (fd >= 0 && usb) shutdown(fd, SHUT_RDWR); // the computer dials the cable again within a second
+    pthread_mutex_unlock(&_lock);
+    if (!known) return;
+    char ip[INET6_ADDRSTRLEN] = "";
+    uint16_t port = 0;
+    if (peer.ss_family == AF_INET6) {
+        inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&peer)->sin6_addr, ip, sizeof ip);
+        port = ntohs(((struct sockaddr_in6 *)&peer)->sin6_port);
+    } else {
+        inet_ntop(AF_INET, &((struct sockaddr_in *)&peer)->sin_addr, ip, sizeof ip);
+        port = ntohs(((struct sockaddr_in *)&peer)->sin_port);
+    }
+    [self log:[NSString stringWithFormat:@"restarting the session (low latency %@)", _lowLatency ? @"on" : @"off"]];
+    [self connectToHost:@(ip) port:port byUser:YES]; // takes the session over from the running one
+}
+
 - (void)pauseMedia {
     pthread_mutex_lock(&_keyLock);
     _paused = YES;
@@ -404,7 +455,7 @@ static void tuneSocket(int fd) {
             }
             if ([self isSuspended]) { close(fd); break; }
             tuneSocket(fd);
-            NSLog(@"ipd: connection accepted");
+            [self logLater:@"connection accepted (cable or knock)"];
             [NSThread detachNewThreadWithBlock:^{ [self handleConnection:fd outgoing:NO byUser:NO]; }];
         }
 
@@ -437,6 +488,10 @@ static void tuneSocket(int fd) {
             return;
         }
         tuneSocket(fd);
+        struct sockaddr_storage me;
+        socklen_t ml = sizeof me;
+        uint16_t lport = getsockname(fd, (struct sockaddr *)&me, &ml) == 0 ? ntohs(((struct sockaddr_in *)&me)->sin_port) : 0;
+        [self logLater:[NSString stringWithFormat:@"dialed %@:%u from port %u (%@)", host, port, lport, byUser ? @"picked" : @"automatic"]];
         [self handleConnection:fd outgoing:YES byUser:byUser];
     }];
 }
@@ -582,11 +637,14 @@ static BOOL isLoopbackPeer(int fd) {
 
     // take over: end the current session (if any) and wait until it has cleaned up
     pthread_mutex_lock(&_lock);
-    if (_suspended) { pthread_mutex_unlock(&_lock); close(fd); return; }
+    if (_suspended) { pthread_mutex_unlock(&_lock); close(fd); [self logLater:@"connection dropped: the app is in the background"]; return; }
+    double waitFrom = nowSec();
     while (_fd >= 0) {
         shutdown(_fd, SHUT_RDWR);
         pthread_cond_wait(&_cond, &_lock);
     }
+    double waited = nowSec() - waitFrom;
+    _keepPicture = NO; // the previous session has cleaned up (it read the flag)
     _fd = fd;
     _secure = !usb;
     _tx = tx;
@@ -596,7 +654,8 @@ static BOOL isLoopbackPeer(int fd) {
     _rx = rx;
     _ready = YES;
     pthread_mutex_unlock(&_lock);
-    NSLog(@"ipd: session started (%@, %@)", usb ? @"USB" : @"Wi-Fi", hostName);
+    [self logLater:[NSString stringWithFormat:@"session started (%@, %@%@)", usb ? @"USB" : @"Wi-Fi", hostName,
+                    waited > 0.3 ? [NSString stringWithFormat:@", after waiting %.1f s for the previous one to end", waited] : @""]];
     dispatch_async(dispatch_get_main_queue(), ^{
         if ([self.delegate respondsToSelector:@selector(ipdClientConnectedTo:usb:)]) [self.delegate ipdClientConnectedTo:hostName usb:usb];
     });
@@ -614,12 +673,14 @@ static BOOL isLoopbackPeer(int fd) {
     ipd_cipher_wipe(&_rx); // before handing over: the next session sets its own keys
     _fd = -1;
     BOOL suspended = _suspended;
+    BOOL keep = _keepPicture;
     pthread_cond_broadcast(&_cond);
     pthread_mutex_unlock(&_lock);
     close(fd);
 
     AVSampleBufferDisplayLayer *layer = _layer;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (keep) { [layer flush]; return; } // a restart: the last image and the stats stay until the next session
         [layer flushAndRemoveImage];
         [self.delegate ipdClientStats:@""];
     });
@@ -746,8 +807,9 @@ static BOOL isLoopbackPeer(int fd) {
     hello[6] = _maxFps;
     // UI language iOS picked for the app: the host sends stats in the same language
     hello[7] = [NSBundle.mainBundle.preferredLocalizations.firstObject hasPrefix:@"ru"] ? 1 : 0;
-    // flags: bit 0 — play system audio, bit 1 — Opus decoded here, bit 2 — recovery frames understood
-    hello[8] = (_audioEnabled ? 1 : 0) | 2 | 4;
+    // flags: bit 0 — play system audio, bit 1 — Opus decoded here, bit 2 — recovery frames understood,
+    // bit 3 — low latency preferred (a smaller stream)
+    hello[8] = (_audioEnabled ? 1 : 0) | 2 | 4 | (_lowLatency ? 8 : 0);
     [self send:C2H_HELLO payload:hello length:sizeof hello];
     _udpRetryAt = 0;
     if (secure) [self startUdpBeside:fd];
@@ -762,13 +824,13 @@ static BOOL isLoopbackPeer(int fd) {
     uint8_t *buf = malloc(cap);
     for (;;) {
         uint8_t lenb[4];
-        if (!readFully(fd, lenb, 4)) { [self log:[NSString stringWithFormat:@"session ended: read failed (%s)", strerror(errno)]]; break; }
+        if (!readFully(fd, lenb, 4)) { [self logLater:[NSString stringWithFormat:@"session ended: read failed (%s)", strerror(errno)]]; break; }
         uint32_t len = rd32(lenb);
-        if (len < 1 || len > (32u << 20)) { NSLog(@"ipd: session ended: bad length %u", len); break; }
+        if (len < 1 || len > (32u << 20)) { [self logLater:[NSString stringWithFormat:@"session ended: bad length %u", len]]; break; }
         if (len > cap) { cap = len; buf = realloc(buf, cap); }
-        if (!readFully(fd, buf, len)) { NSLog(@"ipd: session ended: read failed (errno %d)", errno); break; }
+        if (!readFully(fd, buf, len)) { [self logLater:[NSString stringWithFormat:@"session ended: read failed (%s)", strerror(errno)]]; break; }
         if (secure) {
-            if (len < 17 || !ipd_cipher_open(&_rx, buf, len)) { NSLog(@"ipd: session ended: decryption failed"); break; }
+            if (len < 17 || !ipd_cipher_open(&_rx, buf, len)) { [self logLater:@"session ended: decryption failed"]; break; }
             len -= 16;
         }
         uint8_t type = buf[0];
@@ -781,7 +843,7 @@ static BOOL isLoopbackPeer(int fd) {
             [self startUdpBeside:fd];
         }
         if (type == H2C_BUSY) {
-            NSLog(@"ipd: session ended: the computer is busy");
+            [self logLater:@"session ended: the computer is busy"];
             [self failed:NSLocalizedString(@"The computer is busy with another device.", nil)];
             break;
         }
@@ -813,7 +875,10 @@ static BOOL isLoopbackPeer(int fd) {
                         });
                     }
                     break;
-                case H2C_INPUT_UDP: _udpInput = _udpMedia && _udpHostKnown; break;
+                case H2C_INPUT_UDP:
+                    _shownAt = plen >= 1 && (pl[0] & 1);
+                    _udpInput = _udpMedia && _udpHostKnown;
+                    break;
                 case H2C_SLEEP:
                     if (plen >= 1) {
                         BOOL asleep = pl[0] != 0;
@@ -889,6 +954,7 @@ static void udpLog(void *ctx, const char *message) {
     pthread_mutex_unlock(&_upLock);
     _udpHostKnown = NO;
     _udpInput = NO;
+    _shownAt = NO;
     _udpStop = NO;
     _udpReadyAt = 0;
     _udpMedia = YES; // from now on the TCP reader ignores video
@@ -956,7 +1022,8 @@ static void udpLog(void *ctx, const char *message) {
     memcpy(key, _udpKey, 32);
     uint8_t dg[2048];
     BOOL haveAudio = NO, anything = NO;
-    uint32_t lastAudio = 0;
+    uint32_t lastAudio = 0, audioLate = 0, audioGaps = 0, audioMissing = 0;
+    double audioReportAt = nowSec() + 10;
 
     while (!_udpStop) {
         struct sockaddr_storage from;
@@ -973,8 +1040,10 @@ static void udpLog(void *ctx, const char *message) {
             }
             if (bl > 5 && b[0] == 3) { // audio: play in order, skip duplicates and late ones
                 uint32_t seq = rd32(b + 1);
+                if (haveAudio && (int32_t)(seq - lastAudio) <= 0) audioLate++; // overtaken or repeated
                 if (!haveAudio || (int32_t)(seq - lastAudio) > 0) {
                     int32_t gap = haveAudio ? (int32_t)(seq - lastAudio) - 1 : 0;
+                    if (gap > 0) { audioGaps++; audioMissing += (uint32_t)gap; }
                     if (_audioEnabled && gap > 0 && gap <= 5) [_audio pushLost:gap]; // a longer gap: let it underrun
                     haveAudio = YES; lastAudio = seq;
                     if (_audioEnabled) [_audio push:b + 5 length:bl - 5];
@@ -999,6 +1068,12 @@ static void udpLog(void *ctx, const char *message) {
             continue;
         }
         ipd_reasm_tick(reasm, t);
+        if (t >= audioReportAt) { // audio diagnostics for the host log
+            audioReportAt = t + 10;
+            NSString *s = _audioEnabled ? [_audio takeStats] : nil;
+            if (s) [self remoteLog:@"audio 10 s: %@; network: %u gaps (%u packets missing), %u late", s, audioGaps, audioMissing, audioLate];
+            audioLate = audioGaps = audioMissing = 0;
+        }
     }
     ipd_reasm_free(reasm);
     ipd_wipe(key, 32);
@@ -1066,10 +1141,14 @@ static void udpLog(void *ctx, const char *message) {
     [_layer enqueueSampleBuffer:sb];
     CFRelease(sb);
 
-    uint8_t ack[4];
+    // the frame id and when it went to the display, on our clock: the host matches it to the touch the frame
+    // shows (sent with the same clock) to time the whole way, touch → frame on the iPad
+    uint8_t ack[8];
     wr32(ack, frameId);
+    wr32(ack + 4, clientMs());
     if (!_firstShown) { _firstShown = YES; NSLog(@"ipd: first frame shown"); }
-    uint8_t up[5] = {IPD_UP_SHOWN, ack[0], ack[1], ack[2], ack[3]};
-    if (!(_udpInput && [self sendUp:up length:5])) [self send:C2H_FRAME_SHOWN payload:ack length:4];
+    uint8_t up[9] = {_shownAt ? IPD_UP_SHOWN_AT : IPD_UP_SHOWN};
+    memcpy(up + 1, ack, 8);
+    if (!(_udpInput && [self sendUp:up length:_shownAt ? 9 : 5])) [self send:C2H_FRAME_SHOWN payload:ack length:8];
 }
 @end

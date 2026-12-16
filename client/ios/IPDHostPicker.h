@@ -7,10 +7,14 @@
 @property (nonatomic, copy) void (^onKeyboard)(void);   // the keyboard icon (top right, while connected)
 @property (nonatomic, copy) void (^onStats)(BOOL shown); // the statistics icon (top right) was toggled
 @property (nonatomic) BOOL statsShown;                  // the statistics icon is lit
+@property (nonatomic, copy) void (^onLowLatency)(BOOL on); // the speedometer icon (top right) was toggled
+@property (nonatomic) BOOL lowLatency;                  // the speedometer icon is lit
 @property (nonatomic) BOOL connected;           // adds a "Disconnect" row and the keyboard icon
 @property (nonatomic, copy) NSString *connectedName; // the computer of the running session: marked "Connected"
 @property (nonatomic, copy) NSString *message;  // status line under the title
 @property (nonatomic, copy) NSString *autoConnectName; // connect to this computer as soon as it appears
+// The app is in front: the panel browses whenever it is shown (set by the app on background / foreground).
+@property (nonatomic) BOOL foreground;
 - (void)startBrowsing;
 // Connects (as automatic) to autoConnectName if that computer is already listed and resolved.
 - (void)autoConnectIfVisible;

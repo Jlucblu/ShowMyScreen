@@ -6,6 +6,7 @@
 #import "IPDIcons.h"
 
 static NSString *const kStatsHiddenKey = @"statsHidden";
+static NSString *const kLowLatencyKey = @"lowLatency";
 #import "IPDSecure.h"
 
 static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the last Wi-Fi computer
@@ -34,6 +35,9 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     BOOL _statsHidden;      // the user turned the overlay off (remembered)
     IPDTouchMouse *_mouse;
     UILabel *_toast;
+    NSString *_modeToast;   // shown once the session restarted by the low-latency switch is back
+    NSDate *_restartUntil;  // the switch restarts the session: no picker flash until then (the cable
+                            // session ends first and the computer dials back ~0.5 s later)
     uint8_t _audioMode;
     BOOL _audioModeKnown;
     UIControl *_sleepView;  // covers everything while the computer's screens sleep
@@ -79,6 +83,7 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     _client.screenHeight = (uint16_t)MIN(px.width, px.height);
     _client.maxFps = 60;
     _client.audioEnabled = YES;
+    _client.lowLatency = [NSUserDefaults.standardUserDefaults boolForKey:kLowLatencyKey];
     _client.deviceName = UIDevice.currentDevice.name;
     _mouse = [[IPDTouchMouse alloc] initWithView:self.view client:_client];
     __weak IPDViewController *weakSelf = self;
@@ -93,14 +98,15 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     _picker.onKeyboard = ^{ [weakSelf showKeyboard]; };
     _picker.statsShown = !_statsHidden;
     _picker.onStats = ^(BOOL shown) { [weakSelf setStatsShown:shown]; };
+    _picker.lowLatency = _client.lowLatency;
+    _picker.onLowLatency = ^(BOOL on) { [weakSelf setLowLatency:on]; };
     _keyboard = [[IPDKeyboard alloc] initWithClient:_client];
     [self.view addSubview:_keyboard];
     [self.view addSubview:_picker];
+    _picker.foreground = YES;
     [_picker startBrowsing];
     [self advertise];
-    // while disconnected, keep trying to return to the last computer (if it is on the network)
-    __weak IPDViewController *weakSelf2 = self;
-    _retry = [NSTimer scheduledTimerWithTimeInterval:3 repeats:YES block:^(NSTimer *t) { [weakSelf2 tryAutoReturn]; }];
+    [self setRetrying:YES];
 
     _toast = [UILabel new];
     _toast.textColor = UIColor.whiteColor;
@@ -155,6 +161,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
 - (void)didEnterBackground {
     _inBackground = YES;
     [self leaveDark]; // gives the brightness back; dark again on return if the computer still sleeps
+    _picker.foreground = NO;
     [_picker stopBrowsing];
     [_advert stop];
     if (!_client.connected) { [_client suspend]; return; }
@@ -196,7 +203,8 @@ static const NSTimeInterval kBackgroundGrace = 30;
         // still thought it was connected, which blocks the automatic return (and left a black screen)
         [self ipdClientStatusChanged:NSLocalizedString(@"Waiting for host…", nil)];
     }
-    [_picker startBrowsing];
+    _picker.foreground = YES;
+    if (!_picker.hidden) [_picker startBrowsing]; // during a session only once the panel is opened
     [self advertise];
 }
 
@@ -227,6 +235,18 @@ static const NSTimeInterval kBackgroundGrace = 30;
     _picker.connected = _client.connected;
     _picker.hidden = NO;
     [self.view bringSubviewToFront:_picker];
+}
+
+// While disconnected, try every 3 s to return to the last computer (if it is on the network); during a
+// session the timer is off (one wake-up less every 3 s).
+- (void)setRetrying:(BOOL)on {
+    if (on == (_retry != nil)) return;
+    [_retry invalidate];
+    _retry = nil;
+    if (!on) return;
+    __weak IPDViewController *weakSelf = self;
+    _retry = [NSTimer scheduledTimerWithTimeInterval:3 repeats:YES block:^(NSTimer *t) { [weakSelf tryAutoReturn]; }];
+    _retry.tolerance = 0.5; // lets iOS group the wake-up with others
 }
 
 - (void)tryAutoReturn {
@@ -282,7 +302,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     _dark = NO;
     [_sleepView removeFromSuperview];
     UIScreen.mainScreen.brightness = _savedBrightness;
-    UIApplication.sharedApplication.idleTimerDisabled = YES;
+    UIApplication.sharedApplication.idleTimerDisabled = _client.connected;
 }
 
 - (void)sleepTouched {
@@ -425,19 +445,52 @@ static const NSTimeInterval kBackgroundGrace = 30;
         _picker.hidden = YES;
         _picker.connected = YES;
         _picker.message = nil;
+        [self setRetrying:NO];
+        UIApplication.sharedApplication.idleTimerDisabled = !_dark; // a monitor does not lock by itself
+        if (_modeToast) { [self showToast:_modeToast]; _modeToast = nil; }
+        _restartUntil = nil;
         return;
     }
     _picker.connected = NO;
     _picker.connectedName = nil;
+    [self setRetrying:YES];
+    // no session: the screen may sleep (auto-lock); the automatic return still runs while it is on
+    UIApplication.sharedApplication.idleTimerDisabled = NO;
     [self updateAdvert];
     if (!ours) _picker.message = status;
-    [self showPicker];
+    NSTimeInterval left = _restartUntil.timeIntervalSinceNow;
+    if (left > 0) {
+        // keep the last picture while the switch brings the session back; the picker only if it does not
+        __weak IPDViewController *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(left * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            IPDViewController *s = weakSelf;
+            if (!s || s->_picker.connected) return;
+            s->_restartUntil = nil;
+            [s->_client clearPicture];
+            [s showPicker];
+        });
+    } else {
+        [self showPicker];
+    }
     [self tryAutoReturn]; // the session ended: head back to the last computer (after a grace period)
 }
 
 - (void)ipdClientStats:(NSString *)stats {
     _statsText = stats.length ? stats : nil;
     [self showStats];
+}
+
+// The stream size is fixed for a session: a change starts it over with the same computer (the virtual
+// display stays; only capture restarts).
+- (void)setLowLatency:(BOOL)on {
+    [NSUserDefaults.standardUserDefaults setBool:on forKey:kLowLatencyKey];
+    _client.lowLatency = on;
+    if (_client.connected) {
+        // the panel closes when the session is back and takes its message along: say it over the picture
+        _modeToast = on ? NSLocalizedString(@"Mode: low latency", nil) : NSLocalizedString(@"Mode: full sharpness", nil);
+        _restartUntil = [NSDate dateWithTimeIntervalSinceNow:3];
+        [_client restartSession];
+    }
 }
 
 - (void)setStatsShown:(BOOL)shown {
@@ -492,7 +545,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
 
 @implementation IPDAppDelegate
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)options {
-    app.idleTimerDisabled = YES; // keep the screen on while used as a monitor
+    app.idleTimerDisabled = NO; // on only during a session (the computer list may let the iPad lock)
     NSLog(@"ipd: app launched");
     self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     self.window.rootViewController = [IPDViewController new];

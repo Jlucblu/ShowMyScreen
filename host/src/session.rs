@@ -44,8 +44,39 @@ use std::time::Duration;
 const QUEUE_DEPTH: usize = 3;
 /// ~5 ms per packet: about 0.3 s of slack before audio is dropped.
 const AUDIO_QUEUE_DEPTH: usize = 64;
-/// Frequent tiny pings keep the iPad's Wi-Fi radio from dozing between frames (and keep RTT fresh).
-const PING_INTERVAL_US: u64 = 100_000;
+/// When to ping the client. Over Wi-Fi tiny pings keep the iPad's radio from dozing (a dozing radio
+/// delays the next frame by up to its wake interval), but only when nothing else went out: frames and
+/// audio keep it awake as well, so while they flow a ping only refreshes the RTT and proves the link (the
+/// silence gate wants a PONG within 1 s). Over USB there is no radio: a ping now and then is enough.
+/// Every ping costs the iPad a wake-up and a PONG (backlog 9, 10.3).
+#[derive(Clone, Copy, Debug)]
+struct PingPlan {
+    /// ping when nothing went out for this long (Wi-Fi), 0 = never just for that (USB)
+    keep_awake_us: u64,
+    /// ping at least this often anyway
+    every_us: u64,
+    last_ping_us: u64,
+}
+
+impl PingPlan {
+    fn wifi() -> Self {
+        PingPlan { keep_awake_us: 100_000, every_us: 250_000, last_ping_us: 0 }
+    }
+    fn usb() -> Self {
+        PingPlan { keep_awake_us: 0, every_us: 500_000, last_ping_us: 0 }
+    }
+    /// `last_media_us`: when a frame or an audio packet last went to the client.
+    fn due(&self, now_us: u64, last_media_us: u64) -> bool {
+        let since_ping = now_us.saturating_sub(self.last_ping_us);
+        if since_ping >= self.every_us {
+            return true;
+        }
+        self.keep_awake_us > 0 && since_ping >= self.keep_awake_us && now_us.saturating_sub(last_media_us) >= self.keep_awake_us
+    }
+    fn sent(&mut self, now_us: u64) {
+        self.last_ping_us = now_us;
+    }
+}
 
 /// Adaptive bitrate: back off fast when frames pile up, creep back up when the link is calm.
 /// Over USB the link never congests, so it simply stays at the maximum.
@@ -223,6 +254,8 @@ struct Stats {
     link: &'static str,
     /// "TCP" or "UDP": how video travels right now
     transport: &'static str,
+    /// the stream's size in pixels, shown after the transport (it depends on the client's low-latency choice)
+    size: (u32, u32),
     acked: u32,
     last_pong_us: u64,
     /// the window that the last report() summarized, for the bitrate controller
@@ -233,6 +266,10 @@ struct Stats {
     ltr: HashMap<u32, i64>,
     /// tokens of long-term references the client showed, for the encoder (the writer hands them over)
     ltr_acks: Vec<i64>,
+    /// audio bytes sent in this window (the host log shows the real audio bitrate)
+    audio_bytes: u64,
+    /// when a frame or an audio packet last went to the client (pings fill only the gaps)
+    last_media_us: u64,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -269,19 +306,22 @@ impl Stats {
         let tgt = self.target_kbps as f64 / 1000.0;
         let link = self.link;
         let transport = self.transport;
+        let (w, h) = self.size;
         let ru = format!(
-            "{link} · {transport} · {fps} fps  {mbps:.1}/{tgt:.0} Мбит/с  задержка {lat:.1} мс (p95 {p95:.1})  захват+кодер {enc:.1} мс  rtt {rtt:.1} мс  пропущено {dropped}"
+            "{link} · {transport} · {w}×{h} · {fps} fps  {mbps:.1}/{tgt:.0} Мбит/с  задержка {lat:.1} мс (p95 {p95:.1})  захват+кодер {enc:.1} мс  rtt {rtt:.1} мс  пропущено {dropped}"
         );
         let en = format!(
-            "{link} · {transport} · {fps} fps  {mbps:.1}/{tgt:.0} Mbit/s  latency {lat:.1} ms (p95 {p95:.1})  capture+encode {enc:.1} ms  rtt {rtt:.1} ms  dropped {dropped}"
+            "{link} · {transport} · {w}×{h} · {fps} fps  {mbps:.1}/{tgt:.0} Mbit/s  latency {lat:.1} ms (p95 {p95:.1})  capture+encode {enc:.1} ms  rtt {rtt:.1} ms  dropped {dropped}"
         );
-        // the touch-path measurement goes to the host log only: the overlay stays short
+        // the touch-path and audio measurements go to the host log only: the overlay stays short
+        let en_audio = if self.audio_bytes > 0 { format!("{en}  audio {} kbit/s", self.audio_bytes * 8 / 1000) } else { en.clone() };
+        self.audio_bytes = 0;
         let log = match self.input.take() {
             Some(i) => format!(
-                "{en}  touch {} moves, gap max {:.0} ms, uplink p95 +{:.0} ms, to capture {:.1} ms",
-                i.moves, i.max_gap_ms, i.uplink_p95_ms, i.to_capture_ms
+                "{en_audio}  touch {} moves, gap max {:.0} ms, uplink p95 +{:.0} ms, to capture {:.1} ms, to shown {:.0} ms",
+                i.moves, i.max_gap_ms, i.uplink_p95_ms, i.to_capture_ms, i.to_shown_ms
             ),
-            None => en.clone(),
+            None => en_audio,
         };
         let pong_age_ms = if self.last_pong_us == 0 { 0.0 } else { now_us().saturating_sub(self.last_pong_us) as f64 / 1000.0 };
         let rtt_ms = median_ms(&mut self.rtts);
@@ -361,6 +401,20 @@ impl Audio<'_> {
         }
         mode
     }
+}
+
+/// The stream size for a client that prefers low latency: at most 1280×960 worth of pixels, the same
+/// aspect ratio, multiples of 16 (whole macroblocks). The iPad 4 decodes a 1664×1248 frame in ~14 ms and
+/// a 1280×960 one in ~10.5 ms (keyframes 33 → 16 ms; BACKLOG 10.1), at the cost of a softer picture.
+fn low_latency_size(w: u32, h: u32) -> (u32, u32) {
+    const MAX_PIXELS: f64 = 1280.0 * 960.0;
+    let px = w as f64 * h as f64;
+    if px <= MAX_PIXELS {
+        return (w, h);
+    }
+    let k = (MAX_PIXELS / px).sqrt();
+    let round16 = |v: f64| ((v / 16.0).floor() as u32 * 16).max(16);
+    (round16(w as f64 * k), round16(h as f64 * k))
 }
 
 fn send(w: &Mutex<Tx>, ty: u8, parts: &[&[u8]]) -> std::io::Result<()> {
@@ -451,7 +505,10 @@ pub fn run(
     if hello.version != VERSION {
         bail!("incompatible protocol version {} (need {VERSION})", hello.version);
     }
-    let params = StreamParams { fps: base.fps.min(hello.max_fps.max(1) as u32), ..*base };
+    let mut params = StreamParams { fps: base.fps.min(hello.max_fps.max(1) as u32), ..*base };
+    if hello.low_latency {
+        (params.width, params.height) = low_latency_size(params.width, params.height);
+    }
 
     // one session at a time: USB takes over from Wi-Fi, otherwise the newcomer is told we are busy
     let _holding = match hub.claim(link, peer, cancel) {
@@ -489,7 +546,14 @@ pub fn run(
     pipe.sink.attach(tx);
     pipe.stream.request_keyframe(); // a reused pipeline re-sends its last image as a keyframe
     let (sink, stream): (&Sink, &dyn Stream) = (&pipe.sink, &*pipe.stream);
-    eprintln!("stream: {}x{} @ {} fps, {} kbit/s", params.width, params.height, params.fps, params.bitrate_kbps);
+    eprintln!(
+        "stream: {}x{} @ {} fps, {} kbit/s{}",
+        params.width,
+        params.height,
+        params.fps,
+        params.bitrate_kbps,
+        if hello.low_latency { " (low latency: the client asked for a smaller stream)" } else { "" }
+    );
 
     let (atx, arx) = sync_channel::<AudioPacket>(AUDIO_QUEUE_DEPTH);
     let audio = Audio { wanted: hello.wants_audio, mode: &AUDIO_SWITCH, tx: atx, capture: Mutex::new(None) };
@@ -504,7 +568,11 @@ pub fn run(
     let media = Media { udp: &udp, key: udp_key, up_key, peer: peer_addr, input: Mutex::new(InputMerge::default()) };
     let alive = AtomicBool::new(true);
     let left = AtomicBool::new(false);
-    let stats = Mutex::new(Stats { link: if link == Link::Usb { "USB" } else { "Wi-Fi" }, ..Default::default() });
+    let stats = Mutex::new(Stats {
+        link: if link == Link::Usb { "USB" } else { "Wi-Fi" },
+        size: (params.width, params.height),
+        ..Default::default()
+    });
     let res = std::thread::scope(|sc| {
         let rd = sc.spawn(|| {
             let r = reader_loop(&mut link_rx, stream, &stats, &audio, &writer, &media, &left, hello.recovery);
@@ -513,7 +581,7 @@ pub fn run(
             r
         });
         let au = sc.spawn(|| {
-            let r = audio_loop(arx, &writer, &alive, &udp, hello.opus);
+            let r = audio_loop(arx, &writer, &alive, &udp, hello.opus, &stats);
             alive.store(false, Ordering::SeqCst);
             r
         });
@@ -611,14 +679,21 @@ fn input_loop(media: &Media, stream: &dyn Stream, stats: &Mutex<Stats>, w: &Mute
                 if !confirmed {
                     confirmed = true;
                     // the client keeps moves on TCP until it hears this
-                    if send(w, h2c::INPUT_UDP, &[]).is_ok() {
+                    // flags: bit 0 = "shown at" datagrams understood
+                    if send(w, h2c::INPUT_UDP, &[&[1u8]]).is_ok() {
                         eprintln!("input over UDP");
                     }
                 }
             }
             crate::input::KIND_SHOWN => {
                 for id in p.chunks_exact(4) {
-                    frame_shown(stats, u32::from_be_bytes([id[0], id[1], id[2], id[3]]));
+                    frame_shown(stats, u32::from_be_bytes([id[0], id[1], id[2], id[3]]), None);
+                }
+            }
+            crate::input::KIND_SHOWN_AT => {
+                for c in p.chunks_exact(8) {
+                    let id = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+                    frame_shown(stats, id, Some(u32::from_be_bytes([c[4], c[5], c[6], c[7]])));
                 }
             }
             crate::input::KIND_NACK => {
@@ -629,10 +704,14 @@ fn input_loop(media: &Media, stream: &dyn Stream, stats: &Mutex<Stats>, w: &Mute
     }
 }
 
-/// The client handed a frame to its display (FRAME_SHOWN over TCP or UDP).
-fn frame_shown(stats: &Mutex<Stats>, id: u32) {
+/// The client handed a frame to its display (FRAME_SHOWN over TCP or UDP), at `client_ms` on its clock
+/// if it said.
+fn frame_shown(stats: &Mutex<Stats>, id: u32, client_ms: Option<u32>) {
     let now = now_us();
     let mut s = stats.lock().unwrap();
+    if let Some(ms) = client_ms {
+        s.input.on_shown(id, ms);
+    }
     if let Some(cap) = s.inflight.remove(&id) {
         s.acked += 1;
         let one_way = s.rtt_us / 2;
@@ -658,7 +737,7 @@ fn nack(media: &Media, p: &[u8]) -> std::io::Result<()> {
 }
 
 /// Sends captured audio as it arrives; the format goes out first and whenever it changes.
-fn audio_loop(rx: Receiver<AudioPacket>, w: &Mutex<Tx>, alive: &AtomicBool, udp: &Mutex<Option<UdpTx>>, opus: bool) -> Result<()> {
+fn audio_loop(rx: Receiver<AudioPacket>, w: &Mutex<Tx>, alive: &AtomicBool, udp: &Mutex<Option<UdpTx>>, opus: bool, stats: &Mutex<Stats>) -> Result<()> {
     let mut format = (0u32, 0u8);
     let mut enc: Option<crate::audio_codec::OpusEnc> = None; // None: PCM (an older client, or a rate Opus does not take)
     while alive.load(Ordering::SeqCst) {
@@ -677,6 +756,13 @@ fn audio_loop(rx: Receiver<AudioPacket>, w: &Mutex<Tx>, alive: &AtomicBool, udp:
             Some(e) => e.push(&pkt.pcm),
             None => vec![pkt.pcm],
         };
+        {
+            let mut s = stats.lock().unwrap();
+            s.audio_bytes += packets.iter().map(|p| p.len() as u64).sum::<u64>();
+            if !packets.is_empty() {
+                s.last_media_us = now_us();
+            }
+        }
         for p in packets {
             let mut u = udp.lock().unwrap();
             match u.as_mut() {
@@ -709,9 +795,9 @@ fn writer_loop(
     let mut udp_sock: Option<std::net::UdpSocket> = None; // paced sending happens outside the lock
     let mut frame_id: u32 = 0;
     let mut waiting_key = true;
-    let mut next_ping = 0u64;
     let mut next_report = now_us() + 1_000_000;
     let wifi = stats.lock().unwrap().link == "Wi-Fi";
+    let mut ping = if wifi { PingPlan::wifi() } else { PingPlan::usb() };
     let t_start = std::time::Instant::now();
     let mut first_frame = true;
     let mut rate = if wifi { RateControl::for_wifi(p.bitrate_kbps.min(wifi_kbps)) } else { RateControl::new(p.bitrate_kbps) };
@@ -745,10 +831,10 @@ fn writer_loop(
             eprintln!("audio mode: {m:?}");
             send(w, h2c::AUDIO_STATE, &[&[m as u8]])?;
         }
-        if now >= next_ping {
-            send(
-                    w, h2c::PING, &[&now.to_be_bytes()])?;
-            next_ping = now + PING_INTERVAL_US;
+        let last_media = stats.lock().unwrap().last_media_us;
+        if ping.due(now, last_media) {
+            send(w, h2c::PING, &[&now.to_be_bytes()])?;
+            ping.sent(now);
         }
         if wifi {
             let last_pong = stats.lock().unwrap().last_pong_us;
@@ -852,10 +938,11 @@ fn writer_loop(
                         }
                         s.ltr.insert(frame_id, token);
                     }
-                    s.input.on_frame(capture_us);
+                    s.input.on_frame(capture_us, frame_id);
                     s.encode.push(now_us().saturating_sub(capture_us));
                     s.frames += 1;
                     s.bytes += data.len() as u64;
+                    s.last_media_us = now_us();
                 }
                 let prepared = {
                     let mut u = udp.lock().unwrap();
@@ -913,7 +1000,10 @@ fn reader_loop(
     loop {
         let (ty, p) = r.recv()?;
         match ty {
-            c2h::FRAME_SHOWN if p.len() >= 4 => frame_shown(stats, u32::from_be_bytes([p[0], p[1], p[2], p[3]])),
+            c2h::FRAME_SHOWN if p.len() >= 4 => {
+                let ms = (p.len() >= 8).then(|| u32::from_be_bytes([p[4], p[5], p[6], p[7]]));
+                frame_shown(stats, u32::from_be_bytes([p[0], p[1], p[2], p[3]]), ms)
+            }
             c2h::PONG if p.len() >= 8 => {
                 let sent = u64::from_be_bytes(p[..8].try_into().unwrap());
                 let mut s = stats.lock().unwrap();
@@ -1034,6 +1124,58 @@ fn reader_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Wi-Fi: 10 pings a second on a still screen (the radio must not doze), 4 while frames or audio flow.
+    #[test]
+    fn wifi_pings_fill_the_gaps() {
+        let count = |media_every_us: Option<u64>| {
+            let mut p = PingPlan::wifi();
+            let (mut n, mut last_media) = (0, 0);
+            for t in (1_000_000..2_000_000u64).step_by(1_000) {
+                if let Some(e) = media_every_us {
+                    if t % e == 0 {
+                        last_media = t;
+                    }
+                }
+                if p.due(t, last_media) {
+                    p.sent(t);
+                    n += 1;
+                }
+            }
+            n
+        };
+        assert_eq!(count(None), 10); // still screen, audio on the computer
+        assert_eq!(count(Some(10_000)), 4); // audio every 10 ms
+        assert_eq!(count(Some(40_000)), 4); // 25 fps
+        let slow = count(Some(200_000)); // 5 fps: the gaps between frames get a ping each
+        assert!((5..=10).contains(&slow), "{slow}");
+    }
+
+    #[test]
+    fn usb_pings_twice_a_second() {
+        let mut p = PingPlan::usb();
+        let n = (1_000_000..3_000_000u64).step_by(1_000).filter(|&t| p.due(t, 0) && { p.sent(t); true }).count();
+        assert_eq!(n, 4);
+    }
+
+    #[test]
+    fn the_overlay_shows_the_stream_size_after_the_transport() {
+        let mut s = Stats { link: "Wi-Fi", transport: "UDP", size: (1280, 960), ..Default::default() };
+        let (log, overlay) = s.report(false);
+        assert!(overlay.starts_with("Wi-Fi · UDP · 1280×960 · 0 fps"), "{overlay}");
+        assert!(log.starts_with("Wi-Fi · UDP · 1280×960 · "), "{log}");
+        assert!(s.report(true).1.starts_with("Wi-Fi · UDP · 1280×960 · "));
+    }
+
+    #[test]
+    fn low_latency_stream_size() {
+        assert_eq!(low_latency_size(1664, 1248), (1280, 960)); // the iPad 4
+        assert_eq!(low_latency_size(1280, 960), (1280, 960));
+        assert_eq!(low_latency_size(1024, 768), (1024, 768)); // already small: kept
+        let (w, h) = low_latency_size(1920, 1080);
+        assert!(w % 16 == 0 && h % 16 == 0 && w * h <= 1280 * 960, "{w}x{h}");
+        assert!((w as f64 / h as f64 - 16.0 / 9.0).abs() < 0.03, "{w}x{h}");
+    }
 
     fn w(frames: u32, p95_ms: f64, dropped: u32) -> Window {
         Window { frames, p95_ms, dropped, acked: frames, pong_age_ms: 100.0, ..Default::default() }
@@ -1219,10 +1361,10 @@ mod tests {
             s.inflight.insert(8, 2);
             s.ltr.insert(7, 53); // frame 7 carried LTR token 53
         }
-        frame_shown(&stats, 8);
+        frame_shown(&stats, 8, None);
         assert!(stats.lock().unwrap().ltr_acks.is_empty());
-        frame_shown(&stats, 7);
-        frame_shown(&stats, 7); // a repeated acknowledgement
+        frame_shown(&stats, 7, None);
+        frame_shown(&stats, 7, None); // a repeated acknowledgement
         assert_eq!(stats.lock().unwrap().ltr_acks, vec![53]);
     }
 

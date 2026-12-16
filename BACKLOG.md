@@ -2,6 +2,31 @@
 
 ## Done
 
+### 2026-12-16
+- **Client: the picture stays while the low-latency switch restarts a session** (checked on the device
+  05:53, 8 switches over the cable on the Mac: no empty screen, back in < 1 s). The
+  picker was not the flash on the Mac over the cable: the ending session cleared the image
+  (`flushAndRemoveImage`) and the stats line, so the screen stayed empty for the 0.2–0.5 s until the computer
+  dialed back. A restart now keeps both; cleared only if the session does not return within 3 s.
+- **Slow Wi-Fi return after pulling the cable (05:44, to diagnose):** the iPad dialed 2 s after the pull, the
+  host started a session but printed no stats for 7 s (its loop blocked on a socket the iPad did not read);
+  two extra TCP connections never finished the handshake; the next automatic return 6 s later worked. The
+  host did not knock. The iPad's own lines (dial, session start / end and why) went only to NSLog — they now
+  reach the host log with the next session, the host logs the peer port to match them. A pull at 05:55:21
+  went normally: dial 2 s later (the 1.5 s grace), one connection, picture at 05:55:24. The slow case is
+  rare (~1 %); the new lines will show it when it happens again.
+- **Linux: the low-latency switch restarts capture instead of ending the session.** A new stream size
+  restarts capture on the same display; the host waited for a new virtual monitor, but on Linux the
+  monitor lives as long as the display and keeps its name (Meta-0), so it gave up after 3 s and the session
+  ended. The kept monitor is reused now: capture in the new size in ~200 ms, the laptop's screens are not
+  reconfigured. Tested on Wi-Fi and USB (`still_listed`, test in linux.rs).
+- **Client: no picker flash when the switch restarts a cable session** (to build and check on the device).
+  On USB the iPad closes its session and the computer dials back ~0.5 s later; meanwhile the picker showed
+  for a moment (not on Wi-Fi, where the iPad dials itself). For 3 s after the switch the last picture
+  stays; the picker comes only if the session does not return. Open question: the Mac host shows no
+  flash — probably it dials back faster (on Linux: the 300 ms usbmuxd poll + ~200 ms capture restart before
+  the session counts as connected); not measured.
+
 ### 2026-12-15
 - **A dead cable session no longer locks the iPad out** (seen 04:42: the USB link stalled, the host kept
   the session for 36 s and refused the iPad's Wi-Fi attempts as "busy" four times): when the reader stops,
@@ -235,6 +260,18 @@
      loop 100 ms; capture tick timer every 50 ms (`IPDStream tick`, also while the display lingers);
      HiDPI mode check every 1 s while a virtual display exists.
    - *Safety net:* a Bonjour look (2–3 s) every 4 s for up to 10 minutes after a lost Wi-Fi session.
+   **Done 2026-12-16 (to measure on the device):** the iPad's screen may sleep when no session runs
+   (auto-lock; during a session it stays on, as before); the 3 s return timer runs only while
+   disconnected; Bonjour browsing only while the panel is on screen; pings (10.3): over USB twice a
+   second, over Wi-Fi 10/s only on a still screen (the radio must not doze) and 4/s while frames or
+   audio flow. Measured before: the host idles at ~0.1 % CPU and ~1–1.5 wake-ups/s (the 300 ms usbmuxd
+   poll is not worth changing); in a USB session ~6 % CPU, 12–18 wake-ups/s. The iPad on battery with
+   the panel showing and no session: 580–680 mA (the screen); FRAME_SHOWN per frame stays (latency and
+   long-term references need it).
+   **Measured 2026-12-16** (Wi-Fi session on battery, brightness 19 %, 3 min each, similar content):
+   before ~725–735 mA, after ~765 mA (with 35 fps instead of 27) — no gain inside a session within the
+   noise: the screen, the radio (kept awake on purpose) and the decoder dominate. The real saving is
+   outside sessions: the screen now sleeps instead of drawing 580–680 mA. Closed.
    Ideas: let the iPad screen sleep when no session runs; pings every 250–500 ms on USB (only Wi-Fi needs
    them to keep the radio up) and an adaptive rate on Wi-Fi; event-driven USB detection; stop the 3 s timer
    while connected; FRAME_SHOWN batched or every Nth frame.
@@ -246,6 +283,26 @@
     1. *Measure what is not measured* — probably the largest share of real latency: the wait for the Mac's
        compositor before capture and for the iPad's refresh after decode (up to 16.7 ms each at 60 Hz), the
        iPad 4's decode time (decode with VTDecompressionSession to time it), touch → photon.
+       **Decode measured 2026-12-16** (`host/macos/stream-sample.sh` → `client/tools/decode_bench.m` on the
+       iPad over SSH, 10 s of a synthetic desktop encoded like the host): the A6X takes **14.2 ms per P-frame
+       at 1664×1248** (p95 15, even for 4 KB frames), **30–35 ms per keyframe** (260 KB). By size: 1280×960
+       10.5 ms, 1024×768 8.5 ms (P-frames of 15 KB); 2048×1536 is refused (-12910, level 4.2). Roughly
+       5 ms + 4.4 ms per megapixel + a little per KB. The same stream on the Mac: 2–3 ms. So the iPad's
+       decode (plus the wait for its next refresh, ~8 ms on average) is a larger share than capture + encode
+       (6 ms). Touch → frame handed to the iPad's display is logged as "to shown" (client clock).
+       **Measured 2026-12-16 02:33–02:35** (seconds with ≥ 20 moves, medians): USB — uplink +1 ms, move →
+       capture **15 ms**, capture → shown 6.9 ms (encode 4.8), to shown 21 ms; Wi-Fi — move → capture 6.9 ms,
+       capture → shown 14.6 ms, to shown 19 ms, but uplink p95 +87 ms (moves bunched by the radio). With
+       decode (14 ms) and the wait for the refresh (~8 ms): **touch → photon ≈ 43 ms on USB**, plus the touch
+       scan and the panel. Odd: move → capture is 15 ms on USB in every second (56–58 fps) but 3–7 ms on
+       Wi-Fi after the first seconds (16–18 ms at its start) — the largest part the host controls; find out
+       why (SCK queue / frame pacing at a steady 60 fps? the TCP POINTER path?) before 10.2.
+       Decided 2026-12-16: USB is smooth enough, not worth it; latency on other hosts is judged by
+       measurements there.
+       **Low-latency switch** (2026-12-16, to check on the device): a speedometer icon in the iPad's panel
+       asks for a stream of at most 1280×960 (HELLO flags bit 3; ~4 ms less decode per frame, keyframes
+       33 → 16 ms, a softer picture). Remembered on the iPad; a change restarts the session with the same
+       computer (Wi-Fi: the iPad dials again; USB: the computer dials back).
     2. *USB: capture + encode is ~70% of the measured latency* (6 of 8.7 ms; transfer 1–2 ms). Capture at
        the stream size (1664×1248) instead of scaling from 2048×1536; slice encoding so the transfer starts
        before the frame is done; large frames (keyframes, full-screen changes) make the 17 ms tail.
@@ -313,6 +370,11 @@
        has no intra-refresh): after a loss the host sends a small recovery P-frame from a reference the
        iPad has shown (PROTOCOL.md, Recovery frames). To check on the device: that the A6X decoder takes
        them (otherwise the display layer fails and the client falls back to a keyframe). Was: (a burst that causes more loss) — intra-refresh / slices, see 10.3.
+       Seen working on the iPad 2026-12-15 (21 losses in 37 min, no display-layer failure).
+       **Other hosts (decided 2026-12-16):** each platform's hardware encoder (VideoToolbox, NVENC / VA-API,
+       Media Foundation) with the recovery frames of the common protocol (LTR where the encoder has it,
+       otherwise a keyframe); not a single software encoder for all. OpenH264 only as a fallback where no
+       hardware encoder works.
 
 12. ~~**Sound switch in the desktop app.**~~ done 2026-12-15 for the macOS menu ("Sound on iPad" / "Sound on
     This Computer", also between sessions); Linux and Windows when they get a menu. Where the sound plays (iPad / computer) can only be changed on
@@ -321,6 +383,13 @@
     the reply to AUDIO_MODE), so the iPad's switch shows the same state.
 
 ## Known issues
+- **Linux: fullscreen apps (XWayland games, Steam/Proton) can break when the iPad connects.** Measured
+  2026-12-16: on the virtual monitor's hotplug Mutter applies its defaults — the laptop panel goes to its
+  preferred 60 Hz and scale 1.333 — and ~1.3 s later the host restores 165 Hz / 1.0: two mode and scale
+  changes in a row. A stored layout cannot match: the virtual monitor's serial is a counter (0x23, 0x24…)
+  and cannot be set; monitors.xml is read only at login. Keeping the monitor for the host's lifetime was
+  rejected (an empty screen nobody can reach). Workaround: windowed mode or minimize before connecting.
+  Switching the stream size or reconnecting within the linger time does not reconfigure.
 - Frozen picture after the Mac's screens slept (idle dimming): ScreenCaptureKit stops with "no displays
   to capture" and does not list the virtual display while asleep; the restart gave up after 3 s. It now
   keeps waiting (once a second) and resumes when the screens wake. To confirm on the device.
