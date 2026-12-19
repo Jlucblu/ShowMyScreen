@@ -1,4 +1,5 @@
 #include "IPDReassembly.h"
+#include "IPDBytes.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -9,6 +10,9 @@ static const double kNackAfter = 0.020;   // ask for missing chunks after this l
 static const double kNackEvery = 0.040;
 static const double kGiveUpAfter = 0.150; // then drop the frame and wait for a keyframe
 static const int kNacks = 3;
+// a gap of at most this many frames that showed late (datagrams held back by the radio) is waited for
+// from when it showed; a longer one is a blackout
+static const uint32_t kShortGapFrames = 8;
 // A keyframe is tens of times larger, so it is the frame a Wi-Fi blackout hits most often, and losing
 // it starts the wait over: it gets more time and more NACKs (within 32 slots at 60 fps).
 static const double kKeyGiveUpAfter = 0.400;
@@ -16,6 +20,14 @@ static const int kKeyNacks = 6;
 // Keyframe requests: at most this often (each one makes the host send a keyframe and counts as a lost
 // frame for its rate control).
 static const double kKeyRequestEvery = 0.300;
+
+// a frame no datagram of arrived, though a newer one did: asked for whole (a NACK listing no chunks)
+typedef struct {
+    bool used;
+    uint32_t frameId;
+    int nacks;
+    double firstAt, nackAt;
+} Whole;
 
 typedef struct {
     bool used;
@@ -40,10 +52,12 @@ struct IPDReasm {
     bool waitKey;       // a frame was lost: only a keyframe (and the frames after it) may follow
     double lastRequest;
     bool videoSinceRequest;
+    bool haveNewest;
+    uint32_t newest; // the newest frame a datagram arrived of
+    bool gapShown;   // a datagram of a frame after the one due next has arrived since it became due…
+    double gapSince; // …first at this time: the wait for the frame due counts from here
+    Whole whole[IPD_UDP_SLOTS];
 };
-
-static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
-static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
 static void say(IPDReasm *r, const char *fmt, ...) {
     if (!r->sink.log) return;
@@ -126,7 +140,7 @@ static bool keyPendingBefore(const IPDReasm *r, uint32_t id) {
 
 void ipd_reasm_datagram(IPDReasm *r, const uint8_t *b, size_t bl, double t) {
     if (!b || bl == 0) return;
-    if (!((b[0] == 1 && bl > 14) || (b[0] == 2 && bl > 16))) return;
+    if (!((b[0] == IPD_UDP_VIDEO && bl > 14) || (b[0] == IPD_UDP_PARITY && bl > 16))) return;
     r->videoSinceRequest = true;
     uint32_t id = rd32(b + 1), length = rd32(b + 10);
     uint16_t idx = rd16(b + 5), count = rd16(b + 7);
@@ -138,6 +152,7 @@ void ipd_reasm_datagram(IPDReasm *r, const uint8_t *b, size_t bl, double t) {
     if (!count || count > IPD_UDP_MAX_CHUNKS || idx >= count) return;
     // the length must need exactly `count` chunks
     if (length > (uint32_t)count * IPD_UDP_CHUNK || (count > 1 && length <= (uint32_t)(count - 1) * IPD_UDP_CHUNK)) return;
+    if (!r->haveNewest || (int32_t)(id - r->newest) > 0) { r->newest = id; r->haveNewest = true; }
     Slot *s = &r->slots[id % IPD_UDP_SLOTS];
     if (s->used && s->frameId != id) {
         if ((int32_t)(id - s->frameId) < 0) return; // a stale datagram must not evict a newer frame
@@ -145,7 +160,7 @@ void ipd_reasm_datagram(IPDReasm *r, const uint8_t *b, size_t bl, double t) {
     }
     if (!s->used) slotReset(s, id, count, flags, length, t);
     else if (s->count != count || s->length != length || s->flags != flags) return; // contradicts the frame
-    if (b[0] == 1) {
+    if (b[0] == IPD_UDP_VIDEO) {
         size_t n = bl - 14;
         if (n != chunkLen(s, idx)) return;
         if (!s->got[idx]) {
@@ -214,6 +229,7 @@ void ipd_reasm_tick(IPDReasm *r, double t) {
         r->next = best->frameId + 1;
         r->haveNext = true;
         r->nextSince = t;
+        r->gapShown = false;
         r->lastDelivered = t;
         r->videoSeen = 0;
         slotFree(best);
@@ -244,16 +260,43 @@ void ipd_reasm_tick(IPDReasm *r, double t) {
         }
     }
 
+    if (newer && !r->gapShown) { r->gapShown = true; r->gapSince = t; }
+
+    // frames no datagram of arrived, though a newer one did: ask for each whole (the host sends all its chunks)
+    if (r->haveNext && !r->waitKey && r->haveNewest) {
+        for (uint32_t id = r->next; (int32_t)(id - r->newest) < 0 && id - r->next < IPD_UDP_SLOTS; id++) {
+            const Slot *s = &slots[id % IPD_UDP_SLOTS];
+            if (s->used && s->frameId == id) continue;
+            Whole *w = &r->whole[id % IPD_UDP_SLOTS];
+            if (!w->used || w->frameId != id) *w = (Whole){.used = true, .frameId = id, .firstAt = t};
+            if (t - w->firstAt > kNackAfter && w->nacks < kNacks && (w->nacks == 0 || t - w->nackAt > kNackEvery)) {
+                if (r->sink.nack) r->sink.nack(r->sink.ctx, id, NULL, 0);
+                w->nacks++;
+                w->nackAt = t;
+            }
+        }
+    }
+
     // the frame due next is late: give up on it and on everything that depends on it, ask for a keyframe
     if (r->haveNext && !r->waitKey && newer) {
         Slot *s = &slots[r->next % IPD_UDP_SLOTS];
         bool have = s->used && s->frameId == r->next;
         double patience = have && restartPoint(s->flags) ? kKeyGiveUpAfter : kGiveUpAfter;
-        if (t - r->nextSince > patience) {
-            say(r, "UDP frame %u lost — waiting for a recovery frame or keyframe", r->next);
+        // from the later of: the frame before it shown, the gap first seen (datagrams the radio held back
+        // come in a bunch; the missing frame still gets its NACKs)
+        // — unless many frames are missing: after a blackout a recovery frame is quicker than repairs
+        bool shortGap = r->haveNewest && r->newest - r->next <= kShortGapFrames;
+        double since = shortGap && r->gapSince > r->nextSince ? r->gapSince : r->nextSince;
+        if (t - since > patience) {
+            char what[64];
+            const Whole *w = &r->whole[r->next % IPD_UDP_SLOTS];
+            if (have) snprintf(what, sizeof what, "%u of %u chunks, %d NACKs", s->have, s->count, s->nacks);
+            else snprintf(what, sizeof what, "no datagram of it arrived, %d NACKs", w->used && w->frameId == r->next ? w->nacks : 0);
+            say(r, "UDP frame %u lost (%s) — waiting for a recovery frame or keyframe", r->next, what);
             if (have) slotFree(s);
             r->next++;
             r->nextSince = t;
+            r->gapShown = false;
             r->waitKey = true;
             dropUndecodable(r);
             if (r->sink.lost) r->sink.lost(r->sink.ctx);

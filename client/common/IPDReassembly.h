@@ -7,6 +7,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define IPD_UDP_VIDEO 1
+#define IPD_UDP_PARITY 2
+#define IPD_UDP_AUDIO 3
+
 #define IPD_UDP_CHUNK 1200
 #define IPD_UDP_GROUP 10
 #define IPD_UDP_SLOTS 32
@@ -16,7 +20,7 @@ typedef struct {
     void *ctx;
     /// a complete frame, in order (frame bytes as sent: a keyframe with flags bit 1 starts with SPS/PPS)
     void (*deliver)(void *ctx, uint32_t frameId, uint8_t flags, const uint8_t *data, size_t length);
-    /// chunks to ask the host for again
+    /// chunks to ask the host for again; count 0 (missing NULL): the whole frame
     void (*nack)(void *ctx, uint32_t frameId, const uint16_t *missing, uint16_t count);
     void (*keyframeRequest)(void *ctx);
     /// the stream has a gap: the decoder must wait for a keyframe

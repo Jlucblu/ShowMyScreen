@@ -81,7 +81,6 @@ pub fn run_app() -> ! {
     std::process::exit(0)
 }
 
-/// Menu-bar status: Connected(device, link), Waiting or Error(message). No-op outside app mode.
 pub fn watch_power() {
     unsafe { ipd_mac_watch_power() }
 }
@@ -98,6 +97,7 @@ pub fn lid_closed() -> bool {
     unsafe { ipd_mac_lid_closed() != 0 }
 }
 
+/// Menu-bar status: Connected(device, link), Waiting or Error(message). No-op outside app mode.
 pub fn set_status(s: super::Status) {
     if !super::gui() {
         return;
@@ -130,8 +130,12 @@ pub fn run_main_loop() -> ! {
     }
 }
 
-fn cstr(buf: &[c_char]) -> String {
-    unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
+/// A C string from the shim (a filled buffer or a returned pointer); empty for NULL.
+fn from_c(p: *const c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
 
 struct MacDisplay {
@@ -144,9 +148,9 @@ pub fn create_display(o: &DisplayOptions) -> Result<Box<dyn Display>> {
     let mut info = [0 as c_char; 512];
     let id = unsafe { ipd_mac_display_create(o.width, o.height, o.hidpi as i32, o.refresh, info.as_mut_ptr(), info.len()) };
     if id == 0 {
-        bail!("failed to create the virtual display: {}", cstr(&info));
+        bail!("failed to create the virtual display: {}", from_c(info.as_ptr()));
     }
-    Ok(Box::new(MacDisplay { id, info: cstr(&info) }))
+    Ok(Box::new(MacDisplay { id, info: from_c(info.as_ptr()) }))
 }
 
 impl Drop for MacDisplay {
@@ -164,7 +168,7 @@ impl Display for MacDisplay {
         };
         if h.is_null() {
             unsafe { drop(Arc::from_raw(ctx as *const Sink)) };
-            bail!("failed to start capture: {}", cstr(&err));
+            bail!("failed to start capture: {}", from_c(err.as_ptr()));
         }
         Ok(Box::new(MacStream { handle: h, ctx, display: self.id }))
     }
@@ -262,7 +266,7 @@ pub fn start_audio(muted: bool, tx: SyncSender<AudioPacket>) -> Result<Box<dyn A
     let h = unsafe { ipd_mac_audio_start(muted as i32, on_audio, ctx, err.as_mut_ptr(), err.len()) };
     if h.is_null() {
         unsafe { drop(Box::from_raw(ctx as *mut SyncSender<AudioPacket>)) };
-        bail!("failed to start audio capture: {}", cstr(&err));
+        bail!("failed to start audio capture: {}", from_c(err.as_ptr()));
     }
     Ok(Box::new(MacAudio { handle: h, ctx }))
 }
@@ -355,12 +359,6 @@ fn mac_keycode(hid: u16) -> Option<u16> {
 
 // ---------- called from the menu (macos_app.m) ----------
 
-fn from_c(p: *const c_char) -> String {
-    if p.is_null() {
-        return String::new();
-    }
-    unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
-}
 
 /// "Show on iPad" was picked: connect to that iPad.
 #[no_mangle]
@@ -403,7 +401,7 @@ pub fn find_services(service_type: &str, wait: std::time::Duration) -> Vec<super
     let mut buf: Vec<FoundC> = (0..32).map(|_| FoundC { name: [0; 128], addr: [0; 64], port: 0, txt: [0; 512] }).collect();
     let ty = c(service_type);
     let n = unsafe { ipd_mac_find_services(ty.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, wait.as_millis() as i32) };
-    let text = |p: &[c_char]| unsafe { CStr::from_ptr(p.as_ptr()) }.to_string_lossy().into_owned();
+    let text = |p: &[c_char]| from_c(p.as_ptr());
     buf.iter()
         .take(n.max(0) as usize)
         .map(|f| super::Found {

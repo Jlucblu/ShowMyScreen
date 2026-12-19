@@ -52,7 +52,7 @@ fn blake2b(out: &mut [u8], msg: &[u8]) {
     unsafe { ffi::crypto_blake2b(out.as_mut_ptr(), out.len(), msg.as_ptr(), msg.len()) };
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -398,8 +398,7 @@ mod tests {
     #[test]
     fn datagram_bytes_match_the_client() {
         let dg = seal_datagram(&[7u8; 32], 0x0102030405060708, b"\x21hello");
-        let hex: String = dg.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hex, SEALED_HELLO);
+        assert_eq!(hex(&dg), SEALED_HELLO);
     }
     const SEALED_HELLO: &str = "0102030405060708702d9ab17edbc1bc11e548406c00eda02a8bdd33720c";
 

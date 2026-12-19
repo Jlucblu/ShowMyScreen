@@ -1,4 +1,4 @@
-//! Opus for system audio (see AUDIO_CONFIG in PROTOCOL.md): ~96 kbit/s instead of 1.5 Mbit/s of PCM,
+//! Opus for system audio (see AUDIO_CONFIG in PROTOCOL.md): ~192 kbit/s instead of 1.5 Mbit/s of PCM,
 //! which on the iPad's Wi-Fi was about 40 % of the air time. libopus is vendored in third_party/opus and
 //! built by build.rs, the same code on every host and on the iPad.
 use std::os::raw::{c_int, c_void};
@@ -42,15 +42,16 @@ impl OpusEnc {
             return None;
         }
         unsafe {
-            opus_encoder_ctl(st, OPUS_SET_BITRATE_REQUEST, 48_000 * channels as c_int);
-            opus_encoder_ctl(st, OPUS_SET_COMPLEXITY_REQUEST, 5 as c_int);
+            // 96 kbit/s a channel: at 48 the treble of strings and wind was audibly thinner than PCM
+            opus_encoder_ctl(st, OPUS_SET_BITRATE_REQUEST, 96_000 * channels as c_int);
+            opus_encoder_ctl(st, OPUS_SET_COMPLEXITY_REQUEST, 10 as c_int);
         }
         Some(OpusEnc { st, channels: channels as usize, frame: rate as usize / 100, buf: Vec::new() })
     }
 
     /// Takes PCM as it arrives (s16 little-endian, interleaved); returns the packets now complete.
     pub fn push(&mut self, pcm_le: &[u8]) -> Vec<Vec<u8>> {
-        self.buf.extend(pcm_le.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        self.buf.extend(pcm_le.as_chunks::<2>().0.iter().copied().map(i16::from_le_bytes));
         let step = self.frame * self.channels;
         let mut out = Vec::new();
         let mut used = 0;
@@ -133,7 +134,7 @@ mod tests {
         };
         let (ti, to) = (treble(&input[4800..]), treble(&out[4800..]));
         eprintln!("Opus: {kbps:.0} kbit/s, treble ratio in {ti:.2} out {to:.2}");
-        assert!((70.0..=130.0).contains(&kbps), "{kbps:.0} kbit/s");
+        assert!((150.0..=230.0).contains(&kbps), "{kbps:.0} kbit/s");
         assert!(to > ti * 0.75, "treble lost: {to:.2} vs {ti:.2}");
     }
 
@@ -163,7 +164,7 @@ mod tests {
         let pkts = e.push(&pcm);
         assert_eq!(pkts.len(), 50);
         let bytes: usize = pkts.iter().map(|p| p.len()).sum();
-        assert!(bytes * 8 < pcm.len(), "{bytes} bytes of Opus for {} of PCM", pcm.len()); // < 1/8 of the size
+        assert!(bytes * 6 < pcm.len(), "{bytes} bytes of Opus for {} of PCM", pcm.len()); // < 1/6 of the size
         let mut err = 0;
         let d = unsafe { opus_decoder_create(rate as i32, ch as c_int, &mut err) };
         let mut out: Vec<i16> = Vec::new();
@@ -175,8 +176,8 @@ mod tests {
         }
         unsafe { opus_decoder_destroy(d) };
         // left channel, past the start-up; the codec delays the signal a little: best alignment within 10 ms
-        let input: Vec<f64> = pcm.chunks_exact(4).map(|b| i16::from_le_bytes([b[0], b[1]]) as f64).collect();
-        let output: Vec<f64> = out.chunks_exact(2).map(|s| s[0] as f64).collect();
+        let input: Vec<f64> = pcm.as_chunks::<4>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]]) as f64).collect();
+        let output: Vec<f64> = out.as_chunks::<2>().0.iter().map(|s| s[0] as f64).collect();
         let best = (0..480)
             .map(|lag| {
                 let (a, b) = (&input[2400..20000], &output[2400 + lag..20000 + lag]);

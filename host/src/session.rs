@@ -194,9 +194,9 @@ impl RateControl {
     }
 }
 
-/// The client stopped answering pings (a radio blackout, a locked iPad): video into the void only fills
-/// the air and the queues that the first answer has to get through. Hold it after a second without a
-/// PONG; the first PONG resumes it with a keyframe.
+/// The client fell silent (a radio blackout, a locked iPad): video into the void only fills the air and
+/// the queues that the first answer has to get through. Hold it after a second with nothing from the
+/// iPad (no PONG, confirmation, NACK or input, over TCP or UDP); the first word resumes it with a keyframe.
 #[derive(Default)]
 struct SilenceGate {
     silent: bool,
@@ -211,9 +211,9 @@ enum Silence {
 impl SilenceGate {
     const AFTER_US: u64 = 1_000_000;
 
-    /// `last_pong_us` is 0 before the first PONG. Returns a change, once.
-    fn update(&mut self, now_us: u64, last_pong_us: u64) -> Option<Silence> {
-        let silent = last_pong_us != 0 && now_us.saturating_sub(last_pong_us) > Self::AFTER_US;
+    /// `last_heard_us` is 0 before anything came. Returns a change, once.
+    fn update(&mut self, now_us: u64, last_heard_us: u64) -> Option<Silence> {
+        let silent = last_heard_us != 0 && now_us.saturating_sub(last_heard_us) > Self::AFTER_US;
         if silent == self.silent {
             return None;
         }
@@ -258,6 +258,9 @@ struct Stats {
     size: (u32, u32),
     acked: u32,
     last_pong_us: u64,
+    /// when anything came from the iPad (TCP or UDP): the silence gate's proof of life. A PONG alone
+    /// is not enough: it rides TCP, which a Wi-Fi hiccup holds back while UDP confirmations get through.
+    last_heard_us: u64,
     /// the window that the last report() summarized, for the bitrate controller
     last: Window,
     /// the touch path: how pointer moves arrive and how soon a frame shows them
@@ -281,13 +284,17 @@ struct Window {
     overflow: u32,
     /// frames the client confirmed in this window
     acked: u32,
-    /// time since the last PONG, ms
+    /// time since anything came from the iPad, ms
     pong_age_ms: f64,
     /// median RTT of the window, ms (0: no pong came back)
     rtt_ms: f64,
 }
 
 impl Stats {
+    fn heard(&mut self, now_us: u64) {
+        self.last_heard_us = now_us;
+    }
+
     /// Returns the line for the host log (English) and for the client overlay (in its language).
     fn report(&mut self, client_ru: bool) -> (String, String) {
         fn avg(v: &[u64]) -> f64 {
@@ -323,7 +330,7 @@ impl Stats {
             ),
             None => en_audio,
         };
-        let pong_age_ms = if self.last_pong_us == 0 { 0.0 } else { now_us().saturating_sub(self.last_pong_us) as f64 / 1000.0 };
+        let pong_age_ms = if self.last_heard_us == 0 { 0.0 } else { now_us().saturating_sub(self.last_heard_us) as f64 / 1000.0 };
         let rtt_ms = median_ms(&mut self.rtts);
         self.rtts.clear();
         self.last =
@@ -469,13 +476,12 @@ pub fn run(
         device = name.clone();
         udp_key = Some(txc.udp_key());
         up_key = Some(rxc.udp_key());
-        // the iPad's Wi-Fi drops out for seconds at a time; ride that out instead of ending the session
-        reader.set_read_timeout_conn(Some(Duration::from_secs(15)))?;
         eprintln!("link: encrypted, device '{name}'");
         let mut rx = Rx { conn: reader, cipher: Some(rxc) };
         // the iPad may be showing another computer and ask its user first (up to 30 s)
         rx.conn.set_read_timeout_conn(Some(Duration::from_secs(60)))?;
         let (ty, payload) = rx.recv()?;
+        // the iPad's Wi-Fi drops out for seconds at a time; ride that out instead of ending the session
         rx.conn.set_read_timeout_conn(Some(Duration::from_secs(15)))?;
         if ty == c2h::BUSY {
             return Err(Declined.into());
@@ -520,7 +526,7 @@ pub fn run(
     };
     eprintln!("session ready to stream after {} ms (handshake + HELLO)", t0.elapsed().as_millis());
     crate::knock::session_started();
-    crate::platform::set_status(crate::platform::Status::Connected(&device, if link == Link::Usb { "USB" } else { "Wi-Fi" }));
+    crate::platform::set_status(crate::platform::Status::Connected(&device, link.label()));
     // GNOME refuses new screencast sessions while the screen is locked: keep the link, let the iPad go
     // dark (SLEEP) and try again every second until the screen is unlocked or the iPad goes away
     let mut waiting = false;
@@ -569,7 +575,7 @@ pub fn run(
     let alive = AtomicBool::new(true);
     let left = AtomicBool::new(false);
     let stats = Mutex::new(Stats {
-        link: if link == Link::Usb { "USB" } else { "Wi-Fi" },
+        link: link.label(),
         size: (params.width, params.height),
         ..Default::default()
     });
@@ -658,6 +664,7 @@ fn input_loop(media: &Media, stream: &dyn Stream, stats: &Mutex<Stats>, w: &Mute
         };
         let Ok(n) = s.recv(&mut buf) else { continue }; // timeout, or the port refused for a moment
         let Some((seq, body)) = crate::secure::open_datagram(&key, &buf[..n]) else { continue };
+        stats.lock().unwrap().heard(now_us());
         let Some((&kind, p)) = body.split_first() else { continue };
         match kind {
             crate::input::KIND_INPUT => {
@@ -796,7 +803,7 @@ fn writer_loop(
     let mut frame_id: u32 = 0;
     let mut waiting_key = true;
     let mut next_report = now_us() + 1_000_000;
-    let wifi = stats.lock().unwrap().link == "Wi-Fi";
+    let wifi = stats.lock().unwrap().link == Link::Net.label();
     let mut ping = if wifi { PingPlan::wifi() } else { PingPlan::usb() };
     let t_start = std::time::Instant::now();
     let mut first_frame = true;
@@ -837,8 +844,8 @@ fn writer_loop(
             ping.sent(now);
         }
         if wifi {
-            let last_pong = stats.lock().unwrap().last_pong_us;
-            match silence.update(now, last_pong) {
+            let last_heard = stats.lock().unwrap().last_heard_us;
+            match silence.update(now, last_heard) {
                 Some(Silence::Began) => eprintln!("{} iPad silent for 1 s: holding video, pinging", wall_clock()),
                 Some(Silence::Ended) => {
                     eprintln!("{} iPad answers again: resuming with a keyframe", wall_clock());
@@ -999,6 +1006,7 @@ fn reader_loop(
     let mut typed = false;
     loop {
         let (ty, p) = r.recv()?;
+        stats.lock().unwrap().heard(now_us());
         match ty {
             c2h::FRAME_SHOWN if p.len() >= 4 => {
                 let ms = (p.len() >= 8).then(|| u32::from_be_bytes([p[4], p[5], p[6], p[7]]));
@@ -1319,6 +1327,18 @@ mod tests {
         assert_eq!(median_ms(&mut vec![]), 0.0);
         assert_eq!(median_ms(&mut vec![5000, 400_000, 6000]), 6.0);
         assert_eq!(median_ms(&mut vec![8000, 4000]), 8.0);
+    }
+
+    #[test]
+    fn anything_from_the_ipad_counts_as_an_answer() {
+        // a PONG stuck behind TCP while confirmations and NACKs keep coming over UDP: not silent
+        let mut s = Stats { last_pong_us: 1, ..Default::default() };
+        s.heard(now_us());
+        assert!(s.last_heard_us > 1);
+        let mut g = SilenceGate::default();
+        assert_eq!(g.update(s.last_heard_us + 500_000, s.last_heard_us), None);
+        s.report(false);
+        assert!(s.last.pong_age_ms < 1000.0);
     }
 
     #[test]

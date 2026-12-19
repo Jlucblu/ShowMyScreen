@@ -34,6 +34,16 @@ pub enum Link {
     Net,
 }
 
+impl Link {
+    /// "USB" or "Wi-Fi": the menu, the overlay and the log
+    pub fn label(self) -> &'static str {
+        match self {
+            Link::Usb => "USB",
+            Link::Net => "Wi-Fi",
+        }
+    }
+}
+
 struct Active {
     link: Link,
     peer: Option<[u8; 32]>,

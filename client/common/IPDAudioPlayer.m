@@ -4,6 +4,7 @@
 #import <AVFoundation/AVFoundation.h>
 #endif
 #include <stdlib.h>
+#include <time.h>
 #include "IPDAudioDecode.h"
 #include "IPDJitter.h"
 
@@ -45,6 +46,8 @@ static OSStatus renderCallback(void *ref, AudioUnitRenderActionFlags *flags, con
     } else if (!(_unit && rate == _rate && channels == _channels && codec == _codec)) {
         [self stopLocked];
         [self startRate:rate channels:channels codec:codec];
+    } else {
+        ipd_jitter_arrival_reset(_ring); // a new session: the time without one is no network wait
     }
     [_lock unlock];
 }
@@ -112,8 +115,8 @@ static OSStatus renderCallback(void *ref, AudioUnitRenderActionFlags *flags, con
     NSString *s = nil;
     if (_ring && _packets) {
         IPDJitterStats j = ipd_jitter_take_stats(_ring, _rate);
-        s = [NSString stringWithFormat:@"%u packets, %u bad, %u concealed, %u dropped (buffer full), %u underruns, %u speed-ups (%.0f ms caught up), %u skips (%.0f ms thrown away), buffer target %.0f ms",
-             _packets, _bad, _concealed, _full, j.underruns, j.speedups, j.caughtMs, j.skips, j.skippedMs, j.targetMs];
+        s = [NSString stringWithFormat:@"%u packets, %u bad, %u concealed, %u dropped (buffer full), %u underruns, %u speed-ups (%.0f ms caught up), %u skips (%.0f ms thrown away), buffer target %.0f ms, longest wait between packets %.0f ms (%u over 50 ms)",
+             _packets, _bad, _concealed, _full, j.underruns, j.speedups, j.caughtMs, j.skips, j.skippedMs, j.targetMs, j.maxWaitMs, j.longWaits];
     }
     _packets = _bad = _concealed = _full = 0;
     [_lock unlock];
@@ -123,6 +126,7 @@ static OSStatus renderCallback(void *ref, AudioUnitRenderActionFlags *flags, con
 - (void)push:(const void *)packet length:(size_t)bytes {
     [_lock lock];
     if (_ring && _dec) {
+        ipd_jitter_arrival(_ring, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9);
         int frames = ipd_adec_packet(_dec, packet, bytes, _pcm, _pcmCap);
         _packets++;
         if (frames <= 0) _bad++;

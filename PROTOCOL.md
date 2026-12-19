@@ -29,7 +29,7 @@ Every message is `u32 BE length (type + payload)` · `u8 type` · payload. All i
 | 0x83 | PING | u64 host time, µs |
 | 0x84 | STATS | UTF-8 line for the overlay, in the client's language |
 | 0x85 | AUDIO_CONFIG | u32 sample rate · u8 channels · *optional: u8 codec (0 PCM, 1 Opus)* — sent before the first AUDIO and on change |
-| 0x86 | AUDIO | codec 0: PCM, signed 16-bit **little-endian**, interleaved (~5 ms per message); codec 1: one Opus packet (10 ms, CELT low-delay, ~96 kbit/s stereo) |
+| 0x86 | AUDIO | codec 0: PCM, signed 16-bit **little-endian**, interleaved (~5 ms per message); codec 1: one Opus packet (10 ms, CELT low-delay, ~192 kbit/s stereo) |
 | 0x87 | AUDIO_STATE | u8 audio mode now in effect (reply to AUDIO_MODE, once after HELLO, and when the computer's menu switches it) |
 | 0x8B | INPUT_UDP | — input datagrams from the client arrive (see UDP input); sent once per UDP setup · *optional: u8 flags, bit 0 = the host takes 0x24 "shown at" datagrams* |
 | 0x8A | SLEEP | u8 1 = the computer's screens are asleep (or the computer is going to sleep), 0 = awake. Sent after HELLO and on every change; the client goes dark and lets the iPad lock itself, and its next touch sends WAKE instead of a click |
@@ -92,9 +92,11 @@ nonce = seq as u64 little-endian, then 0x75, then zeros. Bodies:
 | 4 probe | — (sent once after UDP_READY) |
 
 A frame is its bytes split into chunks of 1200; each group of 10 chunks gets one parity datagram, so one
-loss per group is repaired locally. A keyframe with flag bit 1 starts with `u16 len · SPS · u16 len · PPS`.
+loss per group is repaired locally. A group of one chunk gets one too (a copy of it): on a still screen
+most frames are a single chunk, and before 2026-12-17 losing it lost the frame. A keyframe with flag bit 1 starts with `u16 len · SPS · u16 len · PPS`.
 Missing chunks are requested with **0x17 NACK** (u32 frame_id · u16 count · count × u16 index) over TCP;
-the host keeps recent frames to resend (up to 3 NACKs per frame, 6 for a keyframe). Frames are shown in
+count 0 asks for the whole frame: no datagram of it arrived, but one of a newer frame did (an older host
+resends nothing). The host keeps recent frames to resend (up to 3 NACKs per frame, 6 for a keyframe). Frames are shown in
 order; a complete keyframe skips older gaps. When the next frame is still missing 150 ms after the last
 one was shown (400 ms if it is a keyframe), the client drops it together with every frame that depends
 on it, asks for a keyframe (**0x04 KEYFRAME_REQ**) and shows nothing but a keyframe and the frames after
