@@ -200,8 +200,8 @@ impl RateControl {
 }
 
 /// The client fell silent (a radio blackout, a locked iPad): video into the void only fills the air and
-/// the queues that the first answer has to get through. Hold it after a second with nothing from the
-/// iPad (no PONG, confirmation, NACK or input, over TCP or UDP); the first word resumes it with a keyframe.
+/// the queues that the first answer has to get through. Hold it after 2 s with nothing from the iPad (no
+/// PONG, confirmation, NACK or input, over TCP or UDP); the first word resumes it with a recovery frame.
 #[derive(Default)]
 struct SilenceGate {
     silent: bool,
@@ -214,7 +214,9 @@ enum Silence {
 }
 
 impl SilenceGate {
-    const AFTER_US: u64 = 1_000_000;
+    /// The iPad's radio often pauses for a second or so with nothing wrong (90 % of the holds on 2026-12-20
+    /// ended within 2 s at a normal RTT, each costing a keyframe): hold only after 2 s.
+    const AFTER_US: u64 = 2_000_000;
 
     /// `last_heard_us` is 0 before anything came. Returns a change, once.
     fn update(&mut self, now_us: u64, last_heard_us: u64) -> Option<Silence> {
@@ -638,6 +640,20 @@ pub(crate) fn wall_clock() -> String {
     }
 }
 
+/// Whether a frame goes to the client. After a lost frame (`waiting_key`) only a keyframe repairs the
+/// stream; resuming after a hold the client lost nothing, so a recovery frame (from a long-term reference it
+/// showed) will do as well.
+fn pass_frame(waiting_key: bool, resuming: bool, keyframe: bool, recovery: bool) -> bool {
+    !waiting_key || keyframe || (resuming && recovery)
+}
+
+/// UDP carries frames and audio only: on a still screen without audio nothing may go for seconds, and the
+/// client could not tell that from a dead UDP path. A probe once a second when nothing else went keeps
+/// it hearing from us (and falling back to TCP only when UDP really stopped).
+fn udp_keepalive_due(now_us: u64, last_media_us: u64, last_probe_us: u64) -> bool {
+    now_us.saturating_sub(last_media_us.max(last_probe_us)) >= 1_000_000
+}
+
 /// Tells the safety net that the session ended, however it ends (an early error too): a session that
 /// cleared it at its start must arm it again (see knock).
 struct Ended<'a> {
@@ -690,6 +706,16 @@ fn input_loop(media: &Media, stats: &Mutex<Stats>, w: &Mutex<Tx>, alive: &Atomic
         let Some((seq, body)) = crate::secure::open_datagram(&key, &buf[..n]) else { continue };
         stats.lock().unwrap().heard(now_us());
         let Some((&kind, p)) = body.split_first() else { continue };
+        if !confirmed {
+            confirmed = true;
+            // The client keeps its moves, acknowledgements and NACKs on TCP until it hears this. Any datagram
+            // of its proves the path (it sends a probe as UDP starts): a session nobody touches used to keep
+            // all of them on TCP, whose retransmissions after a loss silenced the iPad for 13 s (2026-12-20).
+            // flags: bit 0 = "shown at" datagrams understood
+            if send(w, h2c::INPUT_UDP, &[&[1u8]]).is_ok() {
+                eprintln!("input over UDP");
+            }
+        }
         match kind {
             crate::input::KIND_INPUT => {
                 let (sent, released) = media.input.datagram(seq, p);
@@ -700,14 +726,6 @@ fn input_loop(media: &Media, stats: &Mutex<Stats>, w: &Mutex<Tx>, alive: &Atomic
                     }
                     if released {
                         s.input.on_release();
-                    }
-                }
-                if !confirmed {
-                    confirmed = true;
-                    // the client keeps moves on TCP until it hears this
-                    // flags: bit 0 = "shown at" datagrams understood
-                    if send(w, h2c::INPUT_UDP, &[&[1u8]]).is_ok() {
-                        eprintln!("input over UDP");
                     }
                 }
             }
@@ -825,6 +843,7 @@ fn writer_loop(
     let mut frame_id: u32 = 0;
     let mut waiting_key = true;
     let mut next_report = now_us() + 1_000_000;
+    let mut last_probe_us = 0u64; // UDP keepalive (udp_keepalive_due)
     let wifi = stats.lock().unwrap().link == Link::Net.label();
     let mut ping = if wifi { PingPlan::wifi() } else { PingPlan::usb() };
     let t_start = std::time::Instant::now();
@@ -865,15 +884,23 @@ fn writer_loop(
             send(w, h2c::PING, &[&now.to_be_bytes()])?;
             ping.sent(now);
         }
+        if udp_keepalive_due(now, last_media, last_probe_us) {
+            if let Some(u) = udp.lock().unwrap().as_mut() {
+                let _ = u.send_probe();
+                last_probe_us = now;
+            }
+        }
         if wifi {
             let last_heard = stats.lock().unwrap().last_heard_us;
             match silence.update(now, last_heard) {
-                Some(Silence::Began) => eprintln!("{} iPad silent for 1 s: holding video, pinging", wall_clock()),
+                Some(Silence::Began) => eprintln!("{} iPad silent for 2 s: holding video, pinging", wall_clock()),
                 Some(Silence::Ended) => {
-                    eprintln!("{} iPad answers again: resuming with a keyframe", wall_clock());
+                    // the decoder still has the long-term references it showed: a small recovery frame
+                    // from one of them resumes the picture (a keyframe only where the encoder has none)
+                    let recovery = stream.request_recovery();
+                    eprintln!("{} iPad answers again: resuming with a {}", wall_clock(), if recovery { "recovery frame" } else { "keyframe" });
                     waiting_key = true;
                     resuming = true;
-                    stream.request_keyframe();
                 }
                 None => {}
             }
@@ -942,7 +969,7 @@ fn writer_loop(
                     s.dropped += 1;
                     s.overflow += 1;
                 }
-                if waiting_key && !keyframe {
+                if !pass_frame(waiting_key, resuming, keyframe, recovery) {
                     if !resuming {
                         stats.lock().unwrap().dropped += 1; // shown in the overlay; rate control counted the overflow
                     }
@@ -1350,6 +1377,16 @@ mod tests {
     }
 
     #[test]
+    fn udp_keepalive_only_when_nothing_else_went() {
+        // a frame or audio packet within the last second: nothing to add
+        assert!(!udp_keepalive_due(10_000_000, 9_500_000, 0));
+        // a still screen without audio: a probe once a second, not more
+        assert!(udp_keepalive_due(10_000_000, 8_000_000, 0));
+        assert!(!udp_keepalive_due(10_500_000, 8_000_000, 10_000_000));
+        assert!(udp_keepalive_due(11_000_000, 8_000_000, 10_000_000));
+    }
+
+    #[test]
     fn a_nack_cut_short_asks_for_nothing() {
         // frame 7, 2 chunks listed: 3 and 5
         assert_eq!(nack_list(&[0, 0, 0, 7, 0, 2, 0, 3, 0, 5]), Some((7, vec![3, 5])));
@@ -1386,6 +1423,21 @@ mod tests {
     }
 
     #[test]
+    fn after_a_hold_a_recovery_frame_resumes_like_a_keyframe() {
+        // nothing to wait for: every frame goes
+        assert!(pass_frame(false, false, false, false));
+        // a lost frame: only a keyframe repairs the stream
+        assert!(!pass_frame(true, false, false, false));
+        assert!(!pass_frame(true, false, false, true));
+        assert!(pass_frame(true, false, true, false));
+        // resuming after a hold: the decoder still has the long-term references it showed, so a small
+        // recovery frame from one of them will do (no 260 KB keyframe over a Wi-Fi that just paused)
+        assert!(!pass_frame(true, true, false, false));
+        assert!(pass_frame(true, true, false, true));
+        assert!(pass_frame(true, true, true, false));
+    }
+
+    #[test]
     fn silence_gate_holds_video_until_the_client_answers_again() {
         let mut g = SilenceGate::default();
         // no pong yet (session start): never silent
@@ -1393,9 +1445,11 @@ mod tests {
         assert!(!g.silent());
         // pongs every 100 ms: fine
         assert_eq!(g.update(5_000_000, 4_950_000), None);
-        // 1 s without one: hold video, said once
-        assert_eq!(g.update(5_950_000, 4_950_000), None);
-        assert_eq!(g.update(5_960_001, 4_950_000), Some(Silence::Began));
+        // the iPad's radio often pauses for a second or so with nothing wrong (90 % of the holds on
+        // 2026-12-20 were over within 2 s, at a normal RTT): only 2 s without a word holds video, said once
+        assert_eq!(g.update(5_960_001, 4_950_000), None);
+        assert_eq!(g.update(6_950_000, 4_950_000), None);
+        assert_eq!(g.update(6_960_001, 4_950_000), Some(Silence::Began));
         assert!(g.silent());
         assert_eq!(g.update(9_000_000, 4_950_000), None);
         // the first pong: resume (with a keyframe), said once

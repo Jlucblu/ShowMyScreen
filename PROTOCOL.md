@@ -1,4 +1,7 @@
-# ipad-display protocol (v2)
+# ShowMyScreen protocol (v2)
+
+The project was called ipad-display: the handshake label `ipad-display/1`, the Bonjour type
+`_ipad-display._tcp` and the apps' bundle ids keep that name, so older hosts and iPads still meet.
 
 Transport is TCP. The client (iPad / test viewer) **listens** on port 47800 and the host **connects**:
 over USB via usbmuxd (`Connect` to the device port) or directly over TCP.
@@ -31,7 +34,7 @@ Every message is `u32 BE length (type + payload)` · `u8 type` · payload. All i
 | 0x85 | AUDIO_CONFIG | u32 sample rate · u8 channels · *optional: u8 codec (0 PCM, 1 Opus)* — sent before the first AUDIO and on change |
 | 0x86 | AUDIO | codec 0: PCM, signed 16-bit **little-endian**, interleaved (~5 ms per message); codec 1: one Opus packet (10 ms, CELT low-delay, ~192 kbit/s stereo) |
 | 0x87 | AUDIO_STATE | u8 audio mode now in effect (reply to AUDIO_MODE, once after HELLO, and when the computer's menu switches it) |
-| 0x8B | INPUT_UDP | — input datagrams from the client arrive (see UDP input); sent once per UDP setup · *optional: u8 flags, bit 0 = the host takes 0x24 "shown at" datagrams* |
+| 0x8B | INPUT_UDP | — the client's datagrams arrive (see UDP input); sent once per UDP setup · *optional: u8 flags, bit 0 = the host takes 0x24 "shown at" datagrams* |
 | 0x8A | SLEEP | u8 1 = the computer's screens are asleep (or the computer is going to sleep), 0 = awake. Sent after HELLO and on every change; the client goes dark and lets the iPad lock itself, and its next touch sends WAKE instead of a click |
 
 ## Secure channel (network connections)
@@ -127,8 +130,10 @@ seq. Bodies:
 | 0x22 shown | u32 frame_id — as FRAME_SHOWN |
 | 0x24 shown at | u32 frame_id · u32 client ms — as FRAME_SHOWN with its time; only to a host whose INPUT_UDP set flags bit 0 |
 | 0x23 NACK | as the TCP NACK payload |
+| 0x25 probe | empty — sent once a second from the host's first datagram until INPUT_UDP comes, so the way up is proven even when nobody touches the screen |
 
-The host answers the first input datagram with **0x8B INPUT_UDP** over TCP; from then on the client sends
+The host answers the client's first datagram (of any kind; older hosts: the first input datagram) with
+**0x8B INPUT_UDP** over TCP; from then on the client sends
 moves, frame acknowledgements and NACKs only over UDP (before that, and whenever UDP is off, over TCP).
 A position applies only if its datagram is newer than the last applied one. Presses are numbered and go
 over UDP (repeated in later datagrams and twice more within 45 ms) **and** over TCP (POINTER with the

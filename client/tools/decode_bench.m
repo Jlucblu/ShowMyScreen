@@ -1,12 +1,15 @@
 // How long the iPad's hardware decoder takes per frame (backlog 10.1): decodes a sample written by
 // host/macos/stream-sample.sh with VideoToolbox, as fast as it can and then paced at 60 fps (the decoder
 // may clock down between frames), and prints the times for keyframes and P-frames.
-// Build: make -C client decode-bench; run on the iPad over SSH: decode-bench sample.ipds
+// Build: make -C client decode-bench; run on the iPad over SSH: decode-bench sample.ipds [minutes]
+// With minutes it then decodes the sample over and over, paced at 60 fps, for that long (R4 026: is the
+// decoder steady, cold and warm?), one line a minute and a verdict (decode_stats.c).
 // Run it while the app is not streaming: they share the decoder.
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <CoreMedia/CoreMedia.h>
 #include <mach/mach_time.h>
+#include "decode_stats.h"
 
 typedef struct { uint8_t *data; uint32_t len; bool key; } Frame;
 
@@ -84,6 +87,54 @@ int main(int argc, char **argv) {
             free(key); free(pf);
             VTDecompressionSessionInvalidate(d);
             CFRelease(d);
+        }
+        int minutes = argc > 2 ? atoi(argv[2]) : 0;
+        if (minutes > 0) {
+            const double period = 1000.0 / 60;
+            VTDecompressionOutputCallbackRecord cb = {decoded, NULL};
+            VTDecompressionSessionRef d;
+            if (VTDecompressionSessionCreate(NULL, fmt, NULL, NULL, &cb, &d)) { fprintf(stderr, "VTDecompressionSessionCreate failed\n"); return 1; }
+            IPDMinute *mins = calloc((size_t)minutes, sizeof *mins);
+            double *pf = calloc(3700, sizeof(double)), *kf = calloc(3700, sizeof(double));
+            IPDSchedule s = {0};
+            double t0 = now();
+            long i = 0;
+            printf("paced at 60 fps for %d min (the sample over and over):\n", minutes);
+            for (int m = 0; m < minutes; m++) {
+                int np = 0, nk = 0;
+                double lagMax = 0, end = t0 + (m + 1) * 60000.0;
+                for (;; i++) {
+                    double due = t0 + i * period;
+                    if (due >= end) break;
+                    double start = ipd_sched_start(&s, due);
+                    while (now() < start) usleep(200);
+                    if (s.lag > lagMax) lagMax = s.lag;
+                    const Frame *f = &frames[i % n];
+                    CMBlockBufferRef bb;
+                    CMBlockBufferCreateWithMemoryBlock(NULL, f->data, f->len, kCFAllocatorNull, NULL, 0, f->len, 0, &bb);
+                    CMSampleBufferRef sb;
+                    size_t sz = f->len;
+                    CMSampleBufferCreateReady(NULL, bb, fmt, 1, 0, NULL, 1, &sz, &sb);
+                    double t = now();
+                    VTDecodeInfoFlags info;
+                    if (VTDecompressionSessionDecodeFrame(d, sb, 0, NULL, &info)) failures++;
+                    double done = now();
+                    ipd_sched_done(&s, done);
+                    if (f->key) { if (nk < 3700) kf[nk++] = done - t; } else if (np < 3700) pf[np++] = done - t;
+                    CFRelease(sb); CFRelease(bb);
+                }
+                double med = 0;
+                if (np) { ipd_p95(pf, np); med = pf[np / 2]; } // (sorted by ipd_p95)
+                mins[m] = (IPDMinute){ipd_p95(pf, np), lagMax, s.lag};
+                printf("  minute %2d: P-frames median %5.1f ms, p95 %5.1f; keyframes %d (p95 %5.1f); lag max %5.1f ms, at the end %5.1f\n",
+                       m + 1, med, mins[m].p95, nk, ipd_p95(kf, nk), lagMax, s.lag);
+                fflush(stdout);
+            }
+            printf("verdict at %dx%d: %s (P-frame p95 <= %.1f ms every minute, backlog not growing)\n", w, h,
+                   ipd_decode_steady(mins, minutes, period) ? "STEADY" : "NOT STEADY", 0.8 * period);
+            VTDecompressionSessionInvalidate(d);
+            CFRelease(d);
+            free(mins); free(pf); free(kf);
         }
         if (failures) printf("decode failures: %d\n", failures);
     }

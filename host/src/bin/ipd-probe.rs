@@ -23,7 +23,7 @@ extern "C" {
 }
 
 #[derive(Parser)]
-#[command(about = "Test client for ipad-display hosts (plays the iPad's part)")]
+#[command(about = "Test client for ShowMyScreen hosts (plays the iPad's part)")]
 struct Args {
     /// Connect to a host over the network (HOST:PORT, the host listens on 47801)
     #[arg(long)]

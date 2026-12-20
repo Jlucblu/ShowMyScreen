@@ -32,7 +32,7 @@ static UIImage *iconImage(CGFloat s, void (^draw)(CGContextRef c)) {
         _services = [NSMutableArray array];
 
         _title = [UILabel new];
-        _title.text = @"iPad Display";
+        _title.text = @"ShowMyScreen";
         _title.textColor = UIColor.whiteColor;
         _title.font = [UIFont systemFontOfSize:24 weight:UIFontWeightSemibold];
         [self addSubview:_title];

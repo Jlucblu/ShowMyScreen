@@ -48,7 +48,7 @@ extern "C" {
     fn ipd_mac_audio_set_muted(h: *mut c_void, muted: i32);
     fn ipd_mac_audio_stop(h: *mut c_void);
     fn ipd_mac_run_app();
-    fn ipd_mac_redirect_log(path: *const c_char) -> i32;
+    fn ipd_mac_redirect_log(path: *const c_char, shown: *const c_char) -> i32;
     fn ipd_mac_request_permissions();
     fn ipd_mac_set_status(state: i32, device: *const c_char, link: *const c_char);
     fn ipd_mac_ask_pairing(peer: *const c_char, code: *const c_char) -> i32;
@@ -63,17 +63,83 @@ pub fn is_app_bundle() -> bool {
     std::env::current_exe().map(|p| p.to_string_lossy().contains(".app/Contents/MacOS/")).unwrap_or(false)
 }
 
-/// App mode: the log goes to ~/Library/Logs/ipad-display/host.log and macOS is asked for the
+/// App mode: the log goes to ~/Library/Logs/ShowMyScreen/host-YYYY-MM-DD.log (one a day, host.log points at
+/// today's, a month kept) and macOS is asked for the
 /// permissions up front. Call on the main thread before run_app.
 pub fn start_app_mode() -> Result<()> {
     let home = std::env::var("HOME").unwrap_or_default();
-    let log = format!("{home}/Library/Logs/ipad-display/host.log");
-    if unsafe { ipd_mac_redirect_log(c(&log).as_ptr()) } != 0 {
-        bail!("cannot open {log}");
+    let dir = format!("{home}/Library/Logs/ShowMyScreen");
+    // the project was called ipad-display: its log folder moves along once, with the logs in it
+    let old = format!("{home}/Library/Logs/ipad-display");
+    if !std::path::Path::new(&dir).exists() && std::path::Path::new(&old).is_dir() {
+        let _ = std::fs::rename(&old, &dir);
     }
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).ok();
+    adopt_old_logs(&dir);
+    open_day_log(&dir)?;
+    // a new file when the day changes; a month of them is kept. Checked once a minute rather than slept
+    // until midnight: the sleep's clock stops while the Mac sleeps.
+    let d = dir.clone();
+    std::thread::spawn(move || {
+        let mut day = crate::logfiles::local_today();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            let now = crate::logfiles::local_today();
+            if now != day {
+                day = now;
+                if let Err(e) = open_day_log(&d) {
+                    eprintln!("log: {e:#}");
+                }
+            }
+        }
+    });
     super::set_gui();
     unsafe { ipd_mac_request_permissions() };
     Ok(())
+}
+
+/// Opens today's log file, points host.log at it and removes the files older than a month.
+fn open_day_log(dir: &std::path::Path) -> Result<()> {
+    let today = crate::logfiles::local_today();
+    let name = crate::logfiles::day_file(today);
+    let path = dir.join(&name);
+    let link = dir.join("host.log");
+    if unsafe { ipd_mac_redirect_log(c(&path.to_string_lossy()).as_ptr(), c(&link.to_string_lossy()).as_ptr()) } != 0 {
+        bail!("cannot open {}", path.display());
+    }
+    // host.log → today's file, replaced in one step (a temporary link renamed over it)
+    let tmp = dir.join(".host.log.new");
+    let _ = std::fs::remove_file(&tmp);
+    if std::os::unix::fs::symlink(&name, &tmp).is_ok() {
+        let _ = std::fs::rename(&tmp, &link);
+    }
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    for old in crate::logfiles::to_prune(&names, today, 30) {
+        let _ = std::fs::remove_file(dir.join(&old));
+    }
+    Ok(())
+}
+
+/// The logs from before one file a day (host.log and host.log.1 as plain files) become day files, by the
+/// day they were last written to, so they are kept for a month like the rest.
+fn adopt_old_logs(dir: &std::path::Path) {
+    for old in ["host.log.1", "host.log"] {
+        let p = dir.join(old);
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if !meta.file_type().is_file() {
+            continue; // already the link
+        }
+        let secs = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+        let day = crate::logfiles::day_file(crate::logfiles::local_day(secs));
+        let stem = day.trim_end_matches(".log");
+        let target = (0..).map(|i| dir.join(if i == 0 { format!("{stem}-old.log") } else { format!("{stem}-old{i}.log") })).find(|t| !t.exists());
+        if let Some(t) = target {
+            let _ = std::fs::rename(&p, t);
+        }
+    }
 }
 
 /// Runs the menu-bar app on the main thread.

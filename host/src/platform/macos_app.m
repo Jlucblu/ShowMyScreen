@@ -1,10 +1,12 @@
 // Menu-bar app mode of the macOS host: status item, pairing dialog, log file, launch at login.
-// The CLI host uses none of this; it is used when the binary runs from "iPad Display Host.app".
+// The CLI host uses none of this; it is used when the binary runs from "ShowMyScreen Host.app".
 #import <AppKit/AppKit.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #include <stdatomic.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <unistd.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <ServiceManagement/ServiceManagement.h>
 
@@ -25,20 +27,18 @@ extern uint8_t ipd_rust_audio_mode(void);
 extern void ipd_rust_set_audio_mode(uint8_t mode);
 
 /// Sends stdout and stderr to the log file (the host's messages go to stderr); keeps one old file.
-int ipd_mac_redirect_log(const char *path) {
-    gLogPath = [NSString stringWithUTF8String:path];
-    NSFileManager *fm = NSFileManager.defaultManager;
-    [fm createDirectoryAtPath:gLogPath.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-    NSDictionary *attr = [fm attributesOfItemAtPath:gLogPath error:nil];
-    if (attr && attr.fileSize > 5 * 1024 * 1024) {
-        NSString *old = [gLogPath stringByAppendingString:@".1"];
-        [fm removeItemAtPath:old error:nil];
-        [fm moveItemAtPath:gLogPath toPath:old error:nil];
-    }
-    if (!freopen(path, "a", stderr)) return -1;
-    if (!freopen(path, "a", stdout)) return -1;
-    setvbuf(stderr, NULL, _IOLBF, 0);
-    setvbuf(stdout, NULL, _IOLBF, 0);
+// Sends stdout and stderr to `path` (appending); `shown` is what "Show Log" opens. Called at start and at
+// every midnight (the log is one file a day, see logfiles.rs): dup2 swaps the file in one step, so lines
+// written by other threads meanwhile land in the old file or the new one, none is lost.
+int ipd_mac_redirect_log(const char *path, const char *shown) {
+    gLogPath = [NSString stringWithUTF8String:shown];
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return -1;
+    int ok = dup2(fd, STDERR_FILENO) >= 0 && dup2(fd, STDOUT_FILENO) >= 0;
+    close(fd);
+    if (!ok) return -1;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ setvbuf(stderr, NULL, _IOLBF, 0); setvbuf(stdout, NULL, _IOLBF, 0); });
     return 0;
 }
 
@@ -74,10 +74,10 @@ static IPDMenu *gMenu;
 
 - (void)setup {
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-    NSImage *img = [NSImage imageWithSystemSymbolName:@"ipad.landscape" accessibilityDescription:@"iPad Display"];
+    NSImage *img = [NSImage imageWithSystemSymbolName:@"ipad.landscape" accessibilityDescription:@"ShowMyScreen"];
     img.template = YES;
     self.item.button.image = img;
-    self.item.button.toolTip = @"iPad Display";
+    self.item.button.toolTip = @"ShowMyScreen";
 
     NSMenu *m = [NSMenu new];
     m.delegate = self;
@@ -102,7 +102,7 @@ static IPDMenu *gMenu;
     self.login = [m addItemWithTitle:T(@"Open at Login", @"Открывать при входе") action:@selector(toggleLogin) keyEquivalent:@""];
     self.login.target = self;
     [m addItem:NSMenuItem.separatorItem];
-    NSMenuItem *quit = [m addItemWithTitle:T(@"Quit iPad Display", @"Завершить iPad Display") action:@selector(terminate:) keyEquivalent:@"q"];
+    NSMenuItem *quit = [m addItemWithTitle:T(@"Quit ShowMyScreen", @"Завершить ShowMyScreen") action:@selector(terminate:) keyEquivalent:@"q"];
     quit.target = NSApp;
     self.item.menu = m;
     [self setConnected:NO device:nil link:nil];
@@ -339,7 +339,7 @@ int ipd_mac_screens_asleep(void) {
 // Declaring user activity wakes sleeping screens, as a key press would (the lock screen may follow).
 void ipd_mac_wake_screens(void) {
     IOPMAssertionID a;
-    if (IOPMAssertionDeclareUserActivity(CFSTR("iPad Display: touch on the iPad"), kIOPMUserActiveLocal, &a) == kIOReturnSuccess)
+    if (IOPMAssertionDeclareUserActivity(CFSTR("ShowMyScreen: touch on the iPad"), kIOPMUserActiveLocal, &a) == kIOReturnSuccess)
         IOPMAssertionRelease(a);
 }
 

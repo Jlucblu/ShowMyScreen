@@ -1,4 +1,5 @@
 #import "IPDClient.h"
+#include "IPDUdpWatch.h"
 #import "IPDAudioPlayer.h"
 #import "IPDSecure.h"
 #import "IPDReassembly.h"
@@ -104,6 +105,10 @@ static uint16_t socketPort(const struct sockaddr_storage *addr) {
     IPDUdpRun *_udpRun;               // under _upLock: the current UDP thread run (nil: none)
     volatile double _udpReadyAt; // when the host confirmed UDP (0 = not yet): starts the fallback clock
     volatile double _udpRetryAt; // fell back to TCP: offer UDP again at this time (0 = no retry pending)
+    volatile double _lastTcpAt;  // when the last message came over TCP (the UDP thread tells a dead UDP path by it)
+    volatile double _tcpSince;   // when TCP's current unbroken run of messages began (see ipd_udp_gone)
+    IPDGapMeter _txUdpGap;       // under _upLock: gaps between datagrams sent (the "link 10 s" log line)
+    IPDGapMeter _txTcpGap;       // under _lock: gaps between messages sent over TCP
     uint8_t _udpKey[32];
     // input over UDP: datagrams to the host's media port, learnt from its first datagram. Moves,
     // frame acknowledgements and NACKs leave TCP once the host confirms (one lost TCP segment would
@@ -190,7 +195,9 @@ static uint16_t socketPort(const struct sockaddr_storage *addr) {
         wr32(buf, (uint32_t)body);
         // A write that failed or timed out (SO_SNDTIMEO) may have left half a message behind: the stream
         // is broken, so the session ends (the reader sees it) instead of going on corrupted.
-        if (!writeFully(_fd, buf, body + 4)) {
+        if (writeFully(_fd, buf, body + 4)) {
+            ipd_gap_note(&_txTcpGap, nowSec());
+        } else {
             [self logLater:[NSString stringWithFormat:@"session ended: a write to the host failed (%s)", strerror(errno)]];
             shutdown(_fd, SHUT_RDWR);
             _ready = NO; // nothing more on this connection
@@ -255,6 +262,7 @@ static uint16_t socketPort(const struct sockaddr_storage *addr) {
     if (_udpFd >= 0) {
         size_t len = ipd_seal_datagram(_upKey, _upSeq++, body, n, dg);
         ok = sendto(_udpFd, dg, len, 0, (const struct sockaddr *)&_udpHost, _udpHost.ss_len) == (ssize_t)len;
+        if (ok) ipd_gap_note(&_txUdpGap, nowSec());
     }
     pthread_mutex_unlock(&_upLock);
     return ok;
@@ -882,6 +890,9 @@ static BOOL isLoopbackPeer(int fd) {
         if (secure) {
             if (len < 17 || !ipd_cipher_open(&_rx, buf, len)) { [self logLater:@"session ended: decryption failed"]; break; }
             len -= 16;
+            double at = nowSec();
+            if (at - _lastTcpAt > IPD_TCP_ALIVE_S) _tcpSince = at; // TCP was silent: a new run starts
+            _lastTcpAt = at;
         }
         uint8_t type = buf[0];
         const uint8_t *pl = buf + 1;
@@ -1103,6 +1114,10 @@ static void udpLog(void *ctx, const char *message) {
     memcpy(key, _udpKey, 32);
     uint8_t dg[2048];
     BOOL haveAudio = NO, anything = NO, fellBack = NO;
+    double lastDatagram = 0;
+    IPDGapMeter rxGap = {0};
+    double lastUpProbe = 0;
+    double linkReportAt = nowSec() + 10;
     uint32_t lastAudio = 0, audioLate = 0, audioGaps = 0, audioMissing = 0;
     double audioReportAt = nowSec() + 10;
 
@@ -1120,6 +1135,8 @@ static void udpLog(void *ctx, const char *message) {
             }
             if (!anything && !run->stop) _udpMedia = YES; // the host's first datagram: from now on the TCP reader ignores video
             anything = YES;
+            lastDatagram = t;
+            ipd_gap_note(&rxGap, t);
             if (bl > 5 && b[0] == IPD_UDP_AUDIO) { // audio: play in order, skip duplicates and late ones
                 uint32_t seq = rd32(b + 1);
                 if (haveAudio && (int32_t)(seq - lastAudio) <= 0) audioLate++; // overtaken or repeated
@@ -1149,7 +1166,33 @@ static void udpLog(void *ctx, const char *message) {
             }
             continue;
         }
+        // prove the way up so the host says INPUT_UDP even if nobody touches the screen: without it every
+        // acknowledgement went over TCP, which a lost packet can silence for many seconds (2026-12-20 06:19)
+        if (ipd_up_probe_due(t, lastUpProbe, _udpInput)) {
+            uint8_t probe = IPD_UP_PROBE;
+            if ([self sendUp:&probe length:1]) lastUpProbe = t;
+        }
+        if (ipd_udp_gone(t, lastDatagram, _lastTcpAt, _tcpSince)) { // stopped mid-session while TCP goes on: back to TCP
+            [self remoteLog:@"UDP stopped (nothing for %.0f s while TCP still arrives) — back to TCP, retrying in 15 s", t - lastDatagram];
+            fellBack = YES;
+            break;
+        }
         ipd_reasm_tick(reasm, t);
+        if (t >= linkReportAt) { // did the iPad stop receiving, or only sending? (the host holds video after 2 s without a word)
+            linkReportAt = t + 10;
+            pthread_mutex_lock(&_upLock);
+            double txUdp = ipd_gap_take(&_txUdpGap, t);
+            pthread_mutex_unlock(&_upLock);
+            // never wait for _lock here: a write stuck in TCP holds it for up to 5 s, and this thread must go on
+            // receiving
+            NSString *tcp = @"busy writing";
+            if (pthread_mutex_trylock(&_lock) == 0) {
+                tcp = [NSString stringWithFormat:@"%.0f ms", ipd_gap_take(&_txTcpGap, t) * 1000];
+                pthread_mutex_unlock(&_lock);
+            }
+            [self remoteLog:@"link 10 s: longest without a datagram from the host %.0f ms; without sending: UDP %.0f ms, TCP %@",
+                            ipd_gap_take(&rxGap, t) * 1000, txUdp * 1000, tcp];
+        }
         if (t >= audioReportAt) { // audio diagnostics for the host log
             audioReportAt = t + 10;
             NSString *s = _audioEnabled ? [_audio takeStats] : nil;

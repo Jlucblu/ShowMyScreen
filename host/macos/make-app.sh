@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds "iPad Display Host.app" — the macOS host as a menu-bar app, so Screen Recording,
+# Builds "ShowMyScreen Host.app" — the macOS host as a menu-bar app, so Screen Recording,
 # System Audio Recording and Accessibility belong to the app instead of a terminal.
 #
 #   host/macos/make-app.sh             build into host/target/
@@ -10,7 +10,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-NAME="iPad Display Host"
+NAME="ShowMyScreen Host"
+OLD_NAME="iPad Display Host" # the app's name before 2026-12-20: removed on install (same bundle id)
 BUNDLE_ID="io.github.jlucblu.ipad-display.host"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 APP="target/$NAME.app"
@@ -70,7 +71,7 @@ if [ "${1:-}" = "--install" ]; then
     [ -w "$DEST" ] || DEST="$HOME/Applications"
     mkdir -p "$DEST"
     pkill -x ipd-host 2>/dev/null && sleep 1 || true
-    rm -rf "$DEST/$NAME.app"
+    rm -rf "$DEST/$NAME.app" "$DEST/$OLD_NAME.app"
     cp -R "$APP" "$DEST/"
     echo "installed: $DEST/$NAME.app"
     open "$DEST/$NAME.app"

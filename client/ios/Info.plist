@@ -4,7 +4,7 @@
 <dict>
 	<key>CFBundleDevelopmentRegion</key><string>en</string>
 	<key>CFBundleLocalizations</key><array><string>en</string><string>ru</string></array>
-	<key>CFBundleDisplayName</key><string>iPad Display</string>
+	<key>CFBundleDisplayName</key><string>ShowMyScreen</string>
 	<key>CFBundleExecutable</key><string>IPadDisplay</string>
 	<key>CFBundleIdentifier</key><string>local.ipad-display.client</string>
 	<key>CFBundleIcons~ipad</key>

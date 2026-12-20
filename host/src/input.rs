@@ -16,6 +16,9 @@ pub const KIND_SHOWN: u8 = 0x22;
 pub const KIND_NACK: u8 = 0x23;
 /// u32 frame id · u32 client ms: the frame went to the display then (for clients told so by INPUT_UDP)
 pub const KIND_SHOWN_AT: u8 = 0x24;
+/// empty: the client's UDP reaches the host (sent as UDP starts, until INPUT_UDP comes; any datagram does)
+#[allow(dead_code)] // only its arrival matters
+pub const KIND_PROBE: u8 = 0x25;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Cmd {

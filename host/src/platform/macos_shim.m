@@ -30,6 +30,9 @@ static uint64_t machToUs(uint64_t t) {
 }
 uint64_t ipd_mac_now_us(void) { return machToUs(mach_absolute_time()); }
 
+// Frame pacing, in the host's Rust code (pace.rs): whether a frame captured at t_us goes out.
+int ipd_pace_accept(uint64_t *next_us, uint64_t t_us, uint64_t period_us);
+
 void ipd_mac_run_main_loop(void) { CFRunLoopRun(); }
 
 // ---------- CGVirtualDisplay (private CoreGraphics classes) ----------
@@ -135,7 +138,7 @@ uint32_t ipd_mac_display_create(uint32_t w, uint32_t h, int hidpi, uint32_t refr
         CGVirtualDisplayDescriptor *desc = [[DescC alloc] init];
         if ([desc respondsToSelector:@selector(setDispatchQueue:)]) [desc setDispatchQueue:dispatch_get_main_queue()];
         else [desc setQueue:dispatch_get_main_queue()];
-        desc.name = @"iPad Display";
+        desc.name = @"ShowMyScreen";
         desc.maxPixelsWide = w * 2;
         desc.maxPixelsHigh = h * 2;
         desc.sizeInMillimeters = CGSizeMake(197, 148); // 9.7" 4:3
@@ -244,6 +247,10 @@ static CGRect gFrame; // defined below with the input code: pointer events since
     CVPixelBufferRef _lastPb;
     uint64_t _lastFrameUs;
     int _refreshes;
+    // pacing (pace.rs): capture asks for frames twice as often as fps, frames go out at most at fps; a frame
+    // held back is sent by tick if no newer one comes within a period (_q only)
+    uint64_t _paceNext, _periodUs;
+    BOOL _held;
     uint32_t _displayID;           // for restarting capture
     SCStreamConfiguration *_cfg;
     // _q only: one restart at a time (the watchdog and didStopWithError both start one); a newer one
@@ -356,6 +363,8 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
     CVPixelBufferRetain(pb);
     if (_lastPb) CVPixelBufferRelease(_lastPb);
     _lastPb = pb;
+    if (!ipd_pace_accept(&_paceNext, cap, _periodUs)) { _held = YES; return; } // too soon: tick sends it if nothing newer comes
+    _held = NO;
     _lastFrameUs = ipd_mac_now_us();
     _refreshes = 0;
     [self encode:pb captureUs:cap];
@@ -399,6 +408,14 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
     }
     if (!_lastPb) return;
     uint64_t now = ipd_mac_now_us(), idle = now - _lastFrameUs;
+    if (_held && idle >= _periodUs) { // the last change was held back by pacing and nothing newer came
+        _held = NO;
+        _paceNext = 0;
+        _lastFrameUs = now;
+        _refreshes = 0;
+        [self encode:_lastPb captureUs:now];
+        return;
+    }
     BOOL force = (atomic_load(&_forceKey) || atomic_load(&_forceRefresh)) && idle > 50000; // a static screen sends no frame that would carry it
     if (force || (idle > 120000 && _refreshes < 2)) {
         _refreshes++;
@@ -543,11 +560,14 @@ void *ipd_mac_stream_start(uint32_t displayID, uint32_t w, uint32_t h, uint32_t 
         SCStreamConfiguration *cfg = [SCStreamConfiguration new];
         cfg.width = w;
         cfg.height = h;
-        cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
+        // twice as often as fps: asking for exactly 1/fps, ScreenCaptureKit drops a frame that comes a little
+        // early (the logs peaked at 58 fps, not 60); pace.rs lets frames through at fps by their capture time
+        cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)(fps * 2 > 240 ? 240 : fps * 2));
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange; // NV12 — the encoder's native format
         cfg.queueDepth = 5;
         cfg.showsCursor = YES;
         s->_cfg = cfg;
+        s->_periodUs = 1000000 / (fps ? fps : 60);
         s->_displayID = displayID;
         s->_stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:s];
         NSError *addErr = nil;
@@ -799,7 +819,7 @@ void *ipd_mac_audio_start(int muted, ipd_audio_cb cb, void *ctx, char *err, size
             atomic_store(&a->_stopped, false);
 
             CATapDescription *d = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:@[]];
-            d.name = @"iPad Display";
+            d.name = @"ShowMyScreen";
             d.privateTap = YES;
             d.muteBehavior = muted ? CATapMuted : CATapUnmuted;
             a->_desc = d;
@@ -820,7 +840,7 @@ void *ipd_mac_audio_start(int muted, ipd_audio_cb cb, void *ctx, char *err, size
 
             NSMutableDictionary *agg = [@{
                 @kAudioAggregateDeviceUIDKey: NSUUID.UUID.UUIDString,
-                @kAudioAggregateDeviceNameKey: @"iPad Display Tap",
+                @kAudioAggregateDeviceNameKey: @"ShowMyScreen Tap",
                 @kAudioAggregateDeviceIsPrivateKey: @YES,
                 @kAudioAggregateDeviceTapAutoStartKey: @YES,
                 @kAudioAggregateDeviceTapListKey: @[ @{ @kAudioSubTapUIDKey: d.UUID.UUIDString, @kAudioSubTapDriftCompensationKey: @YES } ],

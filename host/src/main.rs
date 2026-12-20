@@ -5,7 +5,11 @@ mod input;
 mod input_meter;
 mod keys;
 mod knock;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the app's log: macOS only for now
+mod logfiles;
 mod platform;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // capture pacing: macOS for now
+mod pace;
 mod protocol;
 mod secure;
 mod session;
@@ -18,7 +22,7 @@ use conn::Conn;
 use std::time::Duration;
 
 #[derive(Parser, Debug, Clone)]
-#[command(about = "ipad-display host: a virtual monitor streamed to an iPad")]
+#[command(about = "ShowMyScreen host: a virtual monitor streamed to an iPad")]
 struct Args {
     /// auto (USB when the cable is in, plus Wi-Fi connections from the iPad) | usb | tcp:HOST:PORT
     #[arg(long, default_value = "auto")]
@@ -72,7 +76,7 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
 }
 
 fn main() -> Result<()> {
-    // Started from "iPad Display Host.app": a menu-bar app with default settings, logging to a file.
+    // Started from "ShowMyScreen Host.app": a menu-bar app with default settings, logging to a file.
     let app = platform::is_app_bundle();
     let args = if app { Args::parse_from(["ipd-host"]) } else { Args::parse() };
     if args.list {
@@ -83,7 +87,7 @@ fn main() -> Result<()> {
     }
     if app {
         platform::start_app_mode()?;
-        eprintln!("--- iPad Display Host {} started at {}", env!("CARGO_PKG_VERSION"), session::wall_clock());
+        eprintln!("--- ShowMyScreen Host {} started at {}", env!("CARGO_PKG_VERSION"), session::wall_clock());
     }
     // The main thread runs the platform run loop (macOS needs it for CGVirtualDisplay; the app's menu
     // lives there too); all work happens on a separate thread.

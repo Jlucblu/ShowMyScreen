@@ -1,4 +1,4 @@
-# ipad-display
+# ShowMyScreen
 
 Use an old iPad as a low-latency USB second monitor.
 
@@ -46,10 +46,10 @@ Or over the network on a jailbroken iPad with OpenSSH (key login) and `appinst`:
 SIGN_ID="<code signing identity>" host/macos/make-app.sh --install
 ```
 
-This builds **iPad Display Host.app**, copies it to `/Applications` and opens it. It lives in the menu bar
+This builds **ShowMyScreen Host.app**, copies it to `/Applications` and opens it. It lives in the menu bar
 (status, log, open at login, quit) and asks for Screen Recording and Accessibility on first launch;
 System Audio Recording is asked on the first connection. Pairing codes are confirmed in a dialog.
-Log: `~/Library/Logs/ipad-display/host.log`. Sign with a certificate from your keychain (a self-signed
+Log: `~/Library/Logs/ShowMyScreen/host.log` (today's; one file a day, `host-YYYY-MM-DD.log`, kept for 30 days). Sign with a certificate from your keychain (a self-signed
 "Code Signing" certificate is enough): without `SIGN_ID` the app is signed ad hoc and macOS asks for the
 permissions again after every rebuild.
 
@@ -59,7 +59,7 @@ Or run the host in a terminal (the terminal then needs those permissions):
 host/target/release/ipd-host
 ```
 
-Open **iPad Display** on the iPad. The host reconnects automatically.
+Open **ShowMyScreen** on the iPad. The host reconnects automatically.
 
 **Sound** plays on the iPad (the Mac is muted while it is connected); `--audio computer` keeps it on the Mac.
 
@@ -97,8 +97,8 @@ Three-finger swipes: ←/→ workspaces, ↑ overview, ↓ app grid.
 
 ## Backlog
 
-What has been done and what is next: [BACKLOG.md](BACKLOG.md). Possible future directions (other iPads,
-iPhone, App Store, Android): [ROADMAP.md](ROADMAP.md).
+What is next and later (other iPads, iPhone, App Store, Android): [BACKLOG.md](BACKLOG.md). What has been
+done: [CHANGELOG.md](CHANGELOG.md).
 
 ## Links
 
