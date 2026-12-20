@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 type ConfigCb = extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize);
 type FrameCb = extern "C" fn(*mut c_void, *const u8, usize, u64, i32, i64, i32);
-type AudioCb = extern "C" fn(*mut c_void, *const i16, usize, u32, u32);
+type AudioCb = extern "C" fn(*mut c_void, *const f32, usize, u32, u32);
 
 #[repr(C)]
 struct FoundC {
@@ -37,10 +37,11 @@ extern "C" {
     fn ipd_mac_stream_ack_ltr(h: *mut c_void, token: i64);
     fn ipd_mac_stream_set_bitrate(h: *mut c_void, kbps: u32);
     fn ipd_mac_stream_stop(h: *mut c_void);
+    fn ipd_mac_stream_alive(h: *mut c_void) -> i32;
     fn ipd_mac_pointer(display: u32, action: i32, button: i32, x: f64, y: f64);
     fn ipd_mac_scroll(display: u32, dx: f64, dy: f64);
     fn ipd_mac_release_buttons();
-    fn ipd_mac_key(keycode: u16, mods: i32);
+    fn ipd_mac_key_event(keycode: u16, down: i32, held: i32);
     fn ipd_mac_reset_modifiers();
     fn ipd_mac_key_text(utf16: *const u16, len: usize);
     fn ipd_mac_audio_start(muted: i32, cb: AudioCb, ctx: *mut c_void, err: *mut c_char, err_len: usize) -> *mut c_void;
@@ -188,6 +189,9 @@ unsafe impl Send for MacStream {}
 unsafe impl Sync for MacStream {}
 
 impl Stream for MacStream {
+    fn alive(&self) -> bool {
+        unsafe { ipd_mac_stream_alive(self.handle) != 0 }
+    }
     fn request_keyframe(&self) {
         unsafe { ipd_mac_stream_request_keyframe(self.handle) }
     }
@@ -220,10 +224,22 @@ impl Stream for MacStream {
         let units: Vec<u16> = text.encode_utf16().collect();
         unsafe { ipd_mac_key_text(units.as_ptr(), units.len()) }
     }
-    fn key(&self, hid: u16, mods: u8) {
-        if let Some(code) = mac_keycode(hid) {
-            unsafe { ipd_mac_key(code, mods as i32) }
+}
+
+impl crate::keys::Keys for MacStream {
+    fn key_code(&self, hid: u16) -> Option<u32> {
+        mac_keycode(hid).map(u32::from)
+    }
+    fn modifier_code(&self, bit: u8) -> u32 {
+        match bit {
+            1 => 59, // left Control
+            2 => 56, // left Shift
+            4 => 58, // left Option
+            _ => 55, // Command
         }
+    }
+    fn key_event(&self, code: u32, down: bool, held: u8) {
+        unsafe { ipd_mac_key_event(code as u16, down as i32, held as i32) }
     }
 }
 
@@ -287,14 +303,12 @@ impl Drop for MacAudio {
 }
 
 /// Runs on the Core Audio IO thread: copy and hand off without blocking.
-extern "C" fn on_audio(ctx: *mut c_void, pcm: *const i16, frames: usize, rate: u32, channels: u32) {
+/// `pcm`: interleaved float samples, converted to 16 bits by the common code.
+extern "C" fn on_audio(ctx: *mut c_void, pcm: *const f32, frames: usize, rate: u32, channels: u32) {
     let tx = unsafe { &*(ctx as *const SyncSender<AudioPacket>) };
     let samples = unsafe { std::slice::from_raw_parts(pcm, frames * channels as usize) };
-    let mut bytes = Vec::with_capacity(samples.len() * 2);
-    for s in samples {
-        bytes.extend_from_slice(&s.to_le_bytes());
-    }
-    let _ = tx.try_send(AudioPacket { pcm: bytes, rate, channels: channels as u8 });
+    let pcm = crate::audio_codec::s16le_from_f32(samples);
+    let _ = tx.try_send(AudioPacket { pcm, rate, channels: channels as u8 });
 }
 
 // ---------- Bonjour ----------

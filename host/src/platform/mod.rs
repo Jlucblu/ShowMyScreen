@@ -98,7 +98,7 @@ pub trait Display: Send + Sync {
 }
 
 /// Active capture; stopped in Drop.
-pub trait Stream: Send + Sync {
+pub trait Stream: Send + Sync + crate::keys::Keys {
     /// false once the capture is gone for good (on Linux: the screen locked and GNOME closed the
     /// session); such a pipeline is not reused
     fn alive(&self) -> bool {
@@ -121,8 +121,6 @@ pub trait Stream: Send + Sync {
     fn scroll(&self, dx: f64, dy: f64);
     /// types text as characters (independent of the keyboard layout)
     fn key_text(&self, text: &str);
-    /// presses a key: USB HID usage (page 7) with modifiers (bit 0 Ctrl, 1 Shift, 2 Alt, 3 Cmd/Win)
-    fn key(&self, hid: u16, mods: u8);
 }
 
 /// What the menu-bar item shows (app mode only).
@@ -209,16 +207,12 @@ pub fn find_ipads() -> Vec<Found> {
     let wait = std::time::Duration::from_secs(3);
     #[cfg(target_os = "macos")]
     return macos::find_services(TYPE, wait);
-    #[cfg(target_os = "linux")]
+    // Linux, Windows: mdns-sd (on Windows not built yet)
+    #[cfg(not(target_os = "macos"))]
     return mdns::browse(TYPE, wait).unwrap_or_else(|e| {
         eprintln!("Bonjour browse failed: {e:#}");
         Vec::new()
     });
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (TYPE, wait); // Windows: to do (mdns-sd should work there too)
-        Vec::new()
-    }
 }
 
 #[cfg(target_os = "linux")]

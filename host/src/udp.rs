@@ -14,10 +14,43 @@ const KIND_PARITY: u8 = 2;
 const KIND_AUDIO: u8 = 3;
 const KIND_PROBE: u8 = 4;
 
-/// A send error that loses one datagram but not the session: a full socket buffer (ENOBUFS on macOS) or
-/// a refused port.
+// Errors with no io::ErrorKind of their own, by number.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const ENOBUFS: i32 = 55;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const EHOSTDOWN: i32 = 64;
+#[cfg(target_os = "linux")]
+const ENOBUFS: i32 = 105;
+#[cfg(target_os = "linux")]
+const EHOSTDOWN: i32 = 112;
+#[cfg(windows)]
+const ENOBUFS: i32 = 10055; // WSAENOBUFS
+#[cfg(windows)]
+const EHOSTDOWN: i32 = 10064; // WSAEHOSTDOWN
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux", windows)))]
+const ENOBUFS: i32 = -1; // (no such number: only the ErrorKinds count)
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux", windows)))]
+const EHOSTDOWN: i32 = -1;
+
+/// A send error that loses one datagram but not the session: a full socket buffer, a refused port (on
+/// Windows reported as a reset), or the iPad's Wi-Fi gone for a moment (no route, host or network down).
+/// The TCP connection decides whether the session is over.
 fn lost_datagram(e: &io::Error) -> bool {
-    matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionRefused) || e.raw_os_error() == Some(55)
+    use io::ErrorKind::*;
+    matches!(e.kind(), WouldBlock | ConnectionRefused | ConnectionReset | HostUnreachable | NetworkUnreachable | NetworkDown)
+        || matches!(e.raw_os_error(), Some(c) if c == ENOBUFS || c == EHOSTDOWN)
+}
+
+/// The seq of a session's datagrams to the client. It is also their nonce, so it never goes back: every
+/// UDP socket of the session (the client may set UDP up again after UDP_OFF) takes the next numbers from
+/// this one counter.
+#[derive(Clone, Default)]
+pub struct Seq(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl Seq {
+    fn next(&self) -> u64 {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 pub struct UdpTx {
@@ -25,7 +58,7 @@ pub struct UdpTx {
     pub id: u64,
     sock: UdpSocket,
     key: [u8; 32],
-    seq: u64,
+    seq: Seq,
     audio_seq: u32,
     /// frame_id → plaintext bodies of its video chunks, for resends
     cache: VecDeque<(u32, Vec<Vec<u8>>)>,
@@ -35,18 +68,18 @@ pub struct UdpTx {
 }
 
 impl UdpTx {
-    pub fn new(peer: SocketAddr, key: [u8; 32]) -> io::Result<Self> {
+    /// `seq`: the session's counter, shared by all its sockets (one key for the session).
+    pub fn new(peer: SocketAddr, key: [u8; 32], seq: Seq) -> io::Result<Self> {
         let bind: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0".parse().unwrap() } else { "[::]:0".parse().unwrap() };
         let sock = UdpSocket::bind(bind)?;
         sock.connect(peer)?;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(UdpTx { id, sock, key, seq: 0, audio_seq: 0, cache: VecDeque::new(), sent_chunks: 0, resent_chunks: 0 })
+        Ok(UdpTx { id, sock, key, seq, audio_seq: 0, cache: VecDeque::new(), sent_chunks: 0, resent_chunks: 0 })
     }
 
     fn send_body(&mut self, body: &[u8]) -> io::Result<()> {
-        let dg = seal_datagram(&self.key, self.seq, body);
-        self.seq += 1;
+        let dg = self.seal(body);
         match self.sock.send(&dg) {
             Ok(_) => Ok(()),
             Err(e) if lost_datagram(&e) => Ok(()),
@@ -60,9 +93,7 @@ impl UdpTx {
     }
 
     fn seal(&mut self, body: &[u8]) -> Vec<u8> {
-        let dg = seal_datagram(&self.key, self.seq, body);
-        self.seq += 1;
-        dg
+        seal_datagram(&self.key, self.seq.next(), body)
     }
 
     /// Splits a frame into sealed datagrams: chunks plus one parity per group of chunks. The caller
@@ -166,6 +197,15 @@ impl UdpTx {
 }
 
 /// Sends a frame's datagrams. Small frames go at once; large ones (keyframes, full-screen changes) in
+/// The writer's own handle on the current socket (paced sending happens outside the lock), tagged with
+/// the UdpTx it came from: a socket the client set up anew (UDP_OFF, then UDP again) replaces it, even
+/// with no frame sent in between.
+pub fn follow_socket(cached: &mut Option<(u64, UdpSocket)>, u: &UdpTx) {
+    if cached.as_ref().map(|c| c.0) != Some(u.id) {
+        *cached = u.socket().ok().map(|s| (u.id, s));
+    }
+}
+
 /// bursts of 8 at `pace_kbps`, so the iPad's Wi-Fi queue is not flooded by a hundred packets at once.
 pub fn send_paced(sock: &UdpSocket, dgs: &[Vec<u8>], pace_kbps: u32) -> io::Result<()> {
     const BURST: usize = 8;
@@ -194,9 +234,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_writer_follows_a_replaced_socket() {
+        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let seq = Seq::default();
+        let first = UdpTx::new(a.local_addr().unwrap(), [1; 32], seq.clone()).unwrap();
+        let mut cached = None;
+        follow_socket(&mut cached, &first);
+        assert_eq!(cached.as_ref().unwrap().1.peer_addr().unwrap(), a.local_addr().unwrap());
+        // the client set UDP up again (another port) between two frames: the writer must not keep the old one
+        let second = UdpTx::new(b.local_addr().unwrap(), [1; 32], seq).unwrap();
+        follow_socket(&mut cached, &second);
+        assert_eq!(cached.as_ref().unwrap().1.peer_addr().unwrap(), b.local_addr().unwrap());
+    }
+
+    #[test]
+    fn a_wifi_dropout_loses_datagrams_not_the_session() {
+        use io::ErrorKind::*;
+        for k in [WouldBlock, ConnectionRefused, ConnectionReset, HostUnreachable, NetworkUnreachable, NetworkDown] {
+            assert!(lost_datagram(&io::Error::from(k)), "{k:?}");
+        }
+        // ENOBUFS and EHOSTDOWN have no ErrorKind: by number, per system
+        for code in [ENOBUFS, EHOSTDOWN] {
+            assert!(lost_datagram(&io::Error::from_raw_os_error(code)), "errno {code}");
+        }
+        // a real failure still ends the session
+        assert!(!lost_datagram(&io::Error::from(PermissionDenied)));
+        assert!(!lost_datagram(&io::Error::from(InvalidInput)));
+    }
+
+    #[test]
+    fn a_second_socket_of_a_session_goes_on_with_the_seq() {
+        // the seq is the nonce and the key is the session's: a new socket (the client set up UDP again
+        // after UDP_OFF) must not count from 0 again
+        let key = [4u8; 32];
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
+        let seq = Seq::default();
+        let mut first = UdpTx::new(rx.local_addr().unwrap(), key, seq.clone()).unwrap();
+        first.send_probe().unwrap();
+        first.send_probe().unwrap();
+        drop(first);
+        let mut second = UdpTx::new(rx.local_addr().unwrap(), key, seq.clone()).unwrap();
+        second.send_probe().unwrap();
+        let mut buf = [0u8; 2048];
+        let seqs: Vec<u64> = (0..3).map(|_| {
+            let n = rx.recv(&mut buf).unwrap();
+            crate::secure::open_datagram(&key, &buf[..n]).unwrap().0
+        }).collect();
+        assert_eq!(seqs, vec![0, 1, 2]);
+    }
+
+    #[test]
     fn frame_flags_in_the_chunk_header() {
         let key = [3u8; 32];
-        let mut u = UdpTx::new("127.0.0.1:9".parse().unwrap(), key).unwrap();
+        let mut u = UdpTx::new("127.0.0.1:9".parse().unwrap(), key, Seq::default()).unwrap();
         let flags = |dgs: Vec<Vec<u8>>| crate::secure::open_datagram(&key, &dgs[0]).unwrap().1[9];
         assert_eq!(flags(u.prepare_frame(1, true, false, Some((b"s", b"p")), b"frame")), 3);
         assert_eq!(flags(u.prepare_frame(2, false, false, None, b"frame")), 0);
@@ -210,7 +302,7 @@ mod tests {
     #[test]
     fn every_group_has_a_parity_even_of_one_chunk() {
         let key = [5u8; 32];
-        let mut u = UdpTx::new("127.0.0.1:9".parse().unwrap(), key).unwrap();
+        let mut u = UdpTx::new("127.0.0.1:9".parse().unwrap(), key, Seq::default()).unwrap();
         // a still screen: a frame of one chunk gets a copy of it as its parity
         let dgs = u.prepare_frame(1, false, false, None, &[7u8; 700]);
         assert_eq!(dgs.len(), 2);
@@ -231,7 +323,7 @@ mod tests {
         let key = [6u8; 32];
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
-        let mut u = UdpTx::new(rx.local_addr().unwrap(), key).unwrap();
+        let mut u = UdpTx::new(rx.local_addr().unwrap(), key, Seq::default()).unwrap();
         u.prepare_frame(9, false, false, None, &vec![3u8; 3 * CHUNK - 10]); // 3 chunks, not sent
         u.resend(9, &[]).unwrap();
         let mut got = Vec::new();

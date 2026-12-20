@@ -46,6 +46,7 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     BOOL _dark;
     NSDate *_lastAutoConnect; // when an automatic return last went out (timer and Bonjour both start one)
     BOOL _userConnecting;   // connecting to a computer the user picked: no safety-net knocks meanwhile
+    NSDate *_userPickedAt;  // when the user last picked a computer (the automatic return yields to it)
     NSUInteger _darkEpoch;  // counts dark spells, so a timer from an earlier one does nothing
     CGFloat _savedBrightness;
     BOOL _hostAsleep;       // what the computer last said; applied once the app is in front again
@@ -54,8 +55,10 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     NSUInteger _bgEpoch;    // counts trips to the background, so a timer from an earlier one does nothing
     int _sleepMinutes;      // the disconnect timer (menu), 0 = off
     NSDate *_sleepFrom;     // its period runs from here: the session start, a touch, "Continue"
+    NSDate *_sessionEndedAt; // when the last session ended: a short gap keeps the period, a long one does not
     NSTimer *_sleepTimer;   // one shot at the warning, then once a second through the countdown
     UIAlertController *_sleepAlert;
+    UIAlertController *_promptAlert; // a question from the client (switch, knock, pairing): closed when it times out
     NSTimer *_cornerTick;   // once a second while the timer runs: the time left in the corner
     UILabel *_corner;       // top right: the timer and the battery
 }
@@ -263,9 +266,15 @@ static const NSTimeInterval kBackgroundGrace = 30;
     _retry.tolerance = 0.5; // lets iOS group the wake-up with others
 }
 
+// The user picked a computer and its connection is still under way: the automatic return to the last
+// one waits, or it would take the iPad elsewhere first. Bounded: not every failure of a pick is reported.
+- (BOOL)userPickPending {
+    return _userConnecting && _userPickedAt && -_userPickedAt.timeIntervalSinceNow < 20;
+}
+
 - (void)tryAutoReturn {
     NSString *last = [NSUserDefaults.standardUserDefaults stringForKey:kLastHostKey];
-    if (_client.connected || _userDisconnected || _autoPending || !last) return;
+    if (_client.connected || _userDisconnected || _autoPending || !last || self.userPickPending) return;
     if (_lastAutoAttempt && -_lastAutoAttempt.timeIntervalSinceNow < 6) return; // one attempt at a time (setup takes seconds)
     _lastAutoAttempt = [NSDate date];
     _picker.autoConnectName = last;
@@ -337,7 +346,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             self->_autoPending = NO;
             if (self->_lastAutoConnect && -self->_lastAutoConnect.timeIntervalSinceNow < 5) return; // one at a time
-            if (!self->_client.connected && !self->_userDisconnected) {
+            if (!self->_client.connected && !self->_userDisconnected && !self.userPickPending) {
                 self->_lastAutoConnect = [NSDate date];
                 [self->_client log:[NSString stringWithFormat:@"automatic return to %@", name]];
                 [self->_client connectToHost:host port:port byUser:NO];
@@ -347,6 +356,8 @@ static const NSTimeInterval kBackgroundGrace = 30;
     }
     _userDisconnected = NO;
     _userConnecting = YES;
+    _userPickedAt = [NSDate date];
+    _picker.autoConnectName = nil; // a pending automatic return must not overtake the pick
     _sleepFrom = nil; // starts with the session
     [self updateAdvert];
     [NSUserDefaults.standardUserDefaults setObject:name forKey:kLastHostKey];
@@ -376,7 +387,18 @@ static const NSTimeInterval kBackgroundGrace = 30;
                                                         preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Charge only", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { reply(NO); }]];
     [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Switch", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { reply(YES); }]];
-    [self presentViewController:a animated:YES completion:nil];
+    [self presentPrompt:a];
+}
+
+// Shows a question from the client: lit (a question on a black screen would go unseen), over whatever is
+// shown already (the disconnect timer's countdown; presenting under it would silently fail), and
+// remembered, so that its timeout closes this question and nothing else.
+- (void)presentPrompt:(UIAlertController *)a {
+    [self leaveDark];
+    UIViewController *top = self;
+    while (top.presentedViewController) top = top.presentedViewController;
+    _promptAlert = a;
+    [top presentViewController:a animated:YES completion:nil];
 }
 
 - (void)ipdClientKnockFrom:(NSString *)host reply:(void (^)(BOOL))reply {
@@ -385,8 +407,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
                                                         preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Stay", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { reply(NO); }]];
     [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Switch", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { reply(YES); }]];
-    [self leaveDark]; // a question on a black screen would go unseen
-    [self presentViewController:a animated:YES completion:nil];
+    [self presentPrompt:a];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -443,11 +464,13 @@ static const NSTimeInterval kBackgroundGrace = 30;
                                                         preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Cancel", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { reply(NO); }]];
     [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Allow", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { reply(YES); }]];
-    [self presentViewController:a animated:YES completion:nil];
+    [self presentPrompt:a];
 }
 
 - (void)ipdClientPromptFinished {
-    if ([self.presentedViewController isKindOfClass:UIAlertController.class]) [self dismissViewControllerAnimated:YES completion:nil];
+    UIAlertController *a = _promptAlert;
+    _promptAlert = nil;
+    if (a.presentingViewController) [a.presentingViewController dismissViewControllerAnimated:YES completion:nil]; // not the timer's alert
 }
 
 - (BOOL)prefersStatusBarHidden { return YES; }
@@ -466,11 +489,16 @@ static const NSTimeInterval kBackgroundGrace = 30;
         if (_modeToast) { [self showToast:_modeToast]; _modeToast = nil; }
         // a reconnect (the computer's screens slept and woke, a low-latency restart) keeps the period: only a
         // touch, "Continue", the menu, a picked computer or the lock screen start it over
+        // ...but not after a long gap (the computer slept for the night): an old period would end the new
+        // session at once
+        if (_sleepFrom && _sessionEndedAt && -_sessionEndedAt.timeIntervalSinceNow > 120) _sleepFrom = nil;
         if (!_sleepFrom) _sleepFrom = [NSDate date];
+        _sessionEndedAt = nil;
         _restartUntil = nil;
         [self armSleepTimer];
         return;
     }
+    if (_picker.connected) _sessionEndedAt = [NSDate date];
     _picker.connected = NO;
     _picker.connectedName = nil;
     [self armSleepTimer]; // no session: off, and the countdown alert goes away
@@ -519,7 +547,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
 - (void)setSleepMinutes:(int)minutes {
     _sleepMinutes = minutes;
     [NSUserDefaults.standardUserDefaults setInteger:minutes forKey:kSleepMinutesKey];
-    _sleepFrom = [NSDate date];
+    _sleepFrom = _client.connected ? [NSDate date] : nil; // without a session the period starts with the next one
     [self armSleepTimer];
 }
 

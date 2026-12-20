@@ -735,35 +735,34 @@ impl Stream for LinuxStream {
             }
         }
     }
-    fn key(&self, hid: u16, mods: u8) {
-        // The iPad's three-finger swipes arrive as macOS shortcuts (Ctrl+arrows: desktops, Mission
-        // Control, App Exposé); GNOME's own: Super+PageUp/PageDown switch workspaces, Super opens
-        // the overview, Super+A the app grid. (Ctrl+arrow typed on the iPad's keyboard bar maps too.)
-        let (hid, mods) = match (hid, mods) {
-            (0x50, 1) => (0x4B, 8), // Ctrl+← → Super+PageUp: previous workspace
-            (0x4F, 1) => (0x4E, 8), // Ctrl+→ → Super+PageDown: next workspace
-            (0x52, 1) => {
-                // Ctrl+↑ → Super alone: the overview
-                self.input.key(KEY_LEFTMETA, true);
-                self.input.key(KEY_LEFTMETA, false);
-                return;
-            }
-            (0x51, 1) => (0x04, 8), // Ctrl+↓ → Super+A: the app grid
-            other => other,
-        };
-        let Some(code) = evdev_key(hid) else { return };
-        let mods: Vec<u32> = [(1, KEY_LEFTCTRL), (2, KEY_LEFTSHIFT), (4, KEY_LEFTALT), (8, KEY_LEFTMETA)]
-            .into_iter()
-            .filter(|(b, _)| mods & b != 0)
-            .map(|(_, k)| k)
-            .collect();
-        for &m in &mods {
-            self.input.key(m, true);
+}
+
+// The order of a shortcut (modifiers down, key, modifiers up) is the host's common code (keys.rs).
+impl crate::keys::Keys for LinuxStream {
+    fn key_code(&self, hid: u16) -> Option<u32> {
+        evdev_key(hid)
+    }
+    fn modifier_code(&self, bit: u8) -> u32 {
+        match bit {
+            1 => KEY_LEFTCTRL,
+            2 => KEY_LEFTSHIFT,
+            4 => KEY_LEFTALT,
+            _ => KEY_LEFTMETA,
         }
-        self.input.key(code, true);
-        self.input.key(code, false);
-        for &m in mods.iter().rev() {
-            self.input.key(m, false);
+    }
+    fn key_event(&self, code: u32, down: bool, _held: u8) {
+        self.input.key(code, down);
+    }
+    // The iPad's three-finger swipes arrive as macOS shortcuts (Ctrl+arrows: desktops, Mission
+    // Control, App Exposé); GNOME's own: Super+PageUp/PageDown switch workspaces, Super opens
+    // the overview, Super+A the app grid. (Ctrl+arrow typed on the iPad's keyboard bar maps too.)
+    fn shortcut(&self, hid: u16, mods: u8) -> (Option<u16>, u8) {
+        match (hid, mods) {
+            (0x50, 1) => (Some(0x4B), 8), // Ctrl+← → Super+PageUp: previous workspace
+            (0x4F, 1) => (Some(0x4E), 8), // Ctrl+→ → Super+PageDown: next workspace
+            (0x52, 1) => (None, 8),       // Ctrl+↑ → Super alone: the overview
+            (0x51, 1) => (Some(0x04), 8), // Ctrl+↓ → Super+A: the app grid
+            other => (Some(other.0), other.1),
         }
     }
 }

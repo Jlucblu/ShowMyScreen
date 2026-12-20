@@ -30,5 +30,7 @@ typedef struct {
 
 // Records a press (action 1) or release (2) and returns its number.
 uint16_t ipd_presses_add(IPDPresses *p, uint8_t action, uint8_t button, uint16_t x, uint16_t y);
+// Forgets the kept presses (a new session); numbering goes on.
+void ipd_presses_clear(IPDPresses *p);
 // Writes an INPUT body (kind byte first) with the position, the send time and the kept presses.
 size_t ipd_input_body(const IPDPresses *p, uint16_t x, uint16_t y, uint32_t ms, uint8_t out[IPD_INPUT_BODY_MAX]);

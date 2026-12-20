@@ -2,22 +2,31 @@
 
 ## Done
 
+### 2026-12-20
+- **Rework after the review (branch mac/rework, merged into main).** The review fixes 007–024 made Wi-Fi
+  3–5 times worse on the device (silences, lost frames, slow pings) and the iPad drained instead of
+  charging, so the client and host went back to the code before them (77c2ed2) and the review's findings
+  were fixed again one at a time, each checked on the device. Audio: the iPad's buffer keeps a cushion
+  for the waits Wi-Fi makes (the longest of the last two minutes), underruns fade. Host: anything from the
+  iPad proves it is there (not only a PONG over TCP); the UDP seq (the nonce) goes on across a session's
+  UDP setups, both ways; presses reach the system in order and held buttons are released when a session
+  ends (one thread posts pointer input, for every platform); shortcuts are one sequence in common code
+  (keys.rs); float audio becomes 16-bit in common code; a Wi-Fi dropout loses datagrams, not the session;
+  the writer follows a socket the client set up anew; the display cooldown and the safety net hold after an
+  early end, a claim answers busy after 10 s; one capture restart at a time; the identity is never replaced
+  and is created 0600, one pairing question at a time, the pairing dialog gives up after 110 s; bitrate
+  floor below --bitrate, Level 4.2 fallback, usbmuxd timeout, a NACK cut short ignored; ipd-probe fixed.
+  Client: no clicks from the last session; HELLO first; video stays on TCP until the host's first
+  datagram, a failing UDP socket falls back; each UDP run cleans up only its own state, a stuck write ends
+  the session; the automatic return waits for the user's pick, a failed resolve is retried; the disconnect
+  timer, one-shot modifiers (shifted US symbols have their key) and questions behave; a finger lifting
+  from three is no swipe; parity datagrams are checked; the key of a character is pure C with a test.
+  Not taken over: the frame queue (it dropped frames on Wi-Fi bursts and made the switch to the cable
+  slow), gestures in C, one session context, the handshake vectors (they rewrite the handshake for tests),
+  the copy savings (load measured: host ~9 %, iPad ~13 % of a core; the savings would not show).
+
 ### 2026-12-18
-- **Code review of the whole code (Claude + Codex), fixes 007–024** (to check on the device). Host: presses
-  reach the OS in order (a release overtaking its press over UDP/TCP left a button held), held buttons are
-  let go at every session's end (the pipeline outlives it), presses a client repeats from its previous
-  session no longer click; the UDP seq (the nonce) goes on across UDP setups of a session (a retry 15 s
-  after UDP_OFF reused it); a "no route" on a UDP send loses a datagram instead of the session; the display
-  cooldown holds after early errors and failed capture starts; a claim answers busy after 10 s instead of
-  hanging; one ScreenCaptureKit restart at a time, retried until it starts; the identity is never replaced
-  behind the user's back and is created 0600; one pairing question at a time; bitrate cap and Level 4.2
-  fallback fixed; usbmuxd requests time out. Client: HELLO first; video stays on TCP until UDP really
-  arrives (a host without UDP left the screen black); per-run UDP thread state; writes with their own lock
-  and a send timeout; one frame decoded at a time; timer, prompts, keyboard modifiers and automatic return
-  fixed; gestures in plain C with tests (three-finger lift no longer swipes); audio ring without overflow or
-  64-bit division per sample; parity checked. Fewer copies on both hot paths; shared encoder settings,
-  key codes and byte helpers; handshake vectors shared by host and client tests; clippy clean. Not done
-  (see Next): the items below and the Linux adapter's own findings.
+- **Review fixes 007–024**: rolled back on 2026-12-20, see above.
 
 ### 2026-12-18 (earlier)
 - **UDP: a gap that shows late still gets its NACKs** (to check on the device). First session with the
@@ -307,9 +316,11 @@
 ## Next (agreed order)
 
 - **From the 2026-12-18 review, left for later.** macOS: checkMode/selectMode run on the main queue and
-  can block it (and the menu) for seconds while a display mode is configured — move off the main queue
-  after checking which calls need it; the pairing dialog has no timeout (now only one waits at a time).
-  Client: UDP that stops mid-session (after the first datagrams) is noticed only by the reassembly
+  block it (and the menu) for ~1.8 s each time a display is created — move off the main queue after
+  checking which calls need it. Three-finger swipes (Ctrl+arrows) sometimes switch the desktops of the
+  main display or of both, though the cursor is on the iPad's: macOS picks the display by focus, not by
+  the cursor (host log 2026-12-20 02:02: one Ctrl+arrow per swipe, right flags, cursor on the iPad's
+  display); a fix would need macOS's private call that switches a given display's space. Client: UDP that stops mid-session (after the first datagrams) is noticed only by the reassembly
   watchdog — fall back to TCP after N seconds of silence. Linux adapter (developer's code): lock order of
   `cur`/`applied` in Capture (deadlock on a bitrate change during a rebuild), appsrc `leaky-type=upstream`
   drops the new frame, fps not capped by the client's max_fps, `failed` not atomic in linux_pw.c, bounds

@@ -7,6 +7,8 @@
 //! the client repeats its last presses in every datagram and also sends them over TCP; whichever copy
 //! comes first is applied, the others are ignored.
 use crate::platform::{MouseButton, PointerAction};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Mutex;
 
 /// Datagram bodies from the client.
 pub const KIND_INPUT: u8 = 0x21;
@@ -90,6 +92,102 @@ impl InputMerge {
     }
 }
 
+/// Pointer input from both paths (the TCP reader, the UDP input thread) on its way to the system, in one
+/// order. The merge decides what is new and queues it under one lock: a release that won on one path can
+/// no longer overtake the press that won on the other and leave the button held down. One thread posts
+/// the queue (`post`), so neither reader waits for the system's event calls.
+pub struct PointerPath {
+    inner: Mutex<(InputMerge, Sender<Cmd>, Vec<Cmd>)>,
+}
+
+impl PointerPath {
+    pub fn new() -> (Self, Receiver<Cmd>) {
+        let (tx, rx) = channel();
+        (PointerPath { inner: Mutex::new((InputMerge::default(), tx, Vec::new())) }, rx)
+    }
+
+    /// An INPUT datagram: queues what is new. Returns the client's send time of a new position (as
+    /// `InputMerge::datagram`) and whether a release was queued.
+    pub fn datagram(&self, seq: u64, p: &[u8]) -> (Option<u32>, bool) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (merge, tx, out) = &mut *g;
+        out.clear();
+        let sent = merge.datagram(seq, p, out);
+        let released = out.iter().any(|c| matches!(c, Cmd::Pointer(PointerAction::Up, ..)));
+        for c in out.drain(..) {
+            let _ = tx.send(c);
+        }
+        (sent, released)
+    }
+
+    /// A POINTER over TCP: queued unless its UDP copy came first. False: already applied.
+    pub fn tcp(&self, action: PointerAction, button: MouseButton, x: f64, y: f64, number: Option<u16>) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (merge, tx, _) = &mut *g;
+        if !merge.tcp(action, number) {
+            return false;
+        }
+        let _ = tx.send(Cmd::Pointer(action, button, x, y));
+        true
+    }
+}
+
+/// The buttons a session holds down and where the pointer is, for every platform: what is pressed must
+/// be released, also when the session ends mid-drag (the platform's pipeline may live on after it).
+#[derive(Default)]
+pub struct Held {
+    /// 1 << button: Left 0, Right 1, Middle 2
+    buttons: u8,
+    at: (f64, f64),
+}
+
+const BUTTONS: [MouseButton; 3] = [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
+
+fn bit(b: MouseButton) -> u8 {
+    1 << BUTTONS.iter().position(|&x| x == b).unwrap_or(0)
+}
+
+impl Held {
+    /// Passes a command on to `post`; a release of a button that is not held is dropped.
+    pub fn pass(&mut self, c: Cmd, mut post: impl FnMut(Cmd)) {
+        let Cmd::Pointer(action, button, x, y) = c;
+        self.at = (x, y);
+        match action {
+            PointerAction::Down => self.buttons |= bit(button),
+            PointerAction::Up if self.buttons & bit(button) == 0 => return,
+            PointerAction::Up => self.buttons &= !bit(button),
+            PointerAction::Move => {}
+        }
+        post(c);
+    }
+
+    /// Releases every button still held, where the pointer is.
+    pub fn release_all(&mut self, mut post: impl FnMut(Cmd)) {
+        for b in BUTTONS {
+            if self.buttons & bit(b) != 0 {
+                post(Cmd::Pointer(PointerAction::Up, b, self.at.0, self.at.1));
+            }
+        }
+        self.buttons = 0;
+    }
+}
+
+/// Posts the queued pointer input to the system until the session ends (`alive` false), then releases
+/// the buttons it left held down.
+pub fn post(rx: Receiver<Cmd>, stream: &dyn crate::platform::Stream, alive: &std::sync::atomic::AtomicBool) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut held = Held::default();
+    let to_system = |Cmd::Pointer(a, b, x, y): Cmd| stream.pointer(a, b, x, y);
+    while alive.load(std::sync::atomic::Ordering::SeqCst) {
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(c) => held.pass(c, to_system),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    held.release_all(to_system);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +232,68 @@ mod tests {
             ]
         );
         assert!(!m.tcp(Down, Some(7)));
+    }
+
+    /// Both paths at once, as the TCP reader and the UDP thread: every press reaches the system once and
+    /// in its number's order (a release that overtook its press left the button held down).
+    #[test]
+    fn presses_from_both_paths_reach_the_system_in_order() {
+        let (path, rx) = PointerPath::new();
+        const N: u16 = 3000;
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                for n in 1..=N {
+                    let a = if n % 2 == 1 { 1 } else { 2 };
+                    path.datagram(n as u64, &body(0, 0, 0, &[(n, a, 0, n, 0)]));
+                }
+            });
+            sc.spawn(|| {
+                for n in 1..=N {
+                    let a = if n % 2 == 1 { Down } else { Up };
+                    path.tcp(a, Left, n as f64 / 65535.0, 0.0, Some(n));
+                }
+            });
+        });
+        let presses: Vec<u16> = rx
+            .try_iter()
+            .filter_map(|c| match c {
+                Cmd::Pointer(Down | Up, _, x, _) => Some((x * 65535.0).round() as u16),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(presses, (1..=N).collect::<Vec<_>>());
+    }
+
+    fn feed(h: &mut Held, cmds: &[Cmd]) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        for &c in cmds {
+            h.pass(c, |c| out.push(c));
+        }
+        out
+    }
+
+    #[test]
+    fn buttons_held_at_the_end_are_released_where_the_pointer_is() {
+        let mut h = Held::default();
+        let out = feed(&mut h, &[Cmd::Pointer(Down, Left, 0.1, 0.1), Cmd::Pointer(Down, Right, 0.1, 0.1), Cmd::Pointer(Move, Left, 0.5, 0.6)]);
+        assert_eq!(out.len(), 3);
+        let mut end = Vec::new();
+        h.release_all(|c| end.push(c));
+        assert_eq!(end, vec![Cmd::Pointer(Up, Left, 0.5, 0.6), Cmd::Pointer(Up, Right, 0.5, 0.6)]);
+        let mut again = Vec::new();
+        h.release_all(|c| again.push(c));
+        assert!(again.is_empty());
+    }
+
+    #[test]
+    fn a_release_without_its_press_is_dropped() {
+        let mut h = Held::default();
+        assert!(feed(&mut h, &[Cmd::Pointer(Up, Left, 0.2, 0.2)]).is_empty());
+        let out = feed(&mut h, &[Cmd::Pointer(Down, Middle, 0.2, 0.2), Cmd::Pointer(Up, Middle, 0.3, 0.3)]);
+        assert_eq!(out.len(), 2);
+        let mut end = Vec::new();
+        h.release_all(|c| end.push(c));
+        assert!(end.is_empty()); // nothing left held
     }
 
     #[test]

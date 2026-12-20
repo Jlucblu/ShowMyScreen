@@ -35,6 +35,7 @@ static const CGFloat kInertiaStop = 15;
     BOOL _twoMoved;
     NSTimeInterval _threeStart;
     CGPoint _threeStartC;
+    BOOL _threeMoved;   // the fingers moved: not a tap, whatever comes next
     CGPoint _vel;          // pt/s, smoothed
     NSTimeInterval _lastMoveT;
     CADisplayLink *_inertia;
@@ -137,6 +138,7 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     _state = TMThree;
     _threeStart = CACurrentMediaTime();
     _threeStartC = [self centroid];
+    _threeMoved = NO;
     _longTimer = [NSTimer scheduledTimerWithTimeInterval:kThreeHold target:self selector:@selector(threeHold) userInfo:nil repeats:NO];
 }
 
@@ -203,6 +205,7 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
                 if (self.onThreeFingerSwipe) self.onThreeFingerSwipe(sx, sy);
             } else if (hypot(dx, dy) > kSlop * 2) {
                 [_longTimer invalidate]; _longTimer = nil; // moving: not a hold
+                _threeMoved = YES;
             }
         }
         break;
@@ -215,7 +218,14 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches { [self finish:touches cancelled:YES]; }
 
 - (void)finish:(NSSet<UITouch *> *)touches cancelled:(BOOL)cancelled {
+    CGPoint before = _touches.count ? [self centroid] : CGPointZero;
     [_touches minusSet:touches];
+    if (_state == TMThree && _touches.count) {
+        // fingers lift one by one: the centroid of the rest jumps, which is no swipe — move the start along
+        CGPoint after = [self centroid];
+        _threeStartC.x += after.x - before.x;
+        _threeStartC.y += after.y - before.y; // (a tap's fingers also come up one by one: still a tap)
+    }
     switch (_state) {
     case TMPending:
         if (![touches containsObject:_primary]) break;
@@ -253,7 +263,7 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     case TMThree:
         if (_touches.count) break; // wait until all three lift
         [_longTimer invalidate]; _longTimer = nil;
-        if (!cancelled && CACurrentMediaTime() - _threeStart < kThreeTapMax && self.onThreeFingerTap) self.onThreeFingerTap();
+        if (!cancelled && !_threeMoved && CACurrentMediaTime() - _threeStart < kThreeTapMax && self.onThreeFingerTap) self.onThreeFingerTap();
         _state = TMIdle;
         break;
     case TMDone:

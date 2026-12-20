@@ -246,6 +246,11 @@ static CGRect gFrame; // defined below with the input code: pointer events since
     int _refreshes;
     uint32_t _displayID;           // for restarting capture
     SCStreamConfiguration *_cfg;
+    // _q only: one restart at a time (the watchdog and didStopWithError both start one); a newer one
+    // makes the steps of an older one stop
+    BOOL _restarting;
+    uint64_t _restartGen;
+    atomic_bool _dead;             // capture could not be started again: the pipeline is not reused
     // diagnostics (capture queue only), reported when frames stop
     uint32_t _cbComplete, _cbIdle, _cbOther, _lastOtherStatus;
     atomic_int _encInFlight;
@@ -390,9 +395,7 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
         _lastRestartUs = t;
         fprintf(stderr, "capture: input but no frames for 2 s (idle %u, other %u) — restarting capture\n", _cbIdle, _cbOther);
         atomic_store(&gInputSinceFrame, 0);
-        SCStream *old = _stream;
-        [old stopCaptureWithCompletionHandler:^(NSError *e) {}];
-        [self restartCapture:10];
+        [self beginRestart];
     }
     if (!_lastPb) return;
     uint64_t now = ipd_mac_now_us(), idle = now - _lastFrameUs;
@@ -408,42 +411,82 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
     fprintf(stderr, "ScreenCaptureKit stopped the stream: %s\n", error.localizedDescription.UTF8String);
     if (atomic_load(&_stopped)) return;
     // e.g. the display was briefly reconfigured: capture it again, the encoder keeps running
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), _q, ^{ [self restartCapture:10]; });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), _q, ^{
+        if (stream == self->_stream) [self beginRestart]; // not for one a restart already replaced
+    });
 }
 
-- (void)restartCapture:(int)attempts {
-    if (atomic_load(&_stopped)) return;
+// On _q. Stops the current capture and starts a new one, unless a restart is already under way.
+- (void)beginRestart {
+    if (_restarting || atomic_load(&_stopped)) return;
+    _restarting = YES;
+    uint64_t gen = ++_restartGen;
+    SCStream *old = _stream;
+    _stream = nil;
+    [old stopCaptureWithCompletionHandler:^(NSError *e) {}];
+    [self restartCapture:10 failures:0 gen:gen];
+}
+
+// While the Mac's screens sleep (idle dimming, lock) ScreenCaptureKit does not list the virtual display:
+// keep waiting for it — quickly at first, then once a second — instead of giving up and leaving a frozen
+// picture after the screens wake. A capture that will not start is tried again once a second; after
+// kRestartFailures of those the stream counts as dead and the next session builds a new pipeline.
+static const int kRestartFailures = 30;
+
+- (void)restartCapture:(int)attempts failures:(int)failures gen:(uint64_t)gen {
     [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *c, NSError *e) {
         SCDisplay *target = nil;
         for (SCDisplay *d in c.displays) if (d.displayID == self->_displayID) target = d;
         dispatch_async(self->_q, ^{
-            if (atomic_load(&self->_stopped)) return;
+            if (atomic_load(&self->_stopped) || gen != self->_restartGen) return;
             if (!target) {
-                // While the Mac's screens sleep (idle dimming, lock) ScreenCaptureKit does not list the
-                // virtual display. Keep waiting for it — quickly at first, then once a second — instead
-                // of giving up and leaving a frozen picture after the screens wake.
                 if (attempts == 1) fprintf(stderr, "capture: the virtual display is gone (screens asleep?) — waiting for it\n");
                 int64_t delay = attempts > 1 ? 300 : 1000;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_MSEC), self->_q, ^{ [self restartCapture:attempts > 1 ? attempts - 1 : 1]; });
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_MSEC), self->_q, ^{
+                    [self restartCapture:attempts > 1 ? attempts - 1 : 1 failures:failures gen:gen];
+                });
                 return;
             }
             SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
             SCStream *st = [[SCStream alloc] initWithFilter:filter configuration:self->_cfg delegate:self];
             NSError *addErr = nil;
             if (![st addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:self->_q error:&addErr]) {
-                fprintf(stderr, "capture restart: %s\n", addErr.localizedDescription.UTF8String);
+                [self restartFailed:addErr.localizedDescription attempts:attempts failures:failures gen:gen];
                 return;
             }
             self->_stream = st;
             [st startCaptureWithCompletionHandler:^(NSError *e3) {
-                if (e3) fprintf(stderr, "capture restart: %s\n", e3.localizedDescription.UTF8String);
-                else {
+                dispatch_async(self->_q, ^{
+                    if (gen != self->_restartGen) return;
+                    if (atomic_load(&self->_stopped)) { // stopped meanwhile: ipd_mac_stream_stop saw no stream
+                        [st stopCaptureWithCompletionHandler:^(NSError *x) {}];
+                        return;
+                    }
+                    if (e3) {
+                        if (self->_stream == st) self->_stream = nil;
+                        [self restartFailed:e3.localizedDescription attempts:attempts failures:failures gen:gen];
+                        return;
+                    }
                     fprintf(stderr, "capture restarted\n");
+                    self->_restarting = NO;
                     atomic_store(&self->_forceKey, true); // the client needs a fresh keyframe
-                }
+                });
             }];
         });
     }];
+}
+
+- (void)restartFailed:(NSString *)why attempts:(int)attempts failures:(int)failures gen:(uint64_t)gen {
+    fprintf(stderr, "capture restart: %s\n", why.UTF8String);
+    if (failures + 1 >= kRestartFailures) {
+        fprintf(stderr, "capture: could not be restarted, giving up\n");
+        atomic_store(&_dead, true);
+        _restarting = NO;
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), _q, ^{
+        [self restartCapture:attempts failures:failures + 1 gen:gen];
+    });
 }
 @end
 
@@ -563,13 +606,21 @@ void ipd_mac_stream_ack_ltr(void *h, int64_t token) {
     }
 }
 
+int ipd_mac_stream_alive(void *h) {
+    IPDStream *s = (__bridge IPDStream *)h;
+    return !atomic_load(&s->_dead);
+}
+
 void ipd_mac_stream_stop(void *h) {
     @autoreleasepool {
         IPDStream *s = CFBridgingRelease(h);
         atomic_store(&s->_stopped, true);
         dispatch_source_cancel(s->_timer);
+        __block SCStream *stream = nil;
+        dispatch_sync(s->_q, ^{ stream = s->_stream; s->_stream = nil; }); // _stream belongs to _q (restarts)
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        [s->_stream stopCaptureWithCompletionHandler:^(NSError *e) { dispatch_semaphore_signal(sem); }];
+        if (stream) [stream stopCaptureWithCompletionHandler:^(NSError *e) { dispatch_semaphore_signal(sem); }];
+        else dispatch_semaphore_signal(sem);
         dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
         dispatch_sync(s->_q, ^{}); // wait for capture handlers to finish
         VTCompressionSessionCompleteFrames(s->_enc, kCMTimeInvalid);
@@ -697,7 +748,8 @@ void ipd_mac_release_buttons(void) {
 // A private global tap mixes everything the system plays down to stereo. It is read through a
 // private aggregate device. muteBehavior decides whether the computer keeps playing it too.
 
-typedef void (*ipd_audio_cb)(void *ctx, const int16_t *pcm, size_t frames, uint32_t rate, uint32_t channels);
+// pcm: interleaved float samples (the host's common code converts them to 16 bits)
+typedef void (*ipd_audio_cb)(void *ctx, const float *pcm, size_t frames, uint32_t rate, uint32_t channels);
 
 @interface IPDAudio : NSObject {
 @public
@@ -707,7 +759,7 @@ typedef void (*ipd_audio_cb)(void *ctx, const int16_t *pcm, size_t frames, uint3
     ipd_audio_cb _cb;
     void *_ctx;
     AudioStreamBasicDescription _fmt;
-    int16_t *_buf;
+    float *_buf;     // planar taps: their channels interleaved
     size_t _bufSamples;
     atomic_bool _stopped;
 }
@@ -790,7 +842,7 @@ void *ipd_mac_audio_start(int muted, ipd_audio_cb cb, void *ctx, char *err, size
             AudioObjectSetPropertyData(a->_agg, &ba, 0, NULL, sizeof frames, &frames);
 
             a->_bufSamples = 8192;
-            a->_buf = malloc(a->_bufSamples * sizeof(int16_t));
+            a->_buf = malloc(a->_bufSamples * sizeof(float));
             __unsafe_unretained IPDAudio *ua = a;
             st = AudioDeviceCreateIOProcIDWithBlock(&a->_proc, a->_agg, NULL,
                 ^(const AudioTimeStamp *now, const AudioBufferList *in, const AudioTimeStamp *inTime,
@@ -798,6 +850,11 @@ void *ipd_mac_audio_start(int muted, ipd_audio_cb cb, void *ctx, char *err, size
                     if (atomic_load(&ua->_stopped) || !in || in->mNumberBuffers == 0) return;
                     UInt32 ch = ua->_fmt.mChannelsPerFrame;
                     BOOL interleaved = !(ua->_fmt.mFormatFlags & kAudioFormatFlagIsNonInterleaved);
+                    if (interleaved) { // already as the callback wants it: no copy
+                        ua->_cb(ua->_ctx, (const float *)in->mBuffers[0].mData, in->mBuffers[0].mDataByteSize / (sizeof(float) * ch),
+                                (uint32_t)ua->_fmt.mSampleRate, ch);
+                        return;
+                    }
                     size_t frames = interleaved ? in->mBuffers[0].mDataByteSize / (sizeof(float) * ch)
                                                 : in->mBuffers[0].mDataByteSize / sizeof(float);
                     if (frames * ch > ua->_bufSamples) frames = ua->_bufSamples / ch;
@@ -805,8 +862,7 @@ void *ipd_mac_audio_start(int muted, ipd_audio_cb cb, void *ctx, char *err, size
                         for (UInt32 c = 0; c < ch; c++) {
                             float v = interleaved ? ((const float *)in->mBuffers[0].mData)[f * ch + c]
                                                   : (c < in->mNumberBuffers ? ((const float *)in->mBuffers[c].mData)[f] : 0);
-                            v = v > 1 ? 1 : v < -1 ? -1 : v;
-                            ua->_buf[f * ch + c] = (int16_t)lrintf(v * 32767.0f);
+                            ua->_buf[f * ch + c] = v;
                         }
                     }
                     ua->_cb(ua->_ctx, ua->_buf, frames, (uint32_t)ua->_fmt.mSampleRate, ch);
@@ -872,23 +928,32 @@ static void ipd_post_key(uint16_t keycode, bool down, CGEventFlags flags) {
 // A key press with modifiers (Cmd+C, Ctrl+→…), typed like a person would: modifier keys down, the key,
 // modifiers up. Only flagging the key event made the event source remember Control as held, and every
 // later click became a Control-click (a right click).
-void ipd_mac_key(uint16_t keycode, int mods) {
-    static const struct { int bit; uint16_t code; CGEventFlags flag; } M[] = {
-        {1, 59, kCGEventFlagMaskControl}, {2, 56, kCGEventFlagMaskShift},
-        {4, 58, kCGEventFlagMaskAlternate}, {8, 55, kCGEventFlagMaskCommand},
-    };
+// One key event; the order of a shortcut (modifiers down, key, modifiers up) is the host's common code
+// (keys.rs). `held`: the modifiers down at this moment (bit 0 Ctrl, 1 Shift, 2 Option, 3 Command), set as
+// the event's flags.
+void ipd_mac_key_event(uint16_t keycode, int down, int held) {
     CGEventFlags flags = 0;
-    for (int i = 0; i < 4; i++) if (mods & M[i].bit) { flags |= M[i].flag; ipd_post_key(M[i].code, true, flags); }
+    if (held & 1) flags |= kCGEventFlagMaskControl;
+    if (held & 2) flags |= kCGEventFlagMaskShift;
+    if (held & 4) flags |= kCGEventFlagMaskAlternate;
+    if (held & 8) flags |= kCGEventFlagMaskCommand;
     // Real arrow / F / navigation keys carry Fn (and arrows the keypad flag); without them macOS does not
     // recognize its own shortcuts such as Ctrl+arrow for Mission Control and Spaces.
-    CGEventFlags keyFlags = flags;
-    if (keycode >= 123 && keycode <= 126) keyFlags |= kCGEventFlagMaskSecondaryFn | kCGEventFlagMaskNumericPad;
+    if (keycode >= 123 && keycode <= 126) flags |= kCGEventFlagMaskSecondaryFn | kCGEventFlagMaskNumericPad;
     else if ((keycode >= 115 && keycode <= 122) || keycode == 96 || keycode == 97 || keycode == 98 || keycode == 99 ||
              keycode == 100 || keycode == 101 || keycode == 103 || keycode == 109 || keycode == 111)
-        keyFlags |= kCGEventFlagMaskSecondaryFn;
-    ipd_post_key(keycode, true, keyFlags);
-    ipd_post_key(keycode, false, keyFlags);
-    for (int i = 3; i >= 0; i--) if (mods & M[i].bit) { flags &= ~M[i].flag; ipd_post_key(M[i].code, false, flags); }
+        flags |= kCGEventFlagMaskSecondaryFn;
+    ipd_post_key(keycode, down != 0, flags);
+    if (keycode >= 123 && keycode <= 126) { // arrows (desktop switches): where the system will act
+        CGEventRef cur = CGEventCreate(NULL);
+        CGPoint p = cur ? CGEventGetLocation(cur) : CGPointZero;
+        if (cur) CFRelease(cur);
+        CGDirectDisplayID under = 0;
+        uint32_t n = 0;
+        CGGetDisplaysWithPoint(p, 1, &under, &n);
+        fprintf(stderr, "posted arrow %u %s (flags 0x%llx); cursor at %.0f,%.0f on display %u\n", keycode, down ? "down" : "up",
+                (unsigned long long)flags, p.x, p.y, n ? under : 0);
+    }
 }
 
 // Releases any modifier the event source might still consider held (from an older host version).

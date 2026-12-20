@@ -8,7 +8,7 @@ COMMON_SRC := common/IPDClient.m common/IPDAudioPlayer.m common/IPDSecure.m comm
               common/IPDInput.c common/IPDAudioDecode.c common/IPDJitter.c common/IPDDial.c $(MONO)/monocypher.c
 DEPS       := $(COMMON_SRC) $(wildcard common/*.h) $(MONO)/monocypher.h
 IOS_SRC    := ios/main.m ios/IPDTouchMouse.m ios/IPDHostPicker.m ios/IPDKeyboard.m \
-              ios/IPDIcons.c ios/IPDSleepTimer.c
+              ios/IPDIcons.c ios/IPDSleepTimer.c ios/IPDCharKeys.c
 APP     := $(BUILD)/ios/Payload/IPadDisplay.app
 
 all: ios viewer
@@ -97,7 +97,7 @@ $(BUILD)/ipd-viewer: macos-viewer/main.m $(DEPS) $(BUILD)/mac/libopus.a
 # --- tests (on the Mac, under AddressSanitizer + UBSan; ASan reports exit with 86) ---
 TEST_FLAGS := -std=c11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Icommon -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 
-test: $(BUILD)/test_reassembly $(BUILD)/test_input $(BUILD)/test_seal $(BUILD)/test_audio $(BUILD)/test_jitter $(BUILD)/test_icons $(BUILD)/test_dial $(BUILD)/test_sleep
+test: $(BUILD)/test_charkeys $(BUILD)/test_reassembly $(BUILD)/test_input $(BUILD)/test_seal $(BUILD)/test_audio $(BUILD)/test_jitter $(BUILD)/test_icons $(BUILD)/test_dial $(BUILD)/test_sleep
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_reassembly $(T)
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_input
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_audio
@@ -106,6 +106,7 @@ test: $(BUILD)/test_reassembly $(BUILD)/test_input $(BUILD)/test_seal $(BUILD)/t
 	$(BUILD)/test_icons
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_dial
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_sleep
+	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_charkeys
 
 $(BUILD)/test_seal: tests/test_seal.m common/IPDSecure.m common/IPDSecure.h
 	@mkdir -p $(BUILD)
@@ -118,6 +119,10 @@ $(BUILD)/test_audio: tests/test_audio.c common/IPDAudioDecode.c common/IPDAudioD
 $(BUILD)/test_dial: tests/test_dial.c common/IPDDial.c common/IPDDial.h
 	@mkdir -p $(BUILD)
 	$(CC) $(TEST_FLAGS) tests/test_dial.c common/IPDDial.c -o $@
+
+$(BUILD)/test_charkeys: tests/test_charkeys.c ios/IPDCharKeys.c ios/IPDCharKeys.h
+	@mkdir -p $(BUILD)
+	$(CC) $(TEST_FLAGS) -Iios tests/test_charkeys.c ios/IPDCharKeys.c -o $@
 
 $(BUILD)/test_sleep: tests/test_sleep.c ios/IPDSleepTimer.c ios/IPDSleepTimer.h
 	@mkdir -p $(BUILD)

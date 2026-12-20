@@ -5,7 +5,7 @@ use crate::platform::{
 use crate::protocol::{c2h, h2c, read_msg, AudioMode, Hello, VERSION};
 use crate::hub::{Hub, Link};
 use crate::secure::{Rx, Security, Tx};
-use crate::input::{Cmd, InputMerge};
+use crate::input::PointerPath;
 use crate::udp::{self, UdpTx};
 
 /// The iPad answered "charge only" to this computer's USB connection, or declined a knock over Wi-Fi.
@@ -131,6 +131,11 @@ impl RateControl {
         }
     }
 
+    /// The lowest the rate goes: MIN_KBPS, or the cap if that is lower (--bitrate below it).
+    fn floor(&self) -> u32 {
+        Self::MIN_KBPS.min(self.max)
+    }
+
     fn for_wifi(max: u32) -> Self {
         // Wi-Fi blips are frequent and short: back off gently and climb back quickly
         RateControl { congested_ms: 100.0, calm_ms: 50.0, backoff: 80, grow: 20, calm_needed: 1, wifi: true, ..Self::new(max) }
@@ -147,7 +152,7 @@ impl RateControl {
             self.wifi_next(w, starving)
         } else if w.dropped > 0 || w.overflow > 0 || w.p95_ms > self.congested_ms || starving {
             self.calm = 0;
-            (self.cur * self.backoff / 100).max(Self::MIN_KBPS)
+            (self.cur * self.backoff / 100).max(self.floor())
         } else if w.p95_ms < self.calm_ms {
             self.calm += 1;
             if self.calm >= self.calm_needed { (self.cur * (100 + self.grow) / 100).min(self.max) } else { self.cur }
@@ -179,7 +184,7 @@ impl RateControl {
             || (w.p95_ms > self.congested_ms && queue > Self::SLOW_QUEUE_MS);
         if congested {
             self.calm = 0;
-            (self.cur * self.backoff / 100).max(Self::MIN_KBPS)
+            (self.cur * self.backoff / 100).max(self.floor())
         } else if w.dropped > 0 {
             self.calm = 0;
             if self.losses.iter().filter(|&&l| l).count() >= Self::LOSS_SECS {
@@ -526,11 +531,13 @@ pub fn run(
     };
     eprintln!("session ready to stream after {} ms (handshake + HELLO)", t0.elapsed().as_millis());
     crate::knock::session_started();
+    let left = AtomicBool::new(false); // the iPad said it is leaving for another computer
+    let _ended = Ended { peer, device: &device, link, left: &left };
     crate::platform::set_status(crate::platform::Status::Connected(&device, link.label()));
     // GNOME refuses new screencast sessions while the screen is locked: keep the link, let the iPad go
     // dark (SLEEP) and try again every second until the screen is unlocked or the iPad goes away
     let mut waiting = false;
-    let pipe = loop {
+    let pipe = hub.lend(loop {
         match hub.take_pipeline(&params, make_display) {
             Ok(p) => break p,
             Err(e) if crate::platform::display_retry_later(&e) => {
@@ -544,7 +551,7 @@ pub fn run(
             }
             Err(e) => return Err(e),
         }
-    };
+    });
     if waiting {
         eprintln!("{} screen unlocked: starting the stream", wall_clock());
     }
@@ -571,9 +578,9 @@ pub fn run(
 
     // video and audio over UDP once the client asks for it (network sessions only)
     let udp: Mutex<Option<UdpTx>> = Mutex::new(None);
-    let media = Media { udp: &udp, key: udp_key, up_key, peer: peer_addr, input: Mutex::new(InputMerge::default()) };
+    let (pointer, pointer_rx) = PointerPath::new();
+    let media = Media { udp: &udp, udp_seq: udp::Seq::default(), key: udp_key, up_key, peer: peer_addr, input: pointer };
     let alive = AtomicBool::new(true);
-    let left = AtomicBool::new(false);
     let stats = Mutex::new(Stats {
         link: link.label(),
         size: (params.width, params.height),
@@ -591,18 +598,19 @@ pub fn run(
             alive.store(false, Ordering::SeqCst);
             r
         });
-        let inp = sc.spawn(|| input_loop(&media, stream, &stats, &writer, &alive));
+        let inp = sc.spawn(|| input_loop(&media, &stats, &writer, &alive));
+        let post = sc.spawn(|| crate::input::post(pointer_rx, stream, &alive));
         let res = writer_loop(&writer, rx, sink, stream, &stats, &alive, &params, hello.russian, &udp, wifi_kbps, &audio, &mut audio_seen);
         alive.store(false, Ordering::SeqCst);
         writer.lock().unwrap().conn.shutdown_conn();
         let rres = rd.join().unwrap_or_else(|_| bail!("reader thread panicked"));
         let ares = au.join().unwrap_or_else(|_| bail!("audio thread panicked"));
         let _ = inp.join();
+        let _ = post.join();
         res.and(rres).and(ares)
     });
     *audio.capture.lock().unwrap() = None; // stop audio first: it unmutes the computer
-    hub.return_pipeline(pipe); // kept briefly so a reconnect is quick
-    crate::knock::session_ended(peer, &device, link, left.load(Ordering::SeqCst));
+    drop(pipe); // kept briefly so a reconnect is quick (any early return above hands it back too)
     if left.load(Ordering::SeqCst) {
         return Err(Left.into());
     }
@@ -630,25 +638,41 @@ pub(crate) fn wall_clock() -> String {
     }
 }
 
+/// Tells the safety net that the session ended, however it ends (an early error too): a session that
+/// cleared it at its start must arm it again (see knock).
+struct Ended<'a> {
+    peer: Option<[u8; 32]>,
+    device: &'a str,
+    link: Link,
+    left: &'a AtomicBool,
+}
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        crate::knock::session_ended(self.peer, self.device, self.link, self.left.load(Ordering::SeqCst));
+    }
+}
+
 /// What a session needs to move media to UDP.
 struct Media<'a> {
     udp: &'a Mutex<Option<UdpTx>>,
+    /// the seq (nonce) of datagrams to the client, across all the session's UDP sockets
+    udp_seq: udp::Seq,
     key: Option<[u8; 32]>,
     /// key of the client's datagrams (None on USB)
     up_key: Option<[u8; 32]>,
     peer: Option<std::net::SocketAddr>,
     /// pointer input arriving over UDP and TCP, merged
-    input: Mutex<InputMerge>,
+    input: PointerPath,
 }
 
 /// Datagrams from the client on the media socket: pointer moves, frame acknowledgements and NACKs. They
 /// ride UDP so that one lost packet does not hold up everything behind it, as it would on TCP.
-fn input_loop(media: &Media, stream: &dyn Stream, stats: &Mutex<Stats>, w: &Mutex<Tx>, alive: &AtomicBool) {
+fn input_loop(media: &Media, stats: &Mutex<Stats>, w: &Mutex<Tx>, alive: &AtomicBool) {
     let Some(key) = media.up_key else { return };
     let mut sock: Option<(u64, std::net::UdpSocket)> = None;
     let mut confirmed = false;
     let mut buf = [0u8; 2048];
-    let mut cmds = Vec::new();
     while alive.load(Ordering::SeqCst) {
         let current = media.udp.lock().unwrap().as_ref().map(|u| u.id);
         if sock.as_ref().map(|s| s.0) != current {
@@ -668,18 +692,13 @@ fn input_loop(media: &Media, stream: &dyn Stream, stats: &Mutex<Stats>, w: &Mute
         let Some((&kind, p)) = body.split_first() else { continue };
         match kind {
             crate::input::KIND_INPUT => {
-                cmds.clear();
-                let sent = media.input.lock().unwrap().datagram(seq, p, &mut cmds);
-                for c in &cmds {
-                    let Cmd::Pointer(a, b, x, y) = *c;
-                    stream.pointer(a, b, x, y);
-                }
+                let (sent, released) = media.input.datagram(seq, p);
                 {
                     let mut s = stats.lock().unwrap();
                     if sent.is_some() {
                         s.input.on_move(now_us(), sent);
                     }
-                    if cmds.iter().any(|c| matches!(c, Cmd::Pointer(PointerAction::Up, ..))) {
+                    if released {
                         s.input.on_release();
                     }
                 }
@@ -731,16 +750,19 @@ fn frame_shown(stats: &Mutex<Stats>, id: u32, client_ms: Option<u32>) {
 
 /// Missing chunks of a frame: u32 frame_id · u16 count · count × u16 index (NACK over TCP or UDP).
 fn nack(media: &Media, p: &[u8]) -> std::io::Result<()> {
-    if p.len() < 6 {
-        return Ok(());
-    }
-    let frame = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
-    let n = u16::from_be_bytes([p[4], p[5]]) as usize;
-    let idx: Vec<u16> = p[6..].chunks_exact(2).take(n).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+    let Some((frame, idx)) = nack_list(p) else { return Ok(()) };
     if let Some(u) = media.udp.lock().unwrap().as_mut() {
         u.resend(frame, &idx)?;
     }
     Ok(())
+}
+
+/// A NACK's frame and chunk list; None when it is cut short (an empty list would ask for the whole frame).
+fn nack_list(p: &[u8]) -> Option<(u32, Vec<u16>)> {
+    let frame = u32::from_be_bytes(p.get(..4)?.try_into().ok()?);
+    let n = u16::from_be_bytes(p.get(4..6)?.try_into().ok()?) as usize;
+    let list = p.get(6..6 + 2 * n)?;
+    Some((frame, list.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect()))
 }
 
 /// Sends captured audio as it arrives; the format goes out first and whenever it changes.
@@ -799,7 +821,7 @@ fn writer_loop(
     audio_seen: &mut u64,
 ) -> Result<()> {
     let mut config: Option<(Vec<u8>, Vec<u8>)> = None; // latest SPS/PPS, prefixed to keyframes over UDP
-    let mut udp_sock: Option<std::net::UdpSocket> = None; // paced sending happens outside the lock
+    let mut udp_sock: Option<(u64, std::net::UdpSocket)> = None; // paced sending happens outside the lock
     let mut frame_id: u32 = 0;
     let mut waiting_key = true;
     let mut next_report = now_us() + 1_000_000;
@@ -956,9 +978,7 @@ fn writer_loop(
                     match u.as_mut() {
                         Some(u) => {
                             let cfg = if keyframe { config.as_ref().map(|(s, p)| (s.as_slice(), p.as_slice())) } else { None };
-                            if udp_sock.is_none() {
-                                udp_sock = u.socket().ok();
-                            }
+                            udp::follow_socket(&mut udp_sock, u);
                             Some(u.prepare_frame(frame_id, keyframe, recovery, cfg, &data))
                         }
                         None => {
@@ -967,7 +987,7 @@ fn writer_loop(
                         }
                     }
                 };
-                match (prepared, udp_sock.as_ref()) {
+                match (prepared, udp_sock.as_ref().map(|s| &s.1)) {
                     // pace at ~4× the current target (at least 40 Mbit/s): fast enough not to add much delay
                     (Some(dgs), Some(sock)) => udp::send_paced(sock, &dgs, (rate.cur * 4).max(40_000))?,
                     _ => send(w, h2c::FRAME, &[&frame_id.to_be_bytes(), &[keyframe as u8 | (recovery as u8) << 2], &data])?,
@@ -1045,8 +1065,8 @@ fn reader_loop(
                 let y = u16::from_be_bytes([p[4], p[5]]) as f64 / 65535.0;
                 // newer clients number presses and send them over UDP too: apply whichever copy came first
                 let number = p.get(10..12).map(|b| u16::from_be_bytes([b[0], b[1]]));
-                if !media.input.lock().unwrap().tcp(action, number) {
-                    continue;
+                if !media.input.tcp(action, button, x, y, number) {
+                    continue; // its UDP copy came first
                 }
                 {
                     // optional client clock (ms) after the coordinates, for the touch-path measurement
@@ -1058,7 +1078,6 @@ fn reader_loop(
                         _ => {}
                     }
                 }
-                stream.pointer(action, button, x, y);
             }
             c2h::SCROLL if p.len() >= 4 => {
                 let dx = i16::from_be_bytes([p[0], p[1]]) as f64 / 32767.0;
@@ -1069,7 +1088,7 @@ fn reader_loop(
                 let port = u16::from_be_bytes([p[0], p[1]]);
                 if let (Some(key), Some(mut addr)) = (media.key, media.peer) {
                     addr.set_port(port);
-                    match UdpTx::new(addr, key) {
+                    match UdpTx::new(addr, key, media.udp_seq.clone()) {
                         Ok(mut u) => {
                             // tell the client over TCP (it starts its "is UDP getting through?" clock
                             // only now) and send a first datagram right away
@@ -1115,11 +1134,12 @@ fn reader_loop(
                 }
                 let (hid, mods) = (u16::from_be_bytes([p[0], p[1]]), positional_mods(p[2]));
                 if mods != 0 {
-                    eprintln!("key: hid 0x{hid:02x} with {}{}{}{}", if mods & 1 != 0 { "ctrl " } else { "" },
+                    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_millis()); // the wall clock's own
+                    eprintln!("{}.{ms:03} key: hid 0x{hid:02x} with {}{}{}{}", wall_clock(), if mods & 1 != 0 { "ctrl " } else { "" },
                         if mods & 2 != 0 { "shift " } else { "" }, if mods & 4 != 0 { "alt " } else { "" },
                         if mods & 8 != 0 { "cmd" } else { "" });
                 }
-                stream.key(hid, mods);
+                crate::keys::press(stream, hid, mods);
             }
             c2h::AUDIO_MODE if !p.is_empty() => {
                 audio.mode.set(AudioMode::from_u8(p[0])); // the writer applies it and answers
@@ -1327,6 +1347,30 @@ mod tests {
         assert_eq!(median_ms(&mut vec![]), 0.0);
         assert_eq!(median_ms(&mut vec![5000, 400_000, 6000]), 6.0);
         assert_eq!(median_ms(&mut vec![8000, 4000]), 8.0);
+    }
+
+    #[test]
+    fn a_nack_cut_short_asks_for_nothing() {
+        // frame 7, 2 chunks listed: 3 and 5
+        assert_eq!(nack_list(&[0, 0, 0, 7, 0, 2, 0, 3, 0, 5]), Some((7, vec![3, 5])));
+        assert_eq!(nack_list(&[0, 0, 0, 7, 0, 0]), Some((7, vec![]))); // none listed: the whole frame
+        // says 2 but carries 1: ignored, not read as "the whole frame"
+        assert_eq!(nack_list(&[0, 0, 0, 7, 0, 2, 0, 3]), None);
+        assert_eq!(nack_list(&[0, 0, 7]), None);
+    }
+
+    #[test]
+    fn a_cap_below_the_floor_is_never_exceeded() {
+        // --bitrate 1500: congestion must not push the rate up to the 2000 floor
+        let congested = Window { frames: 30, p95_ms: 500.0, dropped: 3, acked: 30, pong_age_ms: 100.0, ..Default::default() };
+        let mut usb = RateControl::new(1500);
+        assert_eq!(usb.update(congested), None); // already at the lowest it may go
+        assert_eq!(usb.cur, 1500);
+        let mut wifi = RateControl::for_wifi(1500);
+        let queued = Window { rtt_ms: 300.0, ..congested };
+        wifi.update(Window { rtt_ms: 5.0, ..congested }); // a baseline
+        wifi.update(queued);
+        assert!(wifi.cur <= 1500, "{}", wifi.cur);
     }
 
     #[test]

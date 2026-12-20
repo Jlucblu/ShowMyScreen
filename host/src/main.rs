@@ -3,6 +3,7 @@ mod conn;
 mod hub;
 mod input;
 mod input_meter;
+mod keys;
 mod knock;
 mod platform;
 mod protocol;
@@ -307,12 +308,25 @@ fn fit_level42(w: u32, h: u32, fps: u32) -> (u32, u32) {
         }
         ew -= 16;
     }
-    (w / 2, h / 2) // no multiple-of-16 size for this aspect ratio: just halve it
+    // no multiple-of-16 size for this aspect ratio: halve it (keeping it even) until it fits
+    let (mut w, mut h) = (w, h);
+    while !fits_level42(w, h, fps) && w > 16 && h > 16 {
+        (w, h) = ((w / 2) & !1, (h / 2) & !1);
+    }
+    (w, h)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fallback_size_fits_level42_too() {
+        // no multiple-of-16 size has this aspect ratio, and half of it is still too big for level 4.2
+        let (w, h) = fit_level42(4099, 3001, 60);
+        assert!(fits_level42(w, h, 60), "{w}x{h}");
+        assert!(w > 0 && h > 0);
+    }
 
     #[test]
     fn ipad4_retina_fits_level42() {

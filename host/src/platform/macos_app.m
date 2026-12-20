@@ -297,7 +297,13 @@ int ipd_mac_ask_pairing(const char *peer, const char *code) {
         [a addButtonWithTitle:T(@"Pair", @"Сопрячь")];
         [a addButtonWithTitle:T(@"Cancel", @"Отмена")];
         [NSApp activateIgnoringOtherApps:YES];
+        // No answer within 110 s is a no: the handshake gives up after 120 s (secure.rs HANDSHAKE_TIMEOUT),
+        // and a dialog left open would refuse every later pairing request (one at a time).
+        NSTimer *t = [NSTimer timerWithTimeInterval:110 repeats:NO block:^(NSTimer *x) { [NSApp abortModal]; }];
+        [NSRunLoop.currentRunLoop addTimer:t forMode:NSModalPanelRunLoopMode];
         r = [a runModal];
+        [t invalidate];
+        [a.window orderOut:nil];
     });
     return r == NSAlertFirstButtonReturn;
 }

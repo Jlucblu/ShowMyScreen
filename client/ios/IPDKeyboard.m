@@ -1,32 +1,6 @@
 #import "IPDKeyboard.h"
 #import "IPDKeys.h"
-
-// A character → the HID usage of the key it sits on (US positions; Russian ЙЦУКЕН letters map to the
-// same keys, so Cmd + «с» is Cmd+C). Returns 0 if there is no such key.
-static uint16_t hidForChar(unichar c, uint8_t *shift) {
-    *shift = 0;
-    if (c >= 'a' && c <= 'z') return 0x04 + (c - 'a');
-    if (c >= 'A' && c <= 'Z') { *shift = 1; return 0x04 + (c - 'A'); }
-    if (c >= '1' && c <= '9') return 0x1E + (c - '1');
-    if (c == '0') return 0x27;
-    switch (c) {
-        case ' ': return HID_SPACE;
-        case '-': return 0x2D; case '=': return 0x2E; case '[': return 0x2F; case ']': return 0x30;
-        case '\\': return 0x31; case ';': return 0x33; case '\'': return 0x34; case '`': return 0x35;
-        case ',': return 0x36; case '.': return 0x37; case '/': return 0x38;
-    }
-    static NSString *ru = @"йцукенгшщзхъфывапролджэячсмитьбюё";
-    static NSString *us = @"qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
-    NSString *one = [NSString stringWithCharacters:&c length:1];
-    NSString *lower = one.lowercaseString;
-    NSRange r = [ru rangeOfString:lower];
-    if (r.location != NSNotFound) {
-        if (![lower isEqualToString:one]) *shift = 1;
-        uint8_t ignored;
-        return hidForChar([us characterAtIndex:r.location], &ignored);
-    }
-    return 0;
-}
+#import "IPDCharKeys.h"
 
 @implementation IPDKeyboard {
     __weak IPDClient *_client;
@@ -123,8 +97,10 @@ static uint16_t hidForChar(unichar c, uint8_t *shift) {
     if ([text isEqualToString:@"\t"]) { [self press:HID_TAB shift:0]; return; }
     if (_mods && text.length == 1) { // a shortcut: send the key, not the character
         uint8_t shift;
-        uint16_t hid = hidForChar([text characterAtIndex:0], &shift);
+        uint16_t hid = ipd_hid_for_char([text characterAtIndex:0], &shift);
         if (hid) { [self press:hid shift:shift]; return; }
+        _mods = 0; // no key for it: typed as text, and the one-shot modifier is used up all the same
+        [self refreshMods];
     }
     [_client sendKeyText:text];
 }

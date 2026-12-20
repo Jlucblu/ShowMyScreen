@@ -12,6 +12,11 @@ uint16_t ipd_presses_add(IPDPresses *p, uint8_t action, uint8_t button, uint16_t
     return n;
 }
 
+void ipd_presses_clear(IPDPresses *p) {
+    memset(p->kept, 0, sizeof p->kept);
+    p->count = 0;
+}
+
 size_t ipd_input_body(const IPDPresses *p, uint16_t x, uint16_t y, uint32_t ms, uint8_t out[IPD_INPUT_BODY_MAX]) {
     out[0] = IPD_UP_INPUT;
     wr16(out + 1, x);

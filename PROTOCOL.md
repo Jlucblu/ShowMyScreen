@@ -82,7 +82,8 @@ and acknowledgements. USB stays on TCP.
 3. If no datagram arrives within 2 s of UDP_READY the client sends **0x16 UDP_OFF** and the host goes back to TCP.
 
 Datagram: `u64 BE seq` · XChaCha20-Poly1305(body) · 16 B tag. Key = `BLAKE2b-256("ipd-udp/1" ‖ host→client key)`,
-nonce = seq as u64 little-endian, then 0x75, then zeros. Bodies:
+nonce = seq as u64 little-endian, then 0x75, then zeros. The seq never repeats within a session: it goes on
+across UDP setups (C2H_UDP again after C2H_UDP_OFF), in both directions. Bodies:
 
 | kind | Body |
 |---|---|

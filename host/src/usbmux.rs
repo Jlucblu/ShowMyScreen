@@ -10,7 +10,16 @@ pub struct Device {
     pub connection_type: String,
 }
 
+/// usbmuxd answers at once; one that does not (hung) must not stall the cable watcher for good.
+const MUX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn open_mux() -> Result<Box<dyn Conn>> {
+    let c = open_mux_raw()?;
+    c.set_read_timeout_conn(Some(MUX_WAIT))?;
+    Ok(c)
+}
+
+fn open_mux_raw() -> Result<Box<dyn Conn>> {
     #[cfg(unix)]
     {
         let path = "/var/run/usbmuxd";
@@ -84,7 +93,10 @@ pub fn connect_id(id: u64, port: u16) -> Result<Box<dyn Conn>> {
     send(&mut *c, 2, req)?;
     let resp = recv(&mut *c)?;
     match resp.get("Number").and_then(|v| v.as_unsigned_integer()) {
-        Some(0) => Ok(c),
+        Some(0) => {
+            c.set_read_timeout_conn(None)?; // from now on the tunnel of a session, which sets its own
+            Ok(c)
+        }
         Some(3) => bail!("port {port} on the iPad is closed — the app is not running"),
         other => bail!("usbmux Connect: code {other:?}"),
     }

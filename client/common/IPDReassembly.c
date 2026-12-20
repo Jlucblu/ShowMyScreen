@@ -36,7 +36,6 @@ typedef struct {
     uint8_t flags;
     uint32_t length;
     uint8_t *got, *data, *parity, *parityGot;
-    uint16_t *parityLen;
     double firstAt, nackAt;
     int nacks;
 } Slot;
@@ -70,7 +69,7 @@ static void say(IPDReasm *r, const char *fmt, ...) {
 }
 
 static void slotFree(Slot *s) {
-    free(s->got); free(s->data); free(s->parity); free(s->parityGot); free(s->parityLen);
+    free(s->got); free(s->data); free(s->parity); free(s->parityGot);
     memset(s, 0, sizeof *s);
 }
 
@@ -82,27 +81,30 @@ static void slotReset(Slot *s, uint32_t id, uint16_t count, uint8_t flags, uint3
     s->data = calloc(count, IPD_UDP_CHUNK);
     s->parity = calloc(groups, IPD_UDP_CHUNK);
     s->parityGot = calloc(groups, 1);
-    s->parityLen = calloc(groups, sizeof(uint16_t));
 }
 
 static size_t chunkLen(const Slot *s, uint16_t i) {
     return i + 1 < s->count ? IPD_UDP_CHUNK : s->length - (size_t)(s->count - 1) * IPD_UDP_CHUNK;
 }
 
+static uint16_t groupSize(const Slot *s, uint16_t first) {
+    return s->count - first < IPD_UDP_GROUP ? s->count - first : IPD_UDP_GROUP;
+}
+
 // One missing chunk in a group plus its parity: rebuild it by XOR.
 static void slotRepair(Slot *s, uint16_t group) {
     uint16_t first = (uint16_t)(group * IPD_UDP_GROUP), missing = UINT16_MAX, lost = 0;
-    uint16_t n = (uint16_t)(s->count - first < IPD_UDP_GROUP ? s->count - first : IPD_UDP_GROUP);
+    uint16_t n = groupSize(s, first);
     if (!s->parityGot[group]) return;
     for (uint16_t i = first; i < first + n; i++) if (!s->got[i]) { missing = i; lost++; }
     if (lost != 1) return;
     uint8_t *dst = s->data + (size_t)missing * IPD_UDP_CHUNK;
-    size_t plen = s->parityLen[group];
+    size_t plen = chunkLen(s, first); // checked as the parity came in
     memcpy(dst, s->parity + (size_t)group * IPD_UDP_CHUNK, plen);
     for (uint16_t i = first; i < first + n; i++) {
         if (i == missing) continue;
         const uint8_t *src = s->data + (size_t)i * IPD_UDP_CHUNK;
-        size_t len = chunkLen(s, i) < plen ? chunkLen(s, i) : plen;
+        size_t len = chunkLen(s, i);
         for (size_t k = 0; k < len; k++) dst[k] ^= src[k];
     }
     s->got[missing] = 1;
@@ -171,11 +173,13 @@ void ipd_reasm_datagram(IPDReasm *r, const uint8_t *b, size_t bl, double t) {
         slotRepair(s, (uint16_t)(idx / IPD_UDP_GROUP));
     } else {
         if (idx % IPD_UDP_GROUP) return; // a parity names the first chunk of its group
+        // it must name its group's size and be as long as the group's first chunk (the longest in it): a
+        // shorter one would rebuild a chunk only partly and pass a damaged frame to the decoder
+        size_t plen = chunkLen(s, idx);
+        if (rd16(b + 14) != groupSize(s, idx) || bl - 16 != plen) return;
         uint16_t g = (uint16_t)(idx / IPD_UDP_GROUP);
         if (!s->parityGot[g]) {
-            size_t plen = bl - 16 < IPD_UDP_CHUNK ? bl - 16 : IPD_UDP_CHUNK;
             memcpy(s->parity + (size_t)g * IPD_UDP_CHUNK, b + 16, plen);
-            s->parityLen[g] = (uint16_t)plen;
             s->parityGot[g] = 1;
         }
         slotRepair(s, g);

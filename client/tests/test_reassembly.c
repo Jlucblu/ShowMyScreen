@@ -277,6 +277,32 @@ static void c4_parity_repairs_one_loss_per_group(void) {
     freeClient(c);
 }
 
+// A parity must name its group's size and carry exactly the length of the group's first chunk: a short
+// one used to "repair" a chunk partly and pass a damaged frame to the decoder.
+static void c4_invalid_parity(void) {
+    for (int shortXor = 0; shortXor <= 1; shortXor++) {
+        Client *c = newClient(100);
+        size_t len = IPD_UDP_CHUNK + 100;
+        noteSent(c, 1, true, len);
+        Bodies bs = packetize(1, true, len);
+        Body *parity = &bs.v[2];
+        feed(c, &bs.v[1], 100); // missing the full first chunk
+        if (shortXor) parity->n--;
+        else put16(parity->b + 14, 1);
+        feed(c, parity, 100.001);
+        tickTo(c, 100.030);
+        CHECK(c->delivered == 0, "invalid parity delivered frame (short XOR %d)", shortXor);
+        CHECK(c->nacks == 1 && c->nackFrame[0] == 1 && c->nackCount[0] == 1 && c->nackFirst[0] == 0,
+              "missing NACK for chunk 0 (short XOR %d)", shortXor);
+        if (shortXor) parity->n++;
+        else put16(parity->b + 14, 2);
+        feed(c, parity, 100.031);
+        CHECK(c->delivered == 1 && !c->corrupt, "valid parity failed (short XOR %d)", shortXor);
+        freeBodies(&bs);
+        freeClient(c);
+    }
+}
+
 static void c5_nack_and_resend(void) {
     Client *c = newClient(100);
     double t = sendFrame(c, 1, true, K_LEN, 100, dropNone, NULL);
@@ -994,6 +1020,7 @@ static const Test tests[] = {
     {"c2_reordered_chunks_and_frames", c2_reordered_chunks_and_frames},
     {"c3_duplicates", c3_duplicates},
     {"c4_parity_repairs_one_loss_per_group", c4_parity_repairs_one_loss_per_group},
+    {"c4_invalid_parity", c4_invalid_parity},
     {"c5_nack_and_resend", c5_nack_and_resend},
     {"c6_nack_lists_at_most_48", c6_nack_lists_at_most_48},
     {"c7_frame_id_wraps", c7_frame_id_wraps},

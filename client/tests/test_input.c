@@ -45,11 +45,25 @@ static void t_no_presses(void) {
     printf("ok    no_presses\n");
 }
 
+// A new session starts with no presses to repeat: the host's merge of a new session applies whatever the
+// first datagram carries, so the last session's clicks would land again at their old positions.
+static void t_cleared_for_a_new_session(void) {
+    IPDPresses p = {0};
+    ipd_presses_add(&p, 1, 0, 100, 100);
+    ipd_presses_add(&p, 2, 0, 100, 100);
+    ipd_presses_clear(&p);
+    uint8_t b[IPD_INPUT_BODY_MAX];
+    CHECK(ipd_input_body(&p, 1, 2, 3, b) == 10);
+    CHECK(b[9] == 0);
+    CHECK(ipd_presses_add(&p, 1, 0, 5, 5) == 2); // numbers go on: no harm, and one less thing to reason about
+}
+
 int main(void) {
     t_layout();
     t_keeps_the_last_four_oldest_first();
     t_numbers_wrap();
     t_no_presses();
+    t_cleared_for_a_new_session();
     if (failures) { printf("%d check(s) failed\n", failures); return 1; }
     printf("input: all passed\n");
     return 0;

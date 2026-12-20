@@ -75,9 +75,30 @@ impl Drop for OpusEnc {
     }
 }
 
+/// Captured float samples (interleaved, full scale ±1) as AUDIO's PCM: signed 16-bit little-endian.
+/// For systems that capture in float (Core Audio taps; WASAPI loopback on Windows): clipped, scaled by
+/// 32767, rounded to the nearest (ties to even, as C's lrintf); NaN becomes silence.
+#[allow(dead_code)] // not used on Linux: GStreamer converts there
+pub fn s16le_from_f32(samples: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for &v in samples {
+        let s = (v.clamp(-1.0, 1.0) * 32767.0).round_ties_even() as i16;
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn float_samples_become_16_bit_little_endian() {
+        // clipped to ±1, scaled by 32767, rounded to the nearest (ties to even, as lrintf); NaN is silence
+        let pcm = s16le_from_f32(&[0.0, 1.0, -1.0, 1.5, -2.0, 0.5, f32::NAN, 0.25]);
+        let s: Vec<i16> = pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        assert_eq!(s, vec![0, 32767, -32767, 32767, -32767, 16384, 0, 8192]);
+    }
 
     extern "C" {
         fn opus_decoder_create(fs: i32, channels: c_int, error: *mut c_int) -> *mut c_void;
