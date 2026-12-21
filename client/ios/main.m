@@ -3,6 +3,8 @@
 #import "IPDTouchMouse.h"
 #import "IPDHostPicker.h"
 #import "IPDZoom.h"
+#import "IPDPanel.h"
+#import "IPDFloatingPanel.h"
 #import "IPDKeyboard.h"
 #import "IPDKeys.h"
 #import "IPDSecure.h"
@@ -14,6 +16,7 @@ static NSString *const kLowLatencyKey = @"lowLatency"; // before the stream mode
 static NSString *const kStreamModeKey = @"streamMode";   // IPDStreamMode
 static NSString *const kSleepMinutesKey = @"sleepMinutes"; // the disconnect timer, 0 = off
 static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the last Wi-Fi computer
+static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's side: -1 nearest edge, 0…3 top, right, bottom, left
 
 @interface IPDVideoView : UIView
 @end
@@ -67,6 +70,8 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     IPDZoom _zoom;
     IPDPinch _pinch;
     UIButton *_oneToOne;    // bottom right while zoomed: back to 1:1
+    IPDFloatingPanel *_panel; // the three-finger hold during a session
+    int _panelSide;
     BOOL _oneToOneShown;
 }
 
@@ -119,7 +124,7 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     _mouse = [[IPDTouchMouse alloc] initWithView:_video client:_client]; // picture points: right at any zoom
     __weak IPDViewController *weakSelf = self;
     _mouse.onThreeFingerTap = ^{ [weakSelf cycleAudioMode]; };
-    _mouse.onThreeFingerHold = ^{ [weakSelf showPicker]; };
+    _mouse.onThreeFingerHold = ^(CGPoint where) { [weakSelf threeFingerHold:where]; };
     _mouse.onThreeFingerSwipe = ^(int dx, int dy) { [weakSelf threeFingerSwipe:dx dy:dy]; };
     _mouse.onPinch = ^(int phase, CGPoint c, CGFloat spread) { [weakSelf pinch:phase at:c spread:spread]; };
 
@@ -135,6 +140,10 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     _sleepMinutes = (int)[NSUserDefaults.standardUserDefaults integerForKey:kSleepMinutesKey];
     _picker.sleepMinutes = _sleepMinutes;
     _picker.onSleepTimer = ^(int minutes) { [weakSelf setSleepMinutes:minutes]; };
+    NSUserDefaults *pd = NSUserDefaults.standardUserDefaults;
+    _panelSide = [pd objectForKey:kPanelSideKey] ? (int)[pd integerForKey:kPanelSideKey] : IPD_SIDE_NEAREST;
+    _picker.panelSide = _panelSide;
+    _picker.onPanelSide = ^(int side) { [weakSelf setPanelSide:side]; };
     _keyboard = [[IPDKeyboard alloc] initWithClient:_client];
     [self.view addSubview:_keyboard];
     [self.view addSubview:_picker];
@@ -162,6 +171,15 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     _oneToOne.hidden = YES;
     [_oneToOne addTarget:self action:@selector(zoomToOneToOne) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:_oneToOne];
+    _panel = [[IPDFloatingPanel alloc] initWithFrame:CGRectZero];
+    _panel.streamMode = _client.streamMode;
+    _panel.statsShown = !_statsHidden;
+    _panel.onMenu = ^{ [weakSelf panelMenu]; };
+    _panel.onKeyboard = ^{ IPDViewController *s = weakSelf; [s->_panel hide]; [s showKeyboard]; };
+    _panel.onStreamMode = ^{ [weakSelf panelNextStreamMode]; };
+    _panel.onStats = ^{ IPDViewController *s = weakSelf; [s setStatsShown:s->_statsHidden]; };
+    _panel.onDisconnect = ^{ [weakSelf panelDisconnect]; };
+    [self.view addSubview:_panel];
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(keyboardFrameWillChange:) name:UIKeyboardWillChangeFrameNotification object:nil];
     [nc addObserver:self selector:@selector(willEnterForeground) name:UIApplicationWillEnterForegroundNotification object:nil];
@@ -275,7 +293,49 @@ static const NSTimeInterval kBackgroundGrace = 30;
     [_keyboard show];
 }
 
+#pragma mark - floating panel
+
+// a three-finger hold: the panel during a session (at the chosen side, or the edge nearest the fingers);
+// without one, the menu with the computers
+- (void)threeFingerHold:(CGPoint)where {
+    if (!_client.connected) { [self showPicker]; return; }
+    _picker.hidden = YES;
+    CGSize b = self.view.bounds.size;
+    [_panel showAtSide:ipd_panel_side(_panelSide, where.x, where.y, b.width, b.height)];
+}
+
+- (void)setPanelSide:(int)side {
+    _panelSide = side;
+    [NSUserDefaults.standardUserDefaults setInteger:side forKey:kPanelSideKey];
+}
+
+- (void)panelMenu {
+    [_panel hide];
+    [self showPicker];
+}
+
+- (void)panelNextStreamMode {
+    IPDStreamMode m = _client.streamMode;
+    IPDStreamMode next = m == IPDStreamLowLatency ? IPDStreamBalanced : m == IPDStreamBalanced ? IPDStreamQuality : IPDStreamLowLatency;
+    _picker.streamMode = next; // the menu's speedometer too
+    [self setStreamMode:next];
+}
+
+- (void)panelDisconnect {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"Disconnect from the computer?", nil)
+                                                               message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Cancel", nil) style:UIAlertActionStyleCancel handler:nil]];
+    __weak IPDViewController *weakSelf = self;
+    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Disconnect", nil) style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+        IPDViewController *s = weakSelf;
+        [s->_panel hide];
+        [s disconnect];
+    }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
 - (void)showPicker {
+    [_panel hide];
     _picker.connected = _client.connected;
     _picker.hidden = NO;
     [self.view bringSubviewToFront:_picker];
@@ -565,6 +625,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     }
     if (_picker.connected) _sessionEndedAt = [NSDate date];
     _picker.connected = NO;
+    [_panel hide];
     _picker.connectedName = nil;
     [self armSleepTimer]; // no session: off, and the countdown alert goes away
     [self setRetrying:YES];
@@ -598,6 +659,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
 // display stays; only capture restarts).
 - (void)setStreamMode:(IPDStreamMode)mode {
     [NSUserDefaults.standardUserDefaults setInteger:mode forKey:kStreamModeKey];
+    _panel.streamMode = mode;
     if (_client.connected) {
         // the session and its sound go on, the host changes the stream's size (an older host: a new session,
         // and the picture is kept meanwhile)
@@ -698,6 +760,8 @@ static const NSTimeInterval kBackgroundGrace = 30;
 
 - (void)setStatsShown:(BOOL)shown {
     _statsHidden = !shown;
+    _panel.statsShown = shown;
+    _picker.statsShown = shown;
     [NSUserDefaults.standardUserDefaults setBool:_statsHidden forKey:kStatsHiddenKey];
     _stats.hidden = _statsHidden;
     _corner.hidden = _statsHidden;
@@ -759,6 +823,11 @@ static const NSTimeInterval kBackgroundGrace = 30;
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (_sleepFrom && !_sleepAlert) _sleepFrom = [NSDate date]; // someone is using the iPad: the period starts over
+    // a tap outside the panel closes it (and goes no further: no click on the computer)
+    if (_panel.shown && ![_panel pointInside:[touches.anyObject locationInView:_panel] withEvent:event]) {
+        [_panel hide];
+        return;
+    }
     // a tap outside the open picker closes it while a session runs
     if (!_picker.hidden && _client.connected && ![_picker pointInside:[touches.anyObject locationInView:_picker] withEvent:event]) {
         _picker.hidden = YES;

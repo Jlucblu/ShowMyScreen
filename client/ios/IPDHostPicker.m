@@ -2,6 +2,7 @@
 #import "IPDSecure.h"
 #import "IPDIcons.h"
 #import "IPDSleepTimer.h"
+#import "IPDPanel.h"
 
 // An icon drawn by one of the IPDIcons functions, as a UIImage of s × s points.
 static UIImage *iconImage(CGFloat s, void (^draw)(CGContextRef c)) {
@@ -145,6 +146,21 @@ static NSString *sleepLabel(int minutes) {
     return [NSString stringWithFormat:NSLocalizedString(@"%d min", nil), minutes];
 }
 
+static NSString *panelSideLabel(int side) {
+    switch (side) {
+        case IPD_SIDE_TOP: return NSLocalizedString(@"Top", nil);
+        case IPD_SIDE_RIGHT: return NSLocalizedString(@"Right", nil);
+        case IPD_SIDE_BOTTOM: return NSLocalizedString(@"Bottom", nil);
+        case IPD_SIDE_LEFT: return NSLocalizedString(@"Left", nil);
+        default: return NSLocalizedString(@"Nearest edge", nil);
+    }
+}
+
+- (void)setPanelSide:(int)side {
+    _panelSide = side;
+    [_table reloadData];
+}
+
 - (void)sleepTapped {
     self.sleepMinutes = ipd_sleep_next_choice(self.sleepMinutes);
     self.message = self.sleepMinutes
@@ -258,7 +274,7 @@ static NSString *sleepLabel(int minutes) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 2; }
 
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return self.connected ? 2 : 1; // the disconnect timer, Disconnect
+    if (section == 0) return self.connected ? 3 : 2; // the disconnect timer, the panel's side, Disconnect
     return MAX((NSInteger)_services.count, 1);
 }
 
@@ -273,6 +289,10 @@ static NSString *sleepLabel(int minutes) {
         c.textLabel.textColor = UIColor.whiteColor;
         c.detailTextLabel.text = sleepLabel(self.sleepMinutes);
         c.detailTextLabel.textColor = self.sleepMinutes ? [UIColor colorWithRed:0.3 green:0.85 blue:0.45 alpha:1] : UIColor.grayColor;
+    } else if (ip.section == 0 && ip.row == 1) {
+        c.textLabel.text = NSLocalizedString(@"Panel position", nil);
+        c.textLabel.textColor = UIColor.whiteColor;
+        c.detailTextLabel.text = panelSideLabel(self.panelSide);
     } else if (ip.section == 0) {
         c.textLabel.text = NSLocalizedString(@"Disconnect", nil);
         c.textLabel.textColor = [UIColor colorWithRed:1 green:0.4 blue:0.4 alpha:1];
@@ -300,6 +320,12 @@ static NSString *sleepLabel(int minutes) {
     [t deselectRowAtIndexPath:ip animated:YES];
     if (ip.section == 0 && ip.row == 0) {
         [self sleepTapped];
+        return;
+    }
+    if (ip.section == 0 && ip.row == 1) {
+        self.panelSide = self.panelSide >= IPD_SIDE_LEFT ? IPD_SIDE_NEAREST : self.panelSide + 1;
+        self.message = NSLocalizedString(@"The panel opens with a three-finger hold.", nil);
+        if (self.onPanelSide) self.onPanelSide(self.panelSide);
         return;
     }
     if (ip.section == 0) {

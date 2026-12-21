@@ -42,3 +42,11 @@
 "The broadcast will be disconnected in %d s." = "The broadcast will be disconnected in %d s.";
 "Continue" = "Continue";
 "Disconnect now" = "Disconnect";
+"Panel position" = "Panel position";
+"The panel opens with a three-finger hold." = "The panel opens with a three-finger hold.";
+"Nearest edge" = "Nearest edge";
+"Top" = "Top";
+"Right" = "Right";
+"Bottom" = "Bottom";
+"Left" = "Left";
+"Disconnect from the computer?" = "Disconnect from the computer?";

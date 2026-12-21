@@ -109,3 +109,40 @@ void ipd_icon_timer(CGContextRef c, CGFloat s, CGColorRef color) {
     CGContextAddLineToPoint(c, cx + 0.12 * s, 0.07 * s);
     CGContextStrokePath(c);
 }
+
+void ipd_icon_gear(CGContextRef c, CGFloat s, CGColorRef color) {
+    // drawn on a 36-unit square, as in the sketch: a ring (13 out, 6 in) and ten teeth from 11 to 17
+    CGFloat k = s / 36, cx = s / 2, cy = s / 2;
+    CGContextSetFillColorWithColor(c, color);
+    CGContextAddArc(c, cx, cy, 13 * k, 0, 2 * M_PI, 0);
+    CGContextClosePath(c);
+    CGContextAddArc(c, cx, cy, 6 * k, 0, 2 * M_PI, 0);
+    CGContextClosePath(c);
+    CGContextEOFillPath(c);
+    for (int i = 0; i < 10; i++) {
+        double a = i * M_PI / 5, ca = cos(a), sa = sin(a);
+        // the tooth (-3.6, -11) (-2.5, -17) (2.5, -17) (3.6, -11), turned by a
+        const CGFloat pts[4][2] = {{-3.6, -11}, {-2.5, -17}, {2.5, -17}, {3.6, -11}};
+        for (int j = 0; j < 4; j++) {
+            CGFloat x = pts[j][0] * ca - pts[j][1] * sa, y = pts[j][0] * sa + pts[j][1] * ca;
+            if (j == 0) CGContextMoveToPoint(c, cx + x * k, cy + y * k);
+            else CGContextAddLineToPoint(c, cx + x * k, cy + y * k);
+        }
+        CGContextClosePath(c);
+    }
+    CGContextFillPath(c);
+}
+
+void ipd_icon_power(CGContextRef c, CGFloat s, CGColorRef color) {
+    // a 32-unit square: the bar from (16, 3) to (16, 16), the ring open at the top (radius 12 about (16, 17))
+    CGFloat k = s / 32;
+    CGContextSetStrokeColorWithColor(c, color);
+    CGContextSetLineWidth(c, 2.5 * k);
+    CGContextSetLineCap(c, kCGLineCapRound);
+    CGContextMoveToPoint(c, 16 * k, 3 * k);
+    CGContextAddLineToPoint(c, 16 * k, 16 * k);
+    CGContextStrokePath(c);
+    // y-down: growing angles go clockwise, through the bottom — from the right of the gap to its left
+    CGContextAddArc(c, 16 * k, 17 * k, 12 * k, -0.994, 4.136, 0);
+    CGContextStrokePath(c);
+}

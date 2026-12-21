@@ -12,6 +12,8 @@
 @property (nonatomic) IPDStreamMode streamMode;                       // where its needle stands
 @property (nonatomic) BOOL connected;           // adds a "Disconnect" row and the keyboard icon
 @property (nonatomic) int sleepMinutes;         // the disconnect timer row: 0 off, else minutes
+@property (nonatomic) int panelSide;            // the floating panel's side row: IPD_SIDE_NEAREST or IPD_SIDE_*
+@property (nonatomic, copy) void (^onPanelSide)(int side); // the row was tapped (next choice)
 @property (nonatomic, copy) void (^onSleepTimer)(int minutes); // the row was tapped (next choice)
 @property (nonatomic, copy) NSString *connectedName; // the computer of the running session: marked "Connected"
 @property (nonatomic, copy) NSString *message;  // status line under the title

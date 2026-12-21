@@ -1,0 +1,52 @@
+// The floating panel's geometry (ios/IPDPanel.c), after ui-sketches/002 and 004.
+#include "IPDPanel.h"
+#include <stdio.h>
+
+static int failures;
+#define CHECK(c) do { if (!(c)) { printf("FAIL  %s:%d  %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
+static const float W = 1024, H = 768;
+
+static void t_nearest(void) {
+    CHECK(ipd_panel_nearest_side(512, 0, W, H) == IPD_SIDE_TOP);
+    CHECK(ipd_panel_nearest_side(1024, 384, W, H) == IPD_SIDE_RIGHT);
+    CHECK(ipd_panel_nearest_side(512, 768, W, H) == IPD_SIDE_BOTTOM);
+    CHECK(ipd_panel_nearest_side(0, 384, W, H) == IPD_SIDE_LEFT);
+    CHECK(ipd_panel_nearest_side(95, 35, W, H) == IPD_SIDE_TOP);   // near a corner: the closer edge
+    CHECK(ipd_panel_nearest_side(20, 130, W, H) == IPD_SIDE_LEFT);
+    CHECK(ipd_panel_nearest_side(512, 384, W, H) == IPD_SIDE_TOP); // the middle: a tie goes to the first
+}
+
+static void t_fixed_side_wins(void) {
+    CHECK(ipd_panel_side(IPD_SIDE_NEAREST, 20, 384, W, H) == IPD_SIDE_LEFT);
+    CHECK(ipd_panel_side(IPD_SIDE_BOTTOM, 20, 384, W, H) == IPD_SIDE_BOTTOM);
+    CHECK(ipd_panel_side(9, 20, 384, W, H) == IPD_SIDE_LEFT); // an unknown setting: the nearest edge
+}
+
+static void t_frames(void) {
+    for (int side = 0; side < 4; side++) {
+        IPDPanelFrame f = ipd_panel_frame(side, 5, W, H);
+        CHECK(f.x >= 12 && f.y >= 12 && f.x + f.w <= W - 12 && f.y + f.h <= H - 12);
+        float len = 5 * IPD_PANEL_BUTTON + 16;
+        if (side == IPD_SIDE_TOP || side == IPD_SIDE_BOTTOM) CHECK(f.w == len && f.h == IPD_PANEL_THICK);
+        else CHECK(f.h == len && f.w == IPD_PANEL_THICK);
+    }
+    IPDPanelFrame t = ipd_panel_frame(IPD_SIDE_TOP, 5, W, H);
+    CHECK(t.y == 12 && t.x + t.w / 2 == W / 2); // centred on its edge
+    IPDPanelFrame r = ipd_panel_frame(IPD_SIDE_RIGHT, 5, W, H);
+    CHECK(r.x == W - 12 - IPD_PANEL_THICK && r.y + r.h / 2 == H / 2);
+    IPDPanelFrame b = ipd_panel_frame(IPD_SIDE_BOTTOM, 5, W, H);
+    CHECK(b.y == H - 12 - IPD_PANEL_THICK);
+    IPDPanelFrame l = ipd_panel_frame(IPD_SIDE_LEFT, 5, W, H);
+    CHECK(l.x == 12);
+    IPDPanelFrame big = ipd_panel_frame(IPD_SIDE_LEFT, 40, W, H); // longer than the screen: kept inside it
+    CHECK(big.y >= 12 && big.y + big.h <= H - 12);
+}
+
+int main(void) {
+    t_nearest();
+    t_fixed_side_wins();
+    t_frames();
+    if (failures) { printf("%d check(s) failed\n", failures); return 1; }
+    printf("panel: all passed\n");
+    return 0;
+}

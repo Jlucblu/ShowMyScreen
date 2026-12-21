@@ -212,7 +212,15 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     _longTimer = nil;
     if (_state != TMThree) return;
     _state = TMDone;
-    if (self.onThreeFingerHold) self.onThreeFingerHold();
+    CGPoint m = CGPointZero;
+    NSUInteger n = 0;
+    for (UITouch *t in _touches) {
+        if (t.phase == UITouchPhaseEnded || t.phase == UITouchPhaseCancelled) continue;
+        CGPoint p = [t locationInView:_view.superview];
+        m.x += p.x; m.y += p.y; n++;
+    }
+    if (n) { m.x /= n; m.y /= n; }
+    if (self.onThreeFingerHold) self.onThreeFingerHold(m);
 }
 
 // Holding a finger still holds the left button down (apps that act while the button is held);

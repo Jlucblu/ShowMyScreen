@@ -8,7 +8,8 @@
 @interface IPDTouchMouse : NSObject
 - (instancetype)initWithView:(UIView *)view client:(IPDClient *)client;
 @property (nonatomic, copy) void (^onThreeFingerTap)(void);
-@property (nonatomic, copy) void (^onThreeFingerHold)(void);
+// where: the fingers' centroid in the view's superview (screen points) — the panel opens at the nearest edge
+@property (nonatomic, copy) void (^onThreeFingerHold)(CGPoint where);
 // A three-finger swipe: dx, dy is the dominant direction (-1, 0 or 1 each; one of them is 0).
 @property (nonatomic, copy) void (^onThreeFingerSwipe)(int dx, int dy);
 // A two-finger pinch (the spread changed before the fingers moved together): phase 1 began (with where it

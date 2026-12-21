@@ -21,7 +21,9 @@ int main(int argc, char **argv) {
     AT(x, 20, ipd_icon_stats(c, 28, dim)); x += 44;
     AT(x, 20, ipd_icon_speed(c, 28, white, 0)); x += 44;
     AT(x, 20, ipd_icon_speed(c, 28, white, 1)); x += 44;
-    AT(x, 20, ipd_icon_speed(c, 28, white, 2)); x += 64;
+    AT(x, 20, ipd_icon_speed(c, 28, white, 2)); x += 44;
+    AT(x, 20, ipd_icon_gear(c, 28, white)); x += 44;
+    AT(x, 20, ipd_icon_power(c, 28, white)); x += 64;
     // the overlay: black strip, green text colour, battery 22 x 11 pt
     CGContextSetRGBFillColor(c, 0, 0, 0, 0.55);
     CGContextFillRect(c, CGRectMake(x - 6, 20, 150, 28));

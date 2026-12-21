@@ -41,3 +41,11 @@
 "The broadcast will be disconnected in %d s." = "Эфир будет разъединён через %d с.";
 "Continue" = "Продолжить";
 "Disconnect now" = "Разъединить";
+"Panel position" = "Положение панели";
+"The panel opens with a three-finger hold." = "Панель открывается удержанием трёх пальцев.";
+"Nearest edge" = "Ближайший край";
+"Top" = "Сверху";
+"Right" = "Справа";
+"Bottom" = "Снизу";
+"Left" = "Слева";
+"Disconnect from the computer?" = "Отключиться от компьютера?";
