@@ -58,12 +58,23 @@ static void t_cleared_for_a_new_session(void) {
     CHECK(ipd_presses_add(&p, 1, 0, 5, 5) == 2); // numbers go on: no harm, and one less thing to reason about
 }
 
+static void t_scroll_gain(void) {
+    CHECK(ipd_scroll_gain(0) == 1.0f);
+    CHECK(ipd_scroll_gain(200) == 1.0f);    // slow: exactly what the fingers did (a line in Terminal)
+    CHECK(ipd_scroll_gain(1600) == 3.0f);   // a fast flick: like a trackpad's acceleration
+    CHECK(ipd_scroll_gain(5000) == 3.0f);   // capped
+    CHECK(ipd_scroll_gain(-900) == ipd_scroll_gain(900)); // either way
+    float prev = 1;
+    for (int v = 200; v <= 1600; v += 50) { float g = ipd_scroll_gain(v); CHECK(g >= prev); CHECK(g - prev < 0.15f); prev = g; }
+}
+
 int main(void) {
     t_layout();
     t_keeps_the_last_four_oldest_first();
     t_numbers_wrap();
     t_no_presses();
     t_cleared_for_a_new_session();
+    t_scroll_gain();
     if (failures) { printf("%d check(s) failed\n", failures); return 1; }
     printf("input: all passed\n");
     return 0;

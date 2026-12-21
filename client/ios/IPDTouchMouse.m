@@ -1,5 +1,6 @@
 #import "IPDTouchMouse.h"
 #import <QuartzCore/QuartzCore.h>
+#import "IPDInput.h"
 
 typedef NS_ENUM(int, TMState) {
     TMIdle,     // no fingers
@@ -7,6 +8,7 @@ typedef NS_ENUM(int, TMState) {
     TMDrag,     // left button held, finger is dragging
     TMTwo,      // two fingers: scroll or right click
     TMThree,    // three fingers: maybe a tap (switches the audio output)
+    TMPinch,    // two fingers pinching: zooms the iPad's picture (onPinch)
     TMDone,     // gesture already handled (long press, 3+ fingers) — wait for all fingers to lift
 };
 
@@ -19,6 +21,7 @@ static const NSTimeInterval kThreeHold = 0.8;
 static const CGFloat kSwipeDistance = 60; // pt the three fingers travel for a swipe
 static const CGFloat kInertiaMin = 120;       // pt/s: slower means no inertia
 static const CGFloat kInertiaStop = 15;
+static const CGFloat kPinchSpread = 12; // pt the spread changes, before the fingers move kSlop together, for a pinch
 
 @implementation IPDTouchMouse {
     __weak UIView *_view;
@@ -40,6 +43,12 @@ static const CGFloat kInertiaStop = 15;
     NSTimeInterval _lastMoveT;
     CADisplayLink *_inertia;
     CFTimeInterval _inertiaT;
+    BOOL _scrolling;      // a two-finger scroll began (the host was told: phase "began")
+    BOOL _momentumSent;   // the inertia sent its first step (phase "momentum began")
+    CGPoint _twoStartS;   // pinch: centroid and spread in screen points (the view itself may be zoomed)
+    CGFloat _twoSpreadS;
+    NSUInteger _lastN;    // fingers behind _lastC: when the count changes, the centroid jumps — no scroll
+    CGPoint _lastS;       // the screen centroid at the same moment
 }
 
 - (instancetype)initWithView:(UIView *)view client:(IPDClient *)client {
@@ -65,13 +74,41 @@ static const CGFloat kInertiaStop = 15;
     [self pointer:IPDPointerUp button:b at:p];
 }
 
-- (void)scrollBy:(CGPoint)d {
+// phase: 1 began, 2 changed, 3 ended, 4 momentum began, 5 momentum, 6 momentum ended (as a trackpad
+// reports a scroll: the computer then scrolls in proportion instead of accelerating it as a wheel)
+- (void)scrollBy:(CGPoint)d phase:(uint8_t)phase {
     CGSize s = _view.bounds.size;
     if (s.width <= 0 || s.height <= 0) return;
-    [_client sendScrollX:d.x / s.width y:d.y / s.height];
+    [_client sendScrollX:d.x / s.width y:d.y / s.height phase:phase];
+}
+
+// the fingers lifted, or the gesture turned into another one: the scroll ends
+- (void)endScroll {
+    if (!_scrolling) return;
+    _scrolling = NO;
+    [self scrollBy:CGPointZero phase:3];
 }
 
 - (CGPoint)loc:(UITouch *)t { return [t locationInView:_view]; }
+
+// screen points: the view's superview (the view is the picture, which may be zoomed); centroid and spread
+- (CGPoint)screenCentroid:(CGFloat *)spread {
+    NSMutableArray<NSValue *> *pts = [NSMutableArray array];
+    for (UITouch *t in _touches) {
+        if (t.phase == UITouchPhaseEnded || t.phase == UITouchPhaseCancelled) continue;
+        [pts addObject:[NSValue valueWithCGPoint:[t locationInView:_view.superview]]];
+    }
+    if (pts.count < 2) { if (spread) *spread = 0; return pts.count ? pts[0].CGPointValue : CGPointZero; }
+    CGPoint a = pts[0].CGPointValue, b = pts[1].CGPointValue;
+    if (spread) *spread = hypot(a.x - b.x, a.y - b.y);
+    return CGPointMake((a.x + b.x) / 2, (a.y + b.y) / 2);
+}
+
+- (void)endPinch {
+    CGFloat s;
+    CGPoint c = [self screenCentroid:&s];
+    if (self.onPinch) self.onPinch(3, c, s);
+}
 
 - (CGPoint)centroid {
     CGPoint c = CGPointZero;
@@ -86,6 +123,27 @@ static const CGFloat kInertiaStop = 15;
 }
 
 static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); }
+
+- (NSUInteger)activeCount {
+    NSUInteger n = 0;
+    for (UITouch *t in _touches) if (t.phase != UITouchPhaseEnded && t.phase != UITouchPhaseCancelled) n++;
+    return n;
+}
+
+// Two fingers: one lifted or landed (the screen briefly loses a finger close to the other, mostly one above
+// the other, and finds it again): the centroid jumps by half their distance, which is no scroll. Move the
+// reference points by the jump instead, so the scroll, the tap test and the pinch test go on from here.
+- (void)rebaseTwo {
+    CGPoint c = [self centroid];
+    CGPoint s = [self screenCentroid:NULL];
+    CGPoint oldS = _lastS;
+    _twoStartC.x += c.x - _lastC.x; _twoStartC.y += c.y - _lastC.y;
+    _twoStartS.x += s.x - oldS.x;   _twoStartS.y += s.y - oldS.y;
+    _lastC = c;
+    _lastS = s;
+    _lastN = [self activeCount];
+    if (_lastN == 2) [self screenCentroid:&_twoSpreadS]; // a finger back somewhere else is no pinch
+}
 
 #pragma mark - touches
 
@@ -110,10 +168,16 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
         // fingers never land together: a third one soon after the second makes it a three-finger
         // gesture even if the two have started to scroll a little
         BOOL soon = CACurrentMediaTime() - _twoStart < 0.3;
+        [self endScroll];
         if (_touches.count == 3 && (!_twoMoved || soon)) [self enterThree];
         else _state = TMDone; // more fingers, or the two were already scrolling
     } else if (_state == TMThree && _touches.count > 3) {
         _state = TMDone; // four or more fingers — not our gesture
+    } else if (_state == TMTwo) {
+        [self rebaseTwo]; // the second finger is back
+    } else if (_state == TMPinch) {
+        [self endPinch]; // a third finger: the pinch is over
+        _state = TMDone;
     }
 }
 
@@ -126,6 +190,8 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     _twoStartC = _lastC = [self centroid];
     NSArray<UITouch *> *two = _touches.allObjects;
     _twoSpread = dist([self loc:two[0]], [self loc:two[1]]);
+    _twoStartS = _lastS = [self screenCentroid:&_twoSpreadS];
+    _lastN = [self activeCount];
     _twoMoved = NO;
     _vel = CGPointZero;
     _lastMoveT = _twoStart;
@@ -179,18 +245,41 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
         }
         break;
     case TMTwo: {
+        if ([self activeCount] != _lastN) { [self rebaseTwo]; break; } // a finger lifted within this step
         CGPoint c = [self centroid];
-        if (!_twoMoved && dist(c, _twoStartC) > kSlop) _twoMoved = YES;
+        if (!_twoMoved && self.onPinch && _lastN == 2) { // a pinch needs both fingers: one has no spread
+            CGFloat s;
+            CGPoint sc = [self screenCentroid:&s];
+            if (fabs(s - _twoSpreadS) > kPinchSpread && dist(sc, _twoStartS) <= kSlop) {
+                // the fingers spread or closed before moving together: a pinch, from where they landed
+                _state = TMPinch;
+                self.onPinch(1, _twoStartS, _twoSpreadS);
+                self.onPinch(2, sc, s);
+                break;
+            }
+            if (dist(sc, _twoStartS) > kSlop) _twoMoved = YES;
+        } else if (!_twoMoved && dist(c, _twoStartC) > kSlop) _twoMoved = YES;
         if (!_twoMoved) break;
         CGPoint d = CGPointMake(c.x - _lastC.x, c.y - _lastC.y);
         _lastC = c;
-        [self scrollBy:d];
+        _lastS = [self screenCentroid:NULL];
         NSTimeInterval now = CACurrentMediaTime(), dt = now - _lastMoveT;
         _lastMoveT = now;
         if (dt > 0.001) {
             _vel.x = 0.6 * d.x / dt + 0.4 * _vel.x;
             _vel.y = 0.6 * d.y / dt + 0.4 * _vel.y;
         }
+        CGFloat g = ipd_scroll_gain(hypot(_vel.x, _vel.y)); // fast moves go further, slow ones stay exact
+        [self scrollBy:CGPointMake(d.x * g, d.y * g) phase:_scrolling ? 2 : 1];
+        _scrolling = YES;
+        break;
+    }
+    case TMPinch: {
+        CGFloat s;
+        CGPoint sc = [self screenCentroid:&s];
+        // only with both fingers down: as they lift, one is often already up while the other still moves —
+        // a lone finger has no spread, and taking it would throw the zoom and the pan back to the start
+        if (s > 0 && self.onPinch) self.onPinch(2, sc, s);
         break;
     }
     case TMThree:
@@ -243,7 +332,7 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
         _state = _touches.count ? TMDone : TMIdle;
         break;
     case TMTwo:
-        if (_touches.count) { _lastC = [self centroid]; break; } // one finger lifted — avoid a jump
+        if (_touches.count) { [self rebaseTwo]; break; } // one finger lifted — avoid a jump
         if (!cancelled) {
             NSTimeInterval now = CACurrentMediaTime();
             if (!_twoMoved && now - _twoStart < kTwoTapMax && _twoSpread < kDoubleTapSpread) {
@@ -255,10 +344,18 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
             } else if (!_twoMoved && now - _twoStart < kTwoTapMax) {
                 [self click:IPDMouseRight at:_twoStartC];
             } else if (_twoMoved && now - _lastMoveT < 0.08 && hypot(_vel.x, _vel.y) > kInertiaMin) {
+                [self endScroll];
+                CGFloat g = ipd_scroll_gain(hypot(_vel.x, _vel.y)); // the flick carries on as fast as it went
+                _vel.x *= g; _vel.y *= g;
                 [self startInertia];
             }
         }
+        [self endScroll];
         _state = TMIdle;
+        break;
+    case TMPinch:
+        [self endPinch]; // one finger up ends it; the other one does nothing until it lifts
+        _state = _touches.count ? TMDone : TMIdle;
         break;
     case TMThree:
         if (_touches.count) break; // wait until all three lift
@@ -288,10 +385,13 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     CGFloat k = exp(-4.0 * dt); // decay roughly like a trackpad
     _vel.x *= k; _vel.y *= k;
     if (hypot(_vel.x, _vel.y) < kInertiaStop) { [self stopInertia]; return; }
-    [self scrollBy:CGPointMake(_vel.x * dt, _vel.y * dt)];
+    [self scrollBy:CGPointMake(_vel.x * dt, _vel.y * dt) phase:_momentumSent ? 5 : 4];
+    _momentumSent = YES;
 }
 
 - (void)stopInertia {
+    if (_inertia && _momentumSent) [self scrollBy:CGPointZero phase:6]; // stopped, or a finger landed
+    _momentumSent = NO;
     [_inertia invalidate];
     _inertia = nil;
 }

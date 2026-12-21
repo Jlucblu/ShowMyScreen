@@ -42,6 +42,32 @@ pub enum MouseButton {
     Middle,
 }
 
+/// Where a scroll is in its gesture (SCROLL's optional phase byte; None: an older client, a mouse wheel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollPhase {
+    None,
+    Began,
+    Changed,
+    Ended,
+    MomentumBegan,
+    Momentum,
+    MomentumEnded,
+}
+
+impl ScrollPhase {
+    pub fn from_u8(b: Option<u8>) -> Self {
+        match b {
+            Some(1) => Self::Began,
+            Some(2) => Self::Changed,
+            Some(3) => Self::Ended,
+            Some(4) => Self::MomentumBegan,
+            Some(5) => Self::Momentum,
+            Some(6) => Self::MomentumEnded,
+            _ => Self::None,
+        }
+    }
+}
+
 /// A chunk of captured system audio: interleaved signed 16-bit little-endian PCM.
 pub struct AudioPacket {
     pub pcm: Vec<u8>,
@@ -124,6 +150,14 @@ pub trait Stream: Send + Sync + crate::keys::Keys {
     fn pointer(&self, action: PointerAction, button: MouseButton, x: f64, y: f64);
     /// content offset in screen fractions; dy > 0 moves content down
     fn scroll(&self, dx: f64, dy: f64);
+    /// A scroll with its place in the gesture, as a trackpad reports it (fingers down, moving, lifted,
+    /// momentum after them): apps then scroll in proportion instead of treating it as a mouse wheel with
+    /// acceleration. Platforms without phases scroll as before (ends carry no offset).
+    fn scroll_phase(&self, dx: f64, dy: f64, phase: ScrollPhase) {
+        if phase != ScrollPhase::None || dx != 0.0 || dy != 0.0 {
+            self.scroll(dx, dy);
+        }
+    }
     /// types text as characters (independent of the keyboard layout)
     fn key_text(&self, text: &str);
 }

@@ -1172,7 +1172,7 @@ fn reader_loop(
             c2h::SCROLL if p.len() >= 4 => {
                 let dx = i16::from_be_bytes([p[0], p[1]]) as f64 / 32767.0;
                 let dy = i16::from_be_bytes([p[2], p[3]]) as f64 / 32767.0;
-                stream.scroll(dx, dy);
+                stream.scroll_phase(dx, dy, crate::platform::ScrollPhase::from_u8(p.get(4).copied()));
             }
             c2h::UDP if p.len() >= 2 => {
                 let port = u16::from_be_bytes([p[0], p[1]]);

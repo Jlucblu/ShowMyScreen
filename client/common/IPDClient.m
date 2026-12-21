@@ -308,14 +308,18 @@ static uint32_t clientMs(void) { return (uint32_t)(uint64_t)(nowSec() * 1000.0);
     [self sendUp:body length:bn];
 }
 
-- (void)sendScrollX:(float)dx y:(float)dy {
+- (void)sendScrollX:(float)dx y:(float)dy { [self sendScrollX:dx y:dy phase:0]; }
+
+- (void)sendScrollX:(float)dx y:(float)dy phase:(uint8_t)phase {
     int16_t ix = (int16_t)lrintf(fminf(fmaxf(dx, -1), 1) * 32767.0f);
     int16_t iy = (int16_t)lrintf(fminf(fmaxf(dy, -1), 1) * 32767.0f);
-    if (!ix && !iy) return;
-    uint8_t p[4];
+    BOOL edge = phase == 1 || phase == 3 || phase == 4 || phase == 6; // begins and ends go even without an offset
+    if (!ix && !iy && !edge) return;
+    uint8_t p[5];
     wr16(p, (uint16_t)ix);
     wr16(p + 2, (uint16_t)iy);
-    [self send:C2H_SCROLL payload:p length:4];
+    p[4] = phase;
+    [self send:C2H_SCROLL payload:p length:phase ? 5 : 4];
 }
 
 - (void)sendKeyText:(NSString *)text {

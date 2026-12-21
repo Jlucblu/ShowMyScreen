@@ -147,6 +147,14 @@ mod tests {
     }
 
     #[test]
+    fn scroll_phases() {
+        use crate::platform::ScrollPhase as P;
+        assert_eq!(P::from_u8(Option::None), P::None); // an older client: a plain wheel
+        let all: Vec<_> = (0..=7).map(|b| P::from_u8(Some(b))).collect();
+        assert_eq!(all, vec![P::None, P::Began, P::Changed, P::Ended, P::MomentumBegan, P::Momentum, P::MomentumEnded, P::None]);
+    }
+
+    #[test]
     fn stream_modes_in_hello() {
         assert!(!hello(0).low_latency && !hello(0).balanced); // quality
         assert!(hello(8).low_latency && !hello(8).balanced); // low latency

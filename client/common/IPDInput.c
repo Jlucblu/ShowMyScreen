@@ -34,3 +34,11 @@ size_t ipd_input_body(const IPDPresses *p, uint16_t x, uint16_t y, uint32_t ms, 
     }
     return (size_t)(t - out);
 }
+
+float ipd_scroll_gain(float speed) {
+    const float slow = 200, fast = 1600, top = 3;
+    if (speed < 0) speed = -speed;
+    if (speed <= slow) return 1;
+    if (speed >= fast) return top;
+    return 1 + (top - 1) * (speed - slow) / (fast - slow);
+}

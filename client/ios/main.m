@@ -2,6 +2,7 @@
 #import "IPDClient.h"
 #import "IPDTouchMouse.h"
 #import "IPDHostPicker.h"
+#import "IPDZoom.h"
 #import "IPDKeyboard.h"
 #import "IPDKeys.h"
 #import "IPDSecure.h"
@@ -62,13 +63,25 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     UIAlertController *_promptAlert; // a question from the client (switch, knock, pairing): closed when it times out
     NSTimer *_cornerTick;   // once a second while the timer runs: the time left in the corner
     UILabel *_corner;       // top right: the timer and the battery
+    IPDVideoView *_video;   // the picture: under everything else, the only thing a pinch zooms
+    IPDZoom _zoom;
+    IPDPinch _pinch;
+    UIButton *_oneToOne;    // bottom right while zoomed: back to 1:1
+    BOOL _oneToOneShown;
 }
 
 - (void)loadView {
-    IPDVideoView *v = [[IPDVideoView alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    UIView *v = [[UIView alloc] initWithFrame:UIScreen.mainScreen.bounds];
     v.backgroundColor = UIColor.blackColor;
     v.multipleTouchEnabled = YES;
-    ((AVSampleBufferDisplayLayer *)v.layer).videoGravity = AVLayerVideoGravityResizeAspect;
+    // the picture is its own view under the rest, so a pinch zooms it alone (the overlays keep their size);
+    // touches go through it to the controller
+    _video = [[IPDVideoView alloc] initWithFrame:v.bounds];
+    _video.backgroundColor = UIColor.blackColor;
+    _video.userInteractionEnabled = NO;
+    ((AVSampleBufferDisplayLayer *)_video.layer).videoGravity = AVLayerVideoGravityResizeAspect;
+    [v addSubview:_video];
+    _zoom = ipd_zoom_identity();
     self.view = v;
 }
 
@@ -92,7 +105,7 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(showStats) name:UIDeviceBatteryLevelDidChangeNotification object:nil];
 
     CGSize px = UIScreen.mainScreen.nativeBounds.size;
-    _client = [[IPDClient alloc] initWithLayer:(AVSampleBufferDisplayLayer *)self.view.layer port:IPD_DEFAULT_PORT loopbackOnly:NO];
+    _client = [[IPDClient alloc] initWithLayer:(AVSampleBufferDisplayLayer *)_video.layer port:IPD_DEFAULT_PORT loopbackOnly:NO];
     _client.delegate = self;
     _client.screenWidth = (uint16_t)MAX(px.width, px.height);
     _client.screenHeight = (uint16_t)MIN(px.width, px.height);
@@ -103,11 +116,12 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     else _client.streamMode = [ud boolForKey:kLowLatencyKey] ? IPDStreamLowLatency : IPDStreamQuality; // the old switch
     if (_client.streamMode > IPDStreamLowLatency) _client.streamMode = IPDStreamQuality;
     _client.deviceName = UIDevice.currentDevice.name;
-    _mouse = [[IPDTouchMouse alloc] initWithView:self.view client:_client];
+    _mouse = [[IPDTouchMouse alloc] initWithView:_video client:_client]; // picture points: right at any zoom
     __weak IPDViewController *weakSelf = self;
     _mouse.onThreeFingerTap = ^{ [weakSelf cycleAudioMode]; };
     _mouse.onThreeFingerHold = ^{ [weakSelf showPicker]; };
     _mouse.onThreeFingerSwipe = ^(int dx, int dy) { [weakSelf threeFingerSwipe:dx dy:dy]; };
+    _mouse.onPinch = ^(int phase, CGPoint c, CGFloat spread) { [weakSelf pinch:phase at:c spread:spread]; };
 
     _picker = [[IPDHostPicker alloc] initWithFrame:CGRectMake(0, 0, 560, 440)];
     _picker.autoConnectName = [NSUserDefaults.standardUserDefaults stringForKey:kLastHostKey];
@@ -139,6 +153,15 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     _toast.alpha = 0;
     _toast.userInteractionEnabled = NO;
     [self.view addSubview:_toast];
+    _oneToOne = [UIButton buttonWithType:UIButtonTypeCustom];
+    [_oneToOne setTitle:@"1:1" forState:UIControlStateNormal];
+    _oneToOne.titleLabel.font = [UIFont systemFontOfSize:18 weight:UIFontWeightSemibold];
+    _oneToOne.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.8];
+    _oneToOne.layer.cornerRadius = 12;
+    _oneToOne.alpha = 0;
+    _oneToOne.hidden = YES;
+    [_oneToOne addTarget:self action:@selector(zoomToOneToOne) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_oneToOne];
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(keyboardFrameWillChange:) name:UIKeyboardWillChangeFrameNotification object:nil];
     [nc addObserver:self selector:@selector(willEnterForeground) name:UIApplicationWillEnterForegroundNotification object:nil];
@@ -422,6 +445,44 @@ static const NSTimeInterval kBackgroundGrace = 30;
     _stats.frame = CGRectMake(6, 4, _stats.frame.size.width, _stats.frame.size.height);
     [_corner sizeToFit];
     _corner.frame = CGRectMake(b.width - _corner.frame.size.width - 8, 4, _corner.frame.size.width, _corner.frame.size.height);
+    _video.bounds = CGRectMake(0, 0, b.width, b.height); // bounds and center: the frame is undefined under a zoom
+    _video.center = CGPointMake(b.width / 2, b.height / 2);
+    [self applyZoom];
+    _oneToOne.frame = CGRectMake(b.width - 16 - 64, b.height - 16 - 48, 64, 48);
+}
+
+#pragma mark - pinch to zoom (the iPad's own picture; the computer's screen does not change)
+
+- (void)pinch:(int)phase at:(CGPoint)c spread:(CGFloat)spread {
+    CGSize b = self.view.bounds.size;
+    if (phase == 1) ipd_pinch_begin(&_pinch, _zoom, c.x, c.y, spread);
+    else if (phase == 2) { _zoom = ipd_pinch_update(&_pinch, c.x, c.y, spread, b.width, b.height); [self applyZoom]; }
+}
+
+// scale · q + t on screen, as a transform about the view's center
+- (void)applyZoom {
+    CGSize b = self.view.bounds.size;
+    CGFloat z = _zoom.scale, cx = b.width / 2, cy = b.height / 2;
+    _video.transform = CGAffineTransformMake(z, 0, 0, z, _zoom.tx - cx * (1 - z), _zoom.ty - cy * (1 - z));
+    BOOL zoomed = ipd_zoom_zoomed(_zoom);
+    if (zoomed == _oneToOneShown) return;
+    _oneToOneShown = zoomed;
+    if (zoomed) {
+        _oneToOne.hidden = NO;
+        [UIView animateWithDuration:0.15 animations:^{ self->_oneToOne.alpha = 1; }];
+    } else {
+        // back to 1:1 (the button or a pinch): the button fades right away
+        // after a pause, once the picture is back (the button's own animation takes 0.25 s)
+        [UIView animateWithDuration:0.3 delay:0.3 options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{ self->_oneToOne.alpha = 0; } completion:^(BOOL done) {
+            if (!self->_oneToOneShown) self->_oneToOne.hidden = YES;
+        }];
+    }
+}
+
+- (void)zoomToOneToOne {
+    _zoom = ipd_zoom_identity();
+    [UIView animateWithDuration:0.25 animations:^{ [self applyZoom]; }];
 }
 
 // Like the Mac trackpad: swipe left/right switches desktops and full-screen apps, up opens Mission

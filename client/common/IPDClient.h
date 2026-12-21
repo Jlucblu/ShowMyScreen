@@ -84,6 +84,8 @@ typedef NS_ENUM(uint8_t, IPDStreamMode) { IPDStreamQuality = 0, IPDStreamBalance
 - (void)sendPointer:(IPDPointerAction)action button:(IPDMouseButton)button x:(float)x y:(float)y;
 // Content offset in screen fractions; dy > 0 moves content down.
 - (void)sendScrollX:(float)dx y:(float)dy;
+// phase (SCROLL's optional byte): 1 began, 2 changed, 3 ended, 4 momentum began, 5 momentum, 6 momentum ended
+- (void)sendScrollX:(float)dx y:(float)dy phase:(uint8_t)phase;
 // Text typed on the iPad (inserted as characters on the computer).
 - (void)sendKeyText:(NSString *)text;
 // A key press: USB HID usage (page 7) and modifiers (bit 0 Ctrl, 1 Shift, 2 Alt/Option, 3 Cmd/Win).

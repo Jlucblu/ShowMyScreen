@@ -33,5 +33,8 @@ typedef struct {
 uint16_t ipd_presses_add(IPDPresses *p, uint8_t action, uint8_t button, uint16_t x, uint16_t y);
 // Forgets the kept presses (a new session); numbering goes on.
 void ipd_presses_clear(IPDPresses *p);
+// Two-finger scroll acceleration by the fingers' speed (pt/s, either sign): 1 up to 200 pt/s, so a slow move
+// is exact (a line in Terminal); rising evenly to 3 at 1600 pt/s, as a trackpad accelerates a flick.
+float ipd_scroll_gain(float speed);
 // Writes an INPUT body (kind byte first) with the position, the send time and the kept presses.
 size_t ipd_input_body(const IPDPresses *p, uint16_t x, uint16_t y, uint32_t ms, uint8_t out[IPD_INPUT_BODY_MAX]);

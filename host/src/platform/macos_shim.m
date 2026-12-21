@@ -793,6 +793,33 @@ void ipd_mac_scroll(uint32_t displayID, double dx, double dy) {
     CFRelease(e);
 }
 
+// A scroll as a trackpad reports it (phase: 1 began, 2 changed, 3 ended, 4 momentum began, 5 momentum,
+// 6 momentum ended): continuous, with the gesture's phases, so apps scroll in proportion — as a plain wheel
+// (ipd_mac_scroll) macOS accelerates it and Terminal jumps many lines at a time.
+void ipd_mac_scroll_phase(uint32_t displayID, double dx, double dy, int phase) {
+    CGRect b = ipd_display_frame(displayID);
+    if (phase == 1) s_scrollRemX = s_scrollRemY = 0; // a new gesture
+    s_scrollRemX += dx * b.size.width;
+    s_scrollRemY += dy * b.size.height;
+    int32_t px = (int32_t)s_scrollRemX, py = (int32_t)s_scrollRemY;
+    BOOL edge = phase == 1 || phase == 3 || phase == 4 || phase == 6; // begins and ends go out even without an offset
+    if (!px && !py && !edge) return;
+    s_scrollRemX -= px; s_scrollRemY -= py;
+    CGEventRef e = CGEventCreateScrollWheelEvent(ipd_source(), kCGScrollEventUnitPixel, 2, py, px);
+    if (!e) return;
+    CGEventSetIntegerValueField(e, kCGScrollWheelEventIsContinuous, 1);
+    switch (phase) {
+        case 1: CGEventSetIntegerValueField(e, kCGScrollWheelEventScrollPhase, kCGScrollPhaseBegan); break;
+        case 2: CGEventSetIntegerValueField(e, kCGScrollWheelEventScrollPhase, kCGScrollPhaseChanged); break;
+        case 3: CGEventSetIntegerValueField(e, kCGScrollWheelEventScrollPhase, kCGScrollPhaseEnded); break;
+        case 4: CGEventSetIntegerValueField(e, kCGScrollWheelEventMomentumPhase, kCGMomentumScrollPhaseBegin); break;
+        case 5: CGEventSetIntegerValueField(e, kCGScrollWheelEventMomentumPhase, kCGMomentumScrollPhaseContinue); break;
+        case 6: CGEventSetIntegerValueField(e, kCGScrollWheelEventMomentumPhase, kCGMomentumScrollPhaseEnd); break;
+    }
+    CGEventPost(kCGHIDEventTap, e);
+    CFRelease(e);
+}
+
 void ipd_mac_release_buttons(void) {
     if (!s_buttons) return;
     CGEventRef cur = CGEventCreate(NULL);

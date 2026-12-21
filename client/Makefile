@@ -8,7 +8,7 @@ COMMON_SRC := common/IPDClient.m common/IPDAudioPlayer.m common/IPDSecure.m comm
               common/IPDInput.c common/IPDAudioDecode.c common/IPDJitter.c common/IPDDial.c common/IPDUdpWatch.c $(MONO)/monocypher.c
 DEPS       := $(COMMON_SRC) $(wildcard common/*.h) $(MONO)/monocypher.h
 IOS_SRC    := ios/main.m ios/IPDTouchMouse.m ios/IPDHostPicker.m ios/IPDKeyboard.m \
-              ios/IPDIcons.c ios/IPDSleepTimer.c ios/IPDCharKeys.c
+              ios/IPDIcons.c ios/IPDSleepTimer.c ios/IPDCharKeys.c ios/IPDZoom.c
 APP     := $(BUILD)/ios/Payload/IPadDisplay.app
 
 all: ios viewer
@@ -97,7 +97,7 @@ $(BUILD)/ipd-viewer: macos-viewer/main.m $(DEPS) $(BUILD)/mac/libopus.a
 # --- tests (on the Mac, under AddressSanitizer + UBSan; ASan reports exit with 86) ---
 TEST_FLAGS := -std=c11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Icommon -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 
-test: $(BUILD)/test_decodestats $(BUILD)/test_udpwatch $(BUILD)/test_charkeys $(BUILD)/test_reassembly $(BUILD)/test_input $(BUILD)/test_seal $(BUILD)/test_audio $(BUILD)/test_jitter $(BUILD)/test_icons $(BUILD)/test_dial $(BUILD)/test_sleep
+test: $(BUILD)/test_decodestats $(BUILD)/test_udpwatch $(BUILD)/test_charkeys $(BUILD)/test_reassembly $(BUILD)/test_input $(BUILD)/test_seal $(BUILD)/test_audio $(BUILD)/test_jitter $(BUILD)/test_icons $(BUILD)/test_dial $(BUILD)/test_sleep $(BUILD)/test_zoom
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_reassembly $(T)
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_input
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_audio
@@ -109,6 +109,7 @@ test: $(BUILD)/test_decodestats $(BUILD)/test_udpwatch $(BUILD)/test_charkeys $(
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_charkeys
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_udpwatch
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_decodestats
+	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_zoom
 
 $(BUILD)/test_seal: tests/test_seal.m common/IPDSecure.m common/IPDSecure.h
 	@mkdir -p $(BUILD)
@@ -129,6 +130,10 @@ $(BUILD)/test_decodestats: tests/test_decodestats.c tools/decode_stats.c tools/d
 $(BUILD)/test_udpwatch: tests/test_udpwatch.c common/IPDUdpWatch.c common/IPDUdpWatch.h
 	@mkdir -p $(BUILD)
 	$(CC) $(TEST_FLAGS) tests/test_udpwatch.c common/IPDUdpWatch.c -o $@
+
+$(BUILD)/test_zoom: tests/test_zoom.c ios/IPDZoom.c ios/IPDZoom.h
+	@mkdir -p $(BUILD)
+	$(CC) $(TEST_FLAGS) -Iios tests/test_zoom.c ios/IPDZoom.c -o $@
 
 $(BUILD)/test_charkeys: tests/test_charkeys.c ios/IPDCharKeys.c ios/IPDCharKeys.h
 	@mkdir -p $(BUILD)

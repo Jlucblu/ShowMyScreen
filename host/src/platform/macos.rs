@@ -41,6 +41,7 @@ extern "C" {
     fn ipd_mac_stream_alive(h: *mut c_void) -> i32;
     fn ipd_mac_pointer(display: u32, action: i32, button: i32, x: f64, y: f64);
     fn ipd_mac_scroll(display: u32, dx: f64, dy: f64);
+    fn ipd_mac_scroll_phase(display: u32, dx: f64, dy: f64, phase: i32);
     fn ipd_mac_release_buttons();
     fn ipd_mac_key_event(keycode: u16, down: i32, held: i32);
     fn ipd_mac_reset_modifiers();
@@ -289,6 +290,19 @@ impl Stream for MacStream {
     }
     fn scroll(&self, dx: f64, dy: f64) {
         unsafe { ipd_mac_scroll(self.display, dx, dy) }
+    }
+    fn scroll_phase(&self, dx: f64, dy: f64, phase: super::ScrollPhase) {
+        use super::ScrollPhase as P;
+        let n = match phase {
+            P::None => return self.scroll(dx, dy), // an older client: a plain wheel, as before
+            P::Began => 1,
+            P::Changed => 2,
+            P::Ended => 3,
+            P::MomentumBegan => 4,
+            P::Momentum => 5,
+            P::MomentumEnded => 6,
+        };
+        unsafe { ipd_mac_scroll_phase(self.display, dx, dy, n) }
     }
     fn key_text(&self, text: &str) {
         let units: Vec<u16> = text.encode_utf16().collect();

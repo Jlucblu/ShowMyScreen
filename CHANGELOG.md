@@ -2,6 +2,16 @@
 
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
+### 2026-12-21
+- **Scrolling and pinch to zoom (client; the scroll phases also on the macOS host).** Two-finger scrolling
+  goes out as a trackpad's (SCROLL carries the gesture's phase and the momentum after it; the macOS host
+  posts continuous scroll events): Terminal no longer jumps many lines. Fast moves speed up as on a
+  trackpad (×1 up to 200 pt/s, ×3 from 1600 pt/s), slow ones stay exact. A finger the screen briefly loses
+  and finds again no longer makes the scroll jump up and down. Pinch zooms the iPad's own picture (1:1 to
+  4×) at the fingers and pans it while they stay down; the overlays keep their size and a tap lands where
+  the finger is at any zoom; a 1:1 button bottom right while zoomed fades 0.3 s after the picture is back.
+  Checked on the device.
+
 ### 2026-12-20
 - **Rework after the review (branch mac/rework, merged into main).** The review fixes 007–024 made Wi-Fi
   3–5 times worse on the device (silences, lost frames, slow pings) and the iPad drained instead of
