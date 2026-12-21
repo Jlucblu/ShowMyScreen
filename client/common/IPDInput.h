@@ -36,5 +36,21 @@ void ipd_presses_clear(IPDPresses *p);
 // Two-finger scroll acceleration by the fingers' speed (pt/s, either sign): 1 up to 200 pt/s, so a slow move
 // is exact (a line in Terminal); rising evenly to 3 at 1600 pt/s, as a trackpad accelerates a flick.
 float ipd_scroll_gain(float speed);
+
+// Trackpad pointer acceleration, shaped like a Mac's: the gain rises smoothly from its value at rest (slow
+// moves stay exact) to a cap for fast ones, with no step between. speed: the finger's smoothed speed in view
+// points per second (either sign); tracking: the menu's pointer speed, 0 slowest … 1 fastest (clamped).
+float ipd_pointer_gain(float speed, float tracking);
+
+// The finger's speed for ipd_pointer_gain, smoothed over ~80 ms so one uneven touch sample does not jump the
+// gain. After a pause (or a reset) a move starts from rest: the gain at rest, exact aiming.
+typedef struct {
+    double t;    // when the last sample came (seconds)
+    float speed; // points per second
+    int valid;
+} IPDPointerSpeed;
+void ipd_pointer_speed_reset(IPDPointerSpeed *s);
+// A move by dx, dy (view points) at time t (seconds): returns the smoothed speed.
+float ipd_pointer_speed_step(IPDPointerSpeed *s, double t, float dx, float dy);
 // Writes an INPUT body (kind byte first) with the position, the send time and the kept presses.
 size_t ipd_input_body(const IPDPresses *p, uint16_t x, uint16_t y, uint32_t ms, uint8_t out[IPD_INPUT_BODY_MAX]);

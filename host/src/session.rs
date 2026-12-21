@@ -32,6 +32,19 @@ impl std::fmt::Display for Left {
 }
 
 impl std::error::Error for Left {}
+
+/// This computer may not capture its screen (macOS: Screen Recording not granted). The session ended
+/// before making a virtual display; trying again changes nothing until the user grants it.
+#[derive(Debug)]
+pub struct NotAllowed;
+
+impl std::fmt::Display for NotAllowed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Screen Recording is not allowed: turn on ShowMyScreen Host in System Settings → Privacy & Security → Screen Recording, then reopen it")
+    }
+}
+
+impl std::error::Error for NotAllowed {}
 use anyhow::{bail, Result};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -386,6 +399,99 @@ impl AudioSwitch {
 
 pub static AUDIO_SWITCH: AudioSwitch = AudioSwitch::new(AudioMode::Computer);
 
+/// What the iPad shows: the second display (false) or the computer's own screen (true, mirroring). Kept
+/// across sessions; the client (DISPLAY_MODE) and the computer's menu both switch it, the last switch wins.
+pub struct DisplaySwitch {
+    mirror: AtomicBool,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl DisplaySwitch {
+    pub const fn new() -> Self {
+        DisplaySwitch { mirror: AtomicBool::new(false), generation: std::sync::atomic::AtomicU64::new(0) }
+    }
+    pub fn set(&self, mirror: bool) {
+        self.mirror.store(mirror, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn get(&self) -> bool {
+        self.mirror.load(Ordering::SeqCst)
+    }
+    /// True once per switch since `seen` (u64::MAX: not applied yet; a switch to the same mode counts).
+    fn changed(&self, seen: &mut u64) -> bool {
+        let g = self.generation.load(Ordering::SeqCst);
+        let c = g != *seen;
+        *seen = g;
+        c
+    }
+}
+
+pub static DISPLAY_SWITCH: DisplaySwitch = DisplaySwitch::new();
+
+/// View only: input from the iPad is dropped while either side has locked it. The iPad (INPUT_LOCK) sets
+/// and lifts only its own lock; the computer's menu sets its own, and lifting it lifts the iPad's too.
+pub struct InputLock {
+    client: AtomicBool,
+    host: AtomicBool,
+    generation: std::sync::atomic::AtomicU64,
+    /// the latest session's number: only its end clears the iPad's lock (a cable session takes over from
+    /// Wi-Fi before the Wi-Fi one has ended)
+    session: Mutex<u64>,
+}
+
+impl InputLock {
+    pub const fn new() -> Self {
+        InputLock {
+            client: AtomicBool::new(false),
+            host: AtomicBool::new(false),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            session: Mutex::new(0),
+        }
+    }
+    /// A session starts with the iPad's lock off (the iPad sends it again); returns the session's number.
+    pub fn begin_session(&self) -> u64 {
+        let mut s = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        *s += 1;
+        self.set_client(false);
+        *s
+    }
+    /// The session ended: its iPad's lock goes with it, unless a newer session has begun.
+    pub fn end_session(&self, id: u64) {
+        let s = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if *s == id && self.client.load(Ordering::SeqCst) {
+            self.set_client(false);
+        }
+    }
+    pub fn set_client(&self, on: bool) {
+        self.client.store(on, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+    /// The computer's menu: off lifts both locks.
+    pub fn set_host(&self, on: bool) {
+        self.host.store(on, Ordering::SeqCst);
+        if !on {
+            self.client.store(false, Ordering::SeqCst);
+        }
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+    /// bit 0: locked on the iPad, bit 1: locked on the computer (INPUT_LOCK to the client)
+    pub fn flags(&self) -> u8 {
+        self.client.load(Ordering::SeqCst) as u8 | (self.host.load(Ordering::SeqCst) as u8) << 1
+    }
+    pub fn locked(&self) -> bool {
+        self.flags() != 0
+    }
+    /// True once per change since `seen` (u64::MAX: not reported yet).
+    fn changed(&self, seen: &mut u64) -> bool {
+        let g = self.generation.load(Ordering::SeqCst);
+        let c = g != *seen;
+        *seen = g;
+        c
+    }
+}
+
+pub static INPUT_LOCK: InputLock = InputLock::new();
+
 /// System audio for one session: starts/stops capture as the mode changes.
 struct Audio<'a> {
     wanted: bool,
@@ -562,6 +668,12 @@ pub fn run(
     let full = (params.width, params.height);
     (params.width, params.height) = mode_size(full, if hello.balanced { 1 } else if hello.low_latency { 2 } else { 0 });
 
+    // without the permission the capture fails only after the virtual display was made (the computer's
+    // screens rearrange each time): tell the iPad why and end here
+    if !crate::platform::capture_allowed() {
+        let _ = send(&writer, h2c::NOT_ALLOWED, &[&[1]]);
+        return Err(NotAllowed.into());
+    }
     // one session at a time: USB takes over from Wi-Fi, otherwise the newcomer is told we are busy
     let _holding = match hub.claim(link, peer, cancel) {
         Ok(h) => h,
@@ -635,6 +747,7 @@ pub fn run(
         size: (params.width, params.height),
         ..Default::default()
     });
+    let lock_session = INPUT_LOCK.begin_session(); // before the writer's first report
     let res = std::thread::scope(|sc| {
         let rd = sc.spawn(|| {
             let r = reader_loop(&mut link_rx, stream, &stats, &audio, &writer, &media, &left, hello.recovery);
@@ -658,6 +771,7 @@ pub fn run(
         let _ = post.join();
         res.and(rres).and(ares)
     });
+    INPUT_LOCK.end_session(lock_session);
     *audio.capture.lock().unwrap() = None; // stop audio first: it unmutes the computer
     let (sw, sh) = *media.size.cur.lock().unwrap();
     pipe.set_size(sw, sh); // a reconnect reuses the pipeline only at its current size
@@ -907,6 +1021,8 @@ fn writer_loop(
     let mut resuming = false; // waiting for the keyframe after a silence: skipped frames are not losses
     let mut asleep: Option<bool> = None; // what the client was last told
     let mut next_power = 0u64;
+    let mut display_seen = u64::MAX; // the display mode is applied on the first pass
+    let mut lock_seen = u64::MAX; // the input lock is reported on the first pass
     while alive.load(Ordering::SeqCst) {
         let now = now_us();
         if now >= next_power {
@@ -924,6 +1040,23 @@ fn writer_loop(
         let acks = std::mem::take(&mut stats.lock().unwrap().ltr_acks);
         for token in acks {
             stream.ack_ltr(token); // the client showed it: the encoder may refer recovery frames to it
+        }
+        if stream.can_mirror() && DISPLAY_SWITCH.changed(&mut display_seen) {
+            // at the start and when switched on the iPad or in the computer's menu: apply, tell the iPad
+            let want = DISPLAY_SWITCH.get();
+            let m = stream.set_mirror(want);
+            eprintln!("{} display: {}{}", wall_clock(), if m { "mirroring the computer's screen" } else { "second display" },
+                if m != want { " (the switch failed)" } else { "" });
+            send(w, h2c::DISPLAY_MODE, &[&[m as u8]])?;
+        }
+        if INPUT_LOCK.changed(&mut lock_seen) {
+            let f = INPUT_LOCK.flags();
+            eprintln!("{} input: {}", wall_clock(), match f {
+                0 => "open",
+                1 => "view only (locked on the iPad)",
+                _ => "view only (locked on this computer)",
+            });
+            send(w, h2c::INPUT_LOCK, &[&[f]])?;
         }
         if AUDIO_SWITCH.changed(audio_seen) {
             // switched on the iPad or in the computer's menu: apply here, tell the iPad what is in effect
@@ -1169,6 +1302,23 @@ fn reader_loop(
                     }
                 }
             }
+            c2h::POINTER_REL if p.len() >= 6 => {
+                let dx = i16::from_be_bytes([p[0], p[1]]) as f64 / 32767.0;
+                let dy = i16::from_be_bytes([p[2], p[3]]) as f64 / 32767.0;
+                let action = match p[4] {
+                    0 => PointerAction::Move,
+                    1 => PointerAction::Down,
+                    _ => PointerAction::Up,
+                };
+                let button = match p[5] {
+                    1 => MouseButton::Right,
+                    2 => MouseButton::Middle,
+                    _ => MouseButton::Left,
+                };
+                media.input.rel(action, button, dx, dy);
+            }
+            // view only: pointer input is held back where it is posted (input::post), scrolls and keys here
+            c2h::SCROLL | c2h::KEY_TEXT | c2h::KEY if INPUT_LOCK.locked() => {}
             c2h::SCROLL if p.len() >= 4 => {
                 let dx = i16::from_be_bytes([p[0], p[1]]) as f64 / 32767.0;
                 let dy = i16::from_be_bytes([p[2], p[3]]) as f64 / 32767.0;
@@ -1242,6 +1392,12 @@ fn reader_loop(
                         if mods & 8 != 0 { "cmd" } else { "" });
                 }
                 crate::keys::press(stream, hid, mods);
+            }
+            c2h::INPUT_LOCK if !p.is_empty() => {
+                INPUT_LOCK.set_client(p[0] == 1); // the writer tells the iPad what is in effect
+            }
+            c2h::DISPLAY_MODE if !p.is_empty() => {
+                DISPLAY_SWITCH.set(p[0] == 1); // the writer applies it and answers
             }
             c2h::AUDIO_MODE if !p.is_empty() => {
                 audio.mode.set(AudioMode::from_u8(p[0])); // the writer applies it and answers
@@ -1551,6 +1707,62 @@ mod tests {
         assert_eq!(g.update(9_010_000, 9_005_000), Some(Silence::Ended));
         assert!(!g.silent());
         assert_eq!(g.update(9_020_000, 9_005_000), None);
+    }
+
+    #[test]
+    fn the_ipad_cannot_lift_the_computers_input_lock() {
+        let l = InputLock::new();
+        assert!(!l.locked());
+        l.set_client(true);
+        assert_eq!(l.flags(), 1);
+        l.set_client(false);
+        assert!(!l.locked());
+        l.set_host(true);
+        l.set_client(false); // the iPad's "unlock" leaves the computer's lock in place
+        assert_eq!(l.flags(), 2);
+        l.set_client(true);
+        assert_eq!(l.flags(), 3);
+        l.set_host(false); // the computer lifts both
+        assert!(!l.locked());
+        let mut seen = u64::MAX;
+        assert!(l.changed(&mut seen));
+        assert!(!l.changed(&mut seen));
+        l.set_client(true);
+        assert!(l.changed(&mut seen));
+    }
+
+    #[test]
+    fn a_session_that_ends_late_leaves_the_next_ones_lock() {
+        let l = InputLock::new();
+        let wifi = l.begin_session();
+        l.set_client(true);
+        l.end_session(wifi);
+        assert!(!l.locked(), "the iPad's lock goes with its session (the menu shows no stale dash)");
+        let old = l.begin_session();
+        l.set_client(true);
+        let usb = l.begin_session(); // the cable takes over before the Wi-Fi session has ended
+        assert!(!l.locked(), "a new session starts open: the iPad says again");
+        l.set_client(true);
+        l.end_session(old);
+        assert_eq!(l.flags(), 1, "the old session's end leaves the new one's lock");
+        l.set_host(true);
+        l.end_session(usb);
+        assert_eq!(l.flags(), 2, "the computer's lock outlives sessions");
+    }
+
+    #[test]
+    fn display_switch_reports_each_change_once() {
+        let s = DisplaySwitch::new();
+        let mut seen = u64::MAX; // a session applies the mode once at its start
+        assert!(s.changed(&mut seen));
+        assert!(!s.get());
+        assert!(!s.changed(&mut seen));
+        s.set(true); // from the menu
+        assert!(s.get());
+        assert!(s.changed(&mut seen));
+        assert!(!s.changed(&mut seen));
+        s.set(true); // the iPad asks for what is already set: it still wants an answer
+        assert!(s.changed(&mut seen));
     }
 
     #[test]

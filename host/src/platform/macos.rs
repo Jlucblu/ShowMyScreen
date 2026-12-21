@@ -2,6 +2,7 @@ use super::{AudioCapture, AudioPacket, Display, DisplayOptions, Event, MouseButt
 use anyhow::{bail, Result};
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::mpsc::SyncSender;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 type ConfigCb = extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize);
@@ -16,6 +17,9 @@ struct FoundC {
     txt: [c_char; 512],
 }
 
+/// Where the trackpad last put the cursor, unrounded (the system rounds its position to whole points).
+static REL_AT: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(None);
+
 extern "C" {
     fn ipd_mac_find_services(ty: *const c_char, out: *mut FoundC, max: i32, wait_ms: i32) -> i32;
     fn ipd_mac_watch_power();
@@ -26,6 +30,10 @@ extern "C" {
     fn ipd_mac_run_main_loop();
     fn ipd_mac_display_create(w: u32, h: u32, hidpi: i32, refresh: u32, info: *mut c_char, info_len: usize) -> u32;
     fn ipd_mac_display_destroy();
+    fn ipd_mac_display_recreate(info: *mut c_char, info_len: usize) -> u32;
+    fn ipd_mac_mirror_target(exclude: u32) -> u32;
+    fn ipd_mac_display_size(display: u32, w: *mut f64, h: *mut f64);
+    fn ipd_mac_stream_retarget(h: *mut c_void, display: u32);
     fn ipd_mac_bonjour_register(name: *const c_char, ty: *const c_char, port: u16, txt: *const u8, txt_len: u16) -> i32;
     fn ipd_mac_stream_start(
         display: u32, w: u32, h: u32, fps: u32, kbps: u32,
@@ -41,6 +49,9 @@ extern "C" {
     fn ipd_mac_stream_alive(h: *mut c_void) -> i32;
     fn ipd_mac_pointer(display: u32, action: i32, button: i32, x: f64, y: f64);
     fn ipd_mac_scroll(display: u32, dx: f64, dy: f64);
+    fn ipd_mac_pointer_at(display: u32, action: i32, button: i32, x: f64, y: f64);
+    fn ipd_mac_cursor(x: *mut f64, y: *mut f64);
+    fn ipd_mac_screens(first: u32, out: *mut f64, max: i32) -> i32;
     fn ipd_mac_scroll_phase(display: u32, dx: f64, dy: f64, phase: i32);
     fn ipd_mac_release_buttons();
     fn ipd_mac_key_event(keycode: u16, down: i32, held: i32);
@@ -52,6 +63,7 @@ extern "C" {
     fn ipd_mac_run_app();
     fn ipd_mac_redirect_log(path: *const c_char, shown: *const c_char) -> i32;
     fn ipd_mac_request_permissions();
+    fn ipd_mac_capture_allowed() -> i32;
     fn ipd_mac_set_status(state: i32, device: *const c_char, link: *const c_char);
     fn ipd_mac_ask_pairing(peer: *const c_char, code: *const c_char) -> i32;
 }
@@ -68,6 +80,11 @@ pub fn is_app_bundle() -> bool {
 /// App mode: the log goes to ~/Library/Logs/ShowMyScreen/host-YYYY-MM-DD.log (one a day, host.log points at
 /// today's, a month kept) and macOS is asked for the
 /// permissions up front. Call on the main thread before run_app.
+/// Screen Recording is granted to this process (macOS reads it at launch: a grant needs a restart).
+pub fn capture_allowed() -> bool {
+    unsafe { ipd_mac_capture_allowed() != 0 }
+}
+
 pub fn start_app_mode() -> Result<()> {
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = format!("{home}/Library/Logs/ShowMyScreen");
@@ -207,8 +224,16 @@ fn from_c(p: *const c_char) -> String {
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
 
+/// Which screens a pipeline uses, shared by the display and its stream: mirroring removes the virtual
+/// display (virt 0) and captures the computer's screen (mirror), its end makes a new virtual display.
+#[derive(Default)]
+struct Screens {
+    virt: AtomicU32,
+    mirror: AtomicU32,
+}
+
 struct MacDisplay {
-    id: u32,
+    screens: Arc<Screens>,
     info: String,
 }
 
@@ -219,7 +244,9 @@ pub fn create_display(o: &DisplayOptions) -> Result<Box<dyn Display>> {
     if id == 0 {
         bail!("failed to create the virtual display: {}", from_c(info.as_ptr()));
     }
-    Ok(Box::new(MacDisplay { id, info: from_c(info.as_ptr()) }))
+    let screens = Arc::new(Screens::default());
+    screens.virt.store(id, Ordering::SeqCst);
+    Ok(Box::new(MacDisplay { screens, info: from_c(info.as_ptr()) }))
 }
 
 impl Drop for MacDisplay {
@@ -232,24 +259,64 @@ impl Display for MacDisplay {
     fn start_stream(&self, p: &StreamParams, sink: Arc<Sink>) -> Result<Box<dyn Stream>> {
         let ctx = Arc::into_raw(sink) as *mut c_void;
         let mut err = [0 as c_char; 512];
+        let target = match self.screens.mirror.load(Ordering::SeqCst) {
+            0 => self.screens.virt.load(Ordering::SeqCst),
+            m => m,
+        };
         let h = unsafe {
-            ipd_mac_stream_start(self.id, p.width, p.height, p.fps, p.bitrate_kbps, on_config, on_frame, ctx, err.as_mut_ptr(), err.len())
+            ipd_mac_stream_start(target, p.width, p.height, p.fps, p.bitrate_kbps, on_config, on_frame, ctx, err.as_mut_ptr(), err.len())
         };
         if h.is_null() {
             unsafe { drop(Arc::from_raw(ctx as *const Sink)) };
             bail!("failed to start capture: {}", from_c(err.as_ptr()));
         }
-        Ok(Box::new(MacStream { handle: h, ctx, display: self.id }))
+        Ok(Box::new(MacStream {
+            handle: h,
+            ctx,
+            screens: self.screens.clone(),
+            size: (AtomicU32::new(p.width), AtomicU32::new(p.height)),
+        }))
     }
     fn describe(&self) -> String {
-        format!("id {} — {}", self.id, self.info)
+        format!("id {} — {}", self.screens.virt.load(Ordering::SeqCst), self.info)
     }
 }
 
 struct MacStream {
     handle: *mut c_void,
     ctx: *mut c_void,
-    display: u32,
+    screens: Arc<Screens>,
+    /// the stream's size now (resize changes it): where the bars of a mirrored screen are
+    size: (AtomicU32, AtomicU32),
+}
+
+fn codes(action: PointerAction, button: MouseButton) -> (i32, i32) {
+    let a = match action {
+        PointerAction::Move => 0,
+        PointerAction::Down => 1,
+        PointerAction::Up => 2,
+    };
+    let b = match button {
+        MouseButton::Left => 0,
+        MouseButton::Right => 1,
+        MouseButton::Middle => 2,
+    };
+    (a, b)
+}
+
+impl MacStream {
+    /// The screen input goes to, and the point on it for stream fractions x, y.
+    fn target(&self, x: f64, y: f64) -> (u32, f64, f64) {
+        let m = self.screens.mirror.load(Ordering::SeqCst);
+        if m == 0 {
+            return (self.screens.virt.load(Ordering::SeqCst), x, y);
+        }
+        let (mut w, mut h) = (0.0, 0.0);
+        unsafe { ipd_mac_display_size(m, &mut w, &mut h) };
+        let (sw, sh) = (self.size.0.load(Ordering::SeqCst), self.size.1.load(Ordering::SeqCst));
+        let (x, y) = super::letterbox(x, y, sw, sh, w, h);
+        (m, x, y)
+    }
 }
 
 // Shim functions are thread-safe; ctx lives until ipd_mac_stream_stop.
@@ -273,23 +340,20 @@ impl Stream for MacStream {
         unsafe { ipd_mac_stream_set_bitrate(self.handle, kbps) }
     }
     fn resize(&self, width: u32, height: u32) -> bool {
-        unsafe { ipd_mac_stream_resize(self.handle, width, height) != 0 }
+        let ok = unsafe { ipd_mac_stream_resize(self.handle, width, height) != 0 };
+        if ok {
+            self.size.0.store(width, Ordering::SeqCst);
+            self.size.1.store(height, Ordering::SeqCst);
+        }
+        ok
     }
     fn pointer(&self, action: PointerAction, button: MouseButton, x: f64, y: f64) {
-        let a = match action {
-            PointerAction::Move => 0,
-            PointerAction::Down => 1,
-            PointerAction::Up => 2,
-        };
-        let b = match button {
-            MouseButton::Left => 0,
-            MouseButton::Right => 1,
-            MouseButton::Middle => 2,
-        };
-        unsafe { ipd_mac_pointer(self.display, a, b, x, y) }
+        let (a, b) = codes(action, button);
+        let (d, x, y) = self.target(x, y);
+        unsafe { ipd_mac_pointer(d, a, b, x, y) }
     }
     fn scroll(&self, dx: f64, dy: f64) {
-        unsafe { ipd_mac_scroll(self.display, dx, dy) }
+        unsafe { ipd_mac_scroll(self.target(0.0, 0.0).0, dx, dy) }
     }
     fn scroll_phase(&self, dx: f64, dy: f64, phase: super::ScrollPhase) {
         use super::ScrollPhase as P;
@@ -302,11 +366,69 @@ impl Stream for MacStream {
             P::Momentum => 5,
             P::MomentumEnded => 6,
         };
-        unsafe { ipd_mac_scroll_phase(self.display, dx, dy, n) }
+        unsafe { ipd_mac_scroll_phase(self.target(0.0, 0.0).0, dx, dy, n) }
     }
     fn key_text(&self, text: &str) {
         let units: Vec<u16> = text.encode_utf16().collect();
         unsafe { ipd_mac_key_text(units.as_ptr(), units.len()) }
+    }
+    fn relative_pointer(&self) -> bool {
+        true
+    }
+    fn pointer_rel(&self, action: PointerAction, button: MouseButton, dx: f64, dy: f64) {
+        let (a, b) = codes(action, button);
+        let display = self.target(0.0, 0.0).0;
+        let mut rects = [0f64; 64];
+        let n = unsafe { ipd_mac_screens(display, rects.as_mut_ptr(), 16) }.clamp(0, 16) as usize;
+        let screens: Vec<super::ScreenRect> = rects.as_chunks::<4>().0.iter().take(n).map(|r| (r[0], r[1], r[2], r[3])).collect();
+        // dx, dy are fractions of the screen the iPad shows
+        let Some(&(_, _, w, h)) = screens.first() else { return };
+        let (mut cx, mut cy) = (0.0, 0.0);
+        unsafe { ipd_mac_cursor(&mut cx, &mut cy) };
+        let mut at = REL_AT.lock().unwrap();
+        // our own unrounded position (sub-point moves add up), unless something else moved the cursor
+        let p = match *at {
+            Some(q) if (q.0 - cx).abs() < 1.5 && (q.1 - cy).abs() < 1.5 => q,
+            _ => (cx, cy),
+        };
+        let q = super::move_across(&screens, p, (dx * w, dy * h));
+        *at = Some(q);
+        unsafe { ipd_mac_pointer_at(display, a, b, q.0, q.1) }
+    }
+    fn can_mirror(&self) -> bool {
+        true
+    }
+    fn set_mirror(&self, on: bool) -> bool {
+        let s = &self.screens;
+        let mirrored = s.mirror.load(Ordering::SeqCst) != 0;
+        if on == mirrored {
+            return mirrored;
+        }
+        if on {
+            let t = unsafe { ipd_mac_mirror_target(s.virt.load(Ordering::SeqCst)) };
+            if t == 0 {
+                eprintln!("mirroring: no screen to mirror");
+                return false;
+            }
+            // capture moves first, then the virtual display goes: windows on it return to the other screens
+            unsafe { ipd_mac_stream_retarget(self.handle, t) };
+            s.mirror.store(t, Ordering::SeqCst);
+            unsafe { ipd_mac_display_destroy() };
+            s.virt.store(0, Ordering::SeqCst);
+            true
+        } else {
+            let mut info = [0 as c_char; 512];
+            let id = unsafe { ipd_mac_display_recreate(info.as_mut_ptr(), info.len()) };
+            if id == 0 {
+                eprintln!("mirroring: the virtual display could not be made again: {}", from_c(info.as_ptr()));
+                return true;
+            }
+            eprintln!("virtual display again: id {id} — {}", from_c(info.as_ptr()));
+            s.virt.store(id, Ordering::SeqCst);
+            unsafe { ipd_mac_stream_retarget(self.handle, id) };
+            s.mirror.store(0, Ordering::SeqCst);
+            false
+        }
     }
 }
 
@@ -475,6 +597,31 @@ pub extern "C" fn ipd_rust_audio_mode() -> u8 {
 #[no_mangle]
 pub extern "C" fn ipd_rust_set_audio_mode(mode: u8) {
     crate::session::AUDIO_SWITCH.set(crate::protocol::AudioMode::from_u8(mode));
+}
+
+/// What the iPad shows (0 the second display, 1 this computer's screen), for the menu's check marks.
+#[no_mangle]
+pub extern "C" fn ipd_rust_display_mode() -> u8 {
+    crate::session::DISPLAY_SWITCH.get() as u8
+}
+
+/// The menu switched what the iPad shows: a running session applies it and tells the iPad, otherwise
+/// the next session starts with it.
+#[no_mangle]
+pub extern "C" fn ipd_rust_set_display_mode(mode: u8) {
+    crate::session::DISPLAY_SWITCH.set(mode == 1);
+}
+
+/// The input lock's flags (bit 0 the iPad's, bit 1 this computer's), for the menu's check mark.
+#[no_mangle]
+pub extern "C" fn ipd_rust_input_lock() -> u8 {
+    crate::session::INPUT_LOCK.flags()
+}
+
+/// The menu's "Block Input from iPad": on locks input from this side; off lifts the iPad's lock as well.
+#[no_mangle]
+pub extern "C" fn ipd_rust_set_view_only(on: u8) {
+    crate::session::INPUT_LOCK.set_host(on != 0);
 }
 
 /// 1 if a device announcing this id is paired with this computer.

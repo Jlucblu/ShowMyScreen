@@ -28,10 +28,19 @@ typedef NS_ENUM(uint8_t, IPDMouseButton) { IPDMouseLeft = 0, IPDMouseRight = 1, 
 - (void)ipdClientPromptFinished;
 // The computer's screens went to sleep (YES) or woke (NO); sent at the start of every session.
 - (void)ipdClientHostAsleep:(BOOL)asleep;
+// What the iPad shows: 0 the computer's second display, 1 the computer's own screen (mirroring). Only from
+// a host that can switch, after HELLO and on every change (also from the computer's menu).
+- (void)ipdClientDisplayMode:(uint8_t)mode;
+// View only: bit 0 locked on the iPad, bit 1 locked on the computer (the iPad cannot lift that one). After
+// HELLO and on every change; a host without the lock never sends it.
+- (void)ipdClientInputLock:(uint8_t)flags;
 // A session started (over USB or the network) with this computer.
 - (void)ipdClientConnectedTo:(NSString *)host usb:(BOOL)usb;
 // An outgoing connection failed or the computer refused it.
 - (void)ipdClientConnectFailed:(NSString *)reason;
+// The computer cannot show its screen until its user allows it (macOS: Screen Recording): the automatic
+// return should leave it alone for a while. Comes before ipdClientConnectFailed: with the explanation.
+- (void)ipdClientHostNotAllowed;
 @end
 
 @interface IPDClient : NSObject
@@ -82,6 +91,9 @@ typedef NS_ENUM(uint8_t, IPDStreamMode) { IPDStreamQuality = 0, IPDStreamBalance
 - (void)log:(NSString *)line;
 // Mouse events; x, y are screen fractions 0..1. Safe to call from any thread.
 - (void)sendPointer:(IPDPointerAction)action button:(IPDMouseButton)button x:(float)x y:(float)y;
+// Trackpad: moves the computer's cursor by dx, dy (fractions of the screen) from where it is, or presses /
+// releases a button there (dx, dy 0). Moves too small to send add up. Main thread.
+- (void)sendPointerRel:(IPDPointerAction)action button:(IPDMouseButton)button dx:(float)dx dy:(float)dy;
 // Content offset in screen fractions; dy > 0 moves content down.
 - (void)sendScrollX:(float)dx y:(float)dy;
 // phase (SCROLL's optional byte): 1 began, 2 changed, 3 ended, 4 momentum began, 5 momentum, 6 momentum ended
@@ -95,4 +107,10 @@ typedef NS_ENUM(uint8_t, IPDStreamMode) { IPDStreamQuality = 0, IPDStreamBalance
 - (void)sendWake;
 // 0 computer, 1 iPad; the host answers with -ipdClientAudioMode:.
 - (void)sendAudioMode:(uint8_t)mode;
+// 0 second display, 1 mirroring; the host answers with -ipdClientDisplayMode:.
+- (void)sendDisplayMode:(uint8_t)mode;
+// View only from the iPad's side (on) or lifted (off); the host answers with -ipdClientInputLock:.
+- (void)sendInputLock:(BOOL)on;
+// Holds back pointer moves and presses, scrolls and keys (releases still go, so nothing stays pressed).
+@property (nonatomic) BOOL inputLocked;
 @end

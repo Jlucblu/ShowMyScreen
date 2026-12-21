@@ -6,6 +6,7 @@ typedef NS_ENUM(int, TMState) {
     TMIdle,     // no fingers
     TMPending,  // one finger down: waiting to see if it is a tap, drag or long press
     TMDrag,     // left button held, finger is dragging
+    TMGlide,    // trackpad: one finger moves the cursor, no button held
     TMTwo,      // two fingers: scroll or right click
     TMThree,    // three fingers: maybe a tap (switches the audio output)
     TMPinch,    // two fingers pinching: zooms the iPad's picture (onPinch)
@@ -49,6 +50,7 @@ static const CGFloat kPinchSpread = 12; // pt the spread changes, before the fin
     CGFloat _twoSpreadS;
     NSUInteger _lastN;    // fingers behind _lastC: when the count changes, the centroid jumps — no scroll
     CGPoint _lastS;       // the screen centroid at the same moment
+    IPDPointerSpeed _glide; // trackpad: the finger's smoothed speed, for the acceleration
 }
 
 - (instancetype)initWithView:(UIView *)view client:(IPDClient *)client {
@@ -56,6 +58,8 @@ static const CGFloat kPinchSpread = 12; // pt the spread changes, before the fin
         _view = view;
         _client = client;
         _touches = [NSMutableSet set];
+        _pointerSpeed = 0.5f;
+        ipd_pointer_speed_reset(&_glide);
     }
     return self;
 }
@@ -68,7 +72,24 @@ static const CGFloat kPinchSpread = 12; // pt the spread changes, before the fin
     [_client sendPointer:a button:b x:p.x / s.width y:p.y / s.height];
 }
 
+// Trackpad: the finger moved by d (view points). The cursor goes as far in fractions of the screen times a
+// gain that grows smoothly with the finger's speed, as a Mac's trackpad (ipd_pointer_gain; the menu's pointer
+// speed shapes it). Before: the scroll's gain (a ramp up to 3×) overshot, a fixed 1.5× sped up too soon and
+// 1:1 was slow over long ways (2026-12-21).
+- (void)glideBy:(CGPoint)d {
+    CGSize s = _view.bounds.size;
+    if (s.width <= 0 || s.height <= 0) return;
+    float v = ipd_pointer_speed_step(&_glide, CACurrentMediaTime(), (float)d.x, (float)d.y);
+    CGFloat g = ipd_pointer_gain(v, _pointerSpeed);
+    [_client sendPointerRel:IPDPointerMove button:IPDMouseLeft dx:d.x * g / s.width dy:d.y * g / s.height];
+}
+
 - (void)click:(IPDMouseButton)b at:(CGPoint)p {
+    if (_trackpad) { // where the cursor is, not under the finger
+        [_client sendPointerRel:IPDPointerDown button:b dx:0 dy:0];
+        [_client sendPointerRel:IPDPointerUp button:b dx:0 dy:0];
+        return;
+    }
     [self pointer:IPDPointerMove button:b at:p];
     [self pointer:IPDPointerDown button:b at:p];
     [self pointer:IPDPointerUp button:b at:p];
@@ -155,8 +176,11 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
             _state = TMPending;
             _primary = touches.anyObject;
             _start = _last = [self loc:_primary];
+            ipd_pointer_speed_reset(&_glide); // every move starts exact
             // the cursor jumps under the finger right away — the press is sent once the gesture is clear
-            [self pointer:IPDPointerMove button:IPDMouseLeft at:_start];
+            // (as a trackpad it stays where it is)
+            if (!_trackpad) [self pointer:IPDPointerMove button:IPDMouseLeft at:_start];
+            _lastMoveT = 0;
             _longTimer = [NSTimer scheduledTimerWithTimeInterval:kLongPress target:self
                                                         selector:@selector(longPress) userInfo:nil repeats:NO];
         } else {
@@ -195,8 +219,9 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     _twoMoved = NO;
     _vel = CGPointZero;
     _lastMoveT = _twoStart;
-    // the wheel scrolls whatever is under the cursor — put the cursor between the fingers
-    [self pointer:IPDPointerMove button:IPDMouseLeft at:_twoStartC];
+    // the wheel scrolls whatever is under the cursor — put the cursor between the fingers (a trackpad
+    // scrolls where the cursor is)
+    if (!_trackpad) [self pointer:IPDPointerMove button:IPDMouseLeft at:_twoStartC];
 }
 
 - (void)enterThree {
@@ -228,7 +253,8 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
 - (void)longPress {
     _longTimer = nil;
     if (_state != TMPending) return;
-    [self pointer:IPDPointerDown button:IPDMouseLeft at:_start];
+    if (_trackpad) [_client sendPointerRel:IPDPointerDown button:IPDMouseLeft dx:0 dy:0];
+    else [self pointer:IPDPointerDown button:IPDMouseLeft at:_start];
     _last = _start;
     _state = TMDrag;
 }
@@ -240,16 +266,25 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
         CGPoint p = [self loc:_primary];
         if (dist(p, _start) <= kSlop) break;
         [_longTimer invalidate]; _longTimer = nil;
+        if (_trackpad) { // a move without a press: the cursor glides, the slop's way included
+            _state = TMGlide;
+            [self glideBy:CGPointMake(p.x - _start.x, p.y - _start.y)];
+            _last = p;
+            break;
+        }
         _state = TMDrag;
         [self pointer:IPDPointerDown button:IPDMouseLeft at:_start];
         [self pointer:IPDPointerMove button:IPDMouseLeft at:p];
         _last = p;
         break;
     }
+    case TMGlide:
     case TMDrag:
         if ([touches containsObject:_primary]) {
-            _last = [self loc:_primary];
-            [self pointer:IPDPointerMove button:IPDMouseLeft at:_last];
+            CGPoint p = [self loc:_primary];
+            if (_trackpad) [self glideBy:CGPointMake(p.x - _last.x, p.y - _last.y)]; // a drag after a long press too
+            else [self pointer:IPDPointerMove button:IPDMouseLeft at:p];
+            _last = p;
         }
         break;
     case TMTwo: {
@@ -336,7 +371,12 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     case TMDrag:
         if (![touches containsObject:_primary]) break;
         _last = [self loc:_primary];
-        [self pointer:IPDPointerUp button:IPDMouseLeft at:_last];
+        if (_trackpad) [_client sendPointerRel:IPDPointerUp button:IPDMouseLeft dx:0 dy:0];
+        else [self pointer:IPDPointerUp button:IPDMouseLeft at:_last];
+        _state = _touches.count ? TMDone : TMIdle;
+        break;
+    case TMGlide:
+        if (![touches containsObject:_primary]) break;
         _state = _touches.count ? TMDone : TMIdle;
         break;
     case TMTwo:

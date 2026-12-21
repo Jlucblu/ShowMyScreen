@@ -1,5 +1,6 @@
 // Tests for the UDP input packer: make -C client test
 #include "IPDInput.h"
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -68,6 +69,65 @@ static void t_scroll_gain(void) {
     for (int v = 200; v <= 1600; v += 50) { float g = ipd_scroll_gain(v); CHECK(g >= prev); CHECK(g - prev < 0.15f); prev = g; }
 }
 
+// The gain at rest and at the cap for a tracking value (what the curve promises the user).
+#define REST(t) (0.6f + 0.8f * (t))
+#define CAP(t) (1.6f + 2.4f * (t))
+
+static int near(float a, float b, float tol) { return fabsf(a - b) <= tol; }
+
+static void t_pointer_gain_is_exact_when_slow(void) {
+    CHECK(near(ipd_pointer_gain(0, 0.5f), REST(0.5f), 1e-6f));   // at rest: 1:1 by default
+    CHECK(near(ipd_pointer_gain(40, 0.5f), REST(0.5f), 0.01f));  // careful aiming: hardly any acceleration
+    CHECK(near(ipd_pointer_gain(-40, 0.5f), ipd_pointer_gain(40, 0.5f), 1e-6f)); // either way
+    printf("ok    pointer_gain_is_exact_when_slow\n");
+}
+
+static void t_pointer_gain_rises_smoothly_to_its_cap(void) {
+    float prev = ipd_pointer_gain(0, 0.5f);
+    int smooth = 1, rising = 1;
+    for (int v = 10; v <= 4000; v += 10) {
+        float g = ipd_pointer_gain(v, 0.5f);
+        if (g < prev) rising = 0;
+        if (g - prev > 0.02f) smooth = 0; // no step anywhere: the change from slow to fast is not felt as a jump
+        prev = g;
+    }
+    CHECK(rising);
+    CHECK(smooth);
+    CHECK(ipd_pointer_gain(700, 0.5f) > REST(0.5f) + 0.5f); // a brisk move does go further
+    CHECK(ipd_pointer_gain(1e6f, 0.5f) <= CAP(0.5f));
+    CHECK(ipd_pointer_gain(1e6f, 0.5f) > CAP(0.5f) - 0.01f);
+    printf("ok    pointer_gain_rises_smoothly_to_its_cap\n");
+}
+
+static void t_pointer_speed_setting_scales_the_curve(void) {
+    int ordered = 1;
+    for (int v = 0; v <= 3000; v += 100)
+        if (!(ipd_pointer_gain(v, 0) < ipd_pointer_gain(v, 0.5f) && ipd_pointer_gain(v, 0.5f) < ipd_pointer_gain(v, 1))) ordered = 0;
+    CHECK(ordered);
+    CHECK(ipd_pointer_gain(300, -1) == ipd_pointer_gain(300, 0)); // the slider's ends
+    CHECK(ipd_pointer_gain(300, 2) == ipd_pointer_gain(300, 1));
+    printf("ok    pointer_speed_setting_scales_the_curve\n");
+}
+
+static void t_pointer_speed_is_smoothed(void) {
+    IPDPointerSpeed s;
+    ipd_pointer_speed_reset(&s);
+    const double dt = 1.0 / 60; // the iPad 4's touch rate
+    CHECK(ipd_pointer_speed_step(&s, 10.0, 5, 0) == 0); // the first move starts from rest
+    double t = 10.0;
+    float v = 0;
+    for (int i = 0; i < 30; i++) { t += dt; v = ipd_pointer_speed_step(&s, t, 3, 4); } // 300 pt/s for 0.5 s
+    CHECK(near(v, 300, 15));
+    t += dt;
+    float spike = ipd_pointer_speed_step(&s, t, 9, 12); // one uneven sample: three times as far
+    CHECK(spike > v && spike < v * 1.4f);
+    t += 0.2;                                           // the finger rested
+    CHECK(ipd_pointer_speed_step(&s, t, 3, 4) == 0);
+    ipd_pointer_speed_reset(&s);
+    CHECK(ipd_pointer_speed_step(&s, t + dt, 3, 4) == 0);
+    printf("ok    pointer_speed_is_smoothed\n");
+}
+
 int main(void) {
     t_layout();
     t_keeps_the_last_four_oldest_first();
@@ -75,6 +135,10 @@ int main(void) {
     t_no_presses();
     t_cleared_for_a_new_session();
     t_scroll_gain();
+    t_pointer_gain_is_exact_when_slow();
+    t_pointer_gain_rises_smoothly_to_its_cap();
+    t_pointer_speed_setting_scales_the_curve();
+    t_pointer_speed_is_smoothed();
     if (failures) { printf("%d check(s) failed\n", failures); return 1; }
     printf("input: all passed\n");
     return 0;

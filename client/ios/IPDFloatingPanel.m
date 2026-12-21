@@ -8,7 +8,9 @@ static UIColor *rgb(int hex) {
     return [UIColor colorWithRed:(hex >> 16 & 255) / 255.0 green:(hex >> 8 & 255) / 255.0 blue:(hex & 255) / 255.0 alpha:1];
 }
 
-static const NSInteger kGlowTag = 7301, kOnTag = 7302;
+static const NSInteger kGlowTag = 7301;
+static const NSTimeInterval kIdle = 6;   // s without a touch on the panel before it fades away by itself
+static const NSTimeInterval kFade = 0.6; // that fade, slower than a closing tap's
 
 static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
     UIGraphicsBeginImageContextWithOptions(CGSizeMake(kIcon, kIcon), NO, 0);
@@ -30,10 +32,11 @@ static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
 
 @implementation IPDFloatingPanel {
     NSArray<UIButton *> *_buttons;
-    UIButton *_speed, *_stats;
+    UIButton *_speed, *_stats, *_pad, *_kb, *_lock;
     UIImage *_speedImages[3];
-    UIImage *_statsOn, *_statsOff;
+    UIImage *_statsOn, *_statsOff, *_padOn, *_padOff, *_lockOn, *_lockOff;
     int _side;
+    NSTimer *_idle;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -48,17 +51,25 @@ static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
         self.alpha = 0;
         UIColor *white = UIColor.whiteColor;
         UIButton *menu = [self button:icon(^(CGContextRef c, CGFloat s) { ipd_icon_gear(c, s, white.CGColor); }) action:@selector(menuTapped)];
-        UIButton *kb = [self button:icon(^(CGContextRef c, CGFloat s) { ipd_icon_keyboard(c, s, white.CGColor); }) action:@selector(keyboardTapped)];
+        UIButton *kb = _kb = [self button:icon(^(CGContextRef c, CGFloat s) { ipd_icon_keyboard(c, s, white.CGColor); }) action:@selector(keyboardTapped)];
+        UIColor *lit = rgb(0x62b8ff);
+        _padOn = icon(^(CGContextRef c, CGFloat s) { ipd_icon_trackpad(c, s, lit.CGColor); });
+        _padOff = icon(^(CGContextRef c, CGFloat s) { ipd_icon_trackpad(c, s, white.CGColor); });
+        _pad = [self button:_padOff action:@selector(trackpadTapped)];
         for (int p = 0; p < 3; p++) _speedImages[p] = icon(^(CGContextRef c, CGFloat s) { ipd_icon_speed(c, s, white.CGColor, p); });
-        _speed = [self button:_speedImages[2] action:@selector(speedTapped)];
+        _speed = [self button:_speedImages[0] action:@selector(speedTapped)];
         // two clear states, as in sketch 004: on — a blue icon on a lit circle, off — a plain white icon
         UIColor *blue = rgb(0x62b8ff);
-        _statsOn = icon(^(CGContextRef c, CGFloat s) { ipd_icon_stats(c, s, blue.CGColor); });
+        _statsOn = icon(^(CGContextRef c, CGFloat s) { ipd_icon_stats_on(c, s, blue.CGColor); });
         _statsOff = icon(^(CGContextRef c, CGFloat s) { ipd_icon_stats(c, s, white.CGColor); });
         _stats = [self button:_statsOff action:@selector(statsTapped)];
+        UIColor *amber = rgb(0xe6930f); // the light amber darkened with a turn towards orange: dark yellow on the edge of orange
+        _lockOn = icon(^(CGContextRef c, CGFloat s) { ipd_icon_lock(c, s, amber.CGColor, true); });
+        _lockOff = icon(^(CGContextRef c, CGFloat s) { ipd_icon_lock(c, s, white.CGColor, false); });
+        _lock = [self button:_lockOff action:@selector(lockTapped)];
         UIColor *red = [UIColor colorWithRed:1 green:0x50 / 255.0 blue:0x48 / 255.0 alpha:1];
         UIButton *off = [self button:icon(^(CGContextRef c, CGFloat s) { ipd_icon_power(c, s, red.CGColor); }) action:@selector(disconnectTapped)];
-        _buttons = @[menu, kb, _speed, _stats, off];
+        _buttons = @[menu, kb, _pad, _speed, _stats, _lock, off];
     }
     return self;
 }
@@ -69,21 +80,14 @@ static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
     b.adjustsImageWhenHighlighted = NO;
     b.layer.cornerRadius = IPD_PANEL_BUTTON / 2.0;
     CGRect circle = CGRectMake(0, 0, IPD_PANEL_BUTTON, IPD_PANEL_BUTTON);
-    // the "on" circle (stats) and, above it, the press glow; both sit under the icon
-    UIView *on = [[UIView alloc] initWithFrame:circle];
-    on.tag = kOnTag;
-    on.backgroundColor = rgb(0x34465b);
-    on.layer.cornerRadius = IPD_PANEL_BUTTON / 2.0;
-    on.userInteractionEnabled = NO;
-    on.hidden = YES;
-    [b insertSubview:on atIndex:0];
+    // the press glow under the icon (a button's state shows in its icon's colour only)
     UIView *glow = [[UIView alloc] initWithFrame:circle];
     glow.tag = kGlowTag;
     glow.backgroundColor = rgb(0x46566c);
     glow.layer.cornerRadius = IPD_PANEL_BUTTON / 2.0;
     glow.userInteractionEnabled = NO;
     glow.alpha = 0;
-    [b insertSubview:glow aboveSubview:on];
+    [b insertSubview:glow atIndex:0];
     [b addTarget:self action:@selector(pressIn:) forControlEvents:UIControlEventTouchDown | UIControlEventTouchDragEnter];
     [b addTarget:self action:@selector(pressOut:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside |
                                                                UIControlEventTouchDragExit | UIControlEventTouchCancel];
@@ -94,6 +98,7 @@ static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
 
 // A light press highlight: the circle grows in from 80 % and fades out after release.
 - (void)pressIn:(UIButton *)b {
+    [_idle invalidate]; // a finger on a button: no fading under it
     UIView *glow = [b viewWithTag:kGlowTag];
     [glow.layer removeAllAnimations];
     glow.alpha = 0;
@@ -104,7 +109,22 @@ static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
     } completion:nil];
 }
 
+// The panel fades away by itself after kIdle without a touch on it; each press starts the wait over.
+- (void)armIdle {
+    [_idle invalidate];
+    __weak IPDFloatingPanel *weakSelf = self;
+    _idle = [NSTimer scheduledTimerWithTimeInterval:kIdle repeats:NO block:^(NSTimer *t) { [weakSelf fadeAway]; }];
+}
+
+- (void)fadeAway {
+    if (self.hidden) return;
+    [UIView animateWithDuration:kFade delay:0 options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionAllowUserInteraction
+                     animations:^{ self.alpha = 0; }
+                     completion:^(BOOL done) { if (done && self.alpha == 0) self.hidden = YES; }];
+}
+
 - (void)pressOut:(UIButton *)b {
+    [self armIdle];
     UIView *glow = [b viewWithTag:kGlowTag];
     // a quick tap still shows the circle for a moment before it fades
     [UIView animateWithDuration:0.25 delay:0.06
@@ -112,7 +132,9 @@ static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
                      animations:^{ glow.alpha = 0; } completion:nil];
 }
 
-static int needle(IPDStreamMode m) { return m == IPDStreamLowLatency ? 0 : m == IPDStreamBalanced ? 1 : 2; }
+// the scale reads as speed: full sharpness on the left, balance on top, low latency on the right (the
+// longest trail, "full throttle")
+static int needle(IPDStreamMode m) { return m == IPDStreamLowLatency ? 2 : m == IPDStreamBalanced ? 1 : 0; }
 
 - (void)setStreamMode:(IPDStreamMode)mode {
     _streamMode = mode;
@@ -122,8 +144,23 @@ static int needle(IPDStreamMode m) { return m == IPDStreamLowLatency ? 0 : m == 
 - (void)setStatsShown:(BOOL)shown {
     _statsShown = shown;
     [_stats setImage:shown ? _statsOn : _statsOff forState:UIControlStateNormal];
-    [_stats viewWithTag:kOnTag].hidden = !shown;
 }
+
+- (void)setTrackpad:(BOOL)on {
+    _trackpad = on;
+    [_pad setImage:on ? _padOn : _padOff forState:UIControlStateNormal];
+}
+
+- (void)setLocked:(BOOL)locked {
+    _locked = locked;
+    [_lock setImage:locked ? _lockOn : _lockOff forState:UIControlStateNormal];
+    for (UIButton *b in @[_kb, _pad]) {
+        b.enabled = !locked; // view only: nothing to type or point with
+        if (self.shown) b.alpha = [self restAlpha:b];
+    }
+}
+
+- (CGFloat)restAlpha:(UIButton *)b { return b.enabled ? 1 : 0.28; }
 
 - (BOOL)shown { return !self.hidden && self.alpha > 0; }
 
@@ -151,13 +188,15 @@ static int needle(IPDStreamMode m) { return m == IPDStreamLowLatency ? 0 : m == 
         self.alpha = 1;
         self.transform = CGAffineTransformIdentity;
     }];
+    [self armIdle];
     // the icons a moment later, as in the sketch
     [UIView animateWithDuration:0.12 delay:0.1 options:0 animations:^{
-        for (UIButton *btn in self->_buttons) btn.alpha = 1;
+        for (UIButton *btn in self->_buttons) btn.alpha = [self restAlpha:btn];
     } completion:nil];
 }
 
 - (void)hide {
+    [_idle invalidate];
     if (self.hidden) return;
     [UIView animateWithDuration:0.16 animations:^{
         self.alpha = 0;
@@ -171,6 +210,8 @@ static int needle(IPDStreamMode m) { return m == IPDStreamLowLatency ? 0 : m == 
 - (void)keyboardTapped { if (self.onKeyboard) self.onKeyboard(); }
 - (void)speedTapped { if (self.onStreamMode) self.onStreamMode(); }
 - (void)statsTapped { if (self.onStats) self.onStats(); }
+- (void)trackpadTapped { if (self.onTrackpad) self.onTrackpad(); }
+- (void)lockTapped { if (self.onLock) self.onLock(); }
 - (void)disconnectTapped { if (self.onDisconnect) self.onDisconnect(); }
 
 @end

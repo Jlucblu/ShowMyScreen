@@ -24,20 +24,13 @@ Open work. What was done, with the measurements behind it: [CHANGELOG.md](CHANGE
 4. **Linux capture latency**: DMA-BUF frames from PipeWire into OpenGL with the cursor drawn there
    (~3 ms less; today the frame is copied through the CPU). Laptops without NVIDIA use VA-API.
 
-5. **A floating panel instead of the panel with the computer list** (sketch: ui-sketches/001-floating-menu, kept
-   out of git). No button on the screen: a three-finger hold (today it opens the menu) unfolds a panel at one
-   of five places — top left, top centre, top right, right centre (the default: least in the way on every
-   computer), bottom centre — so that it covers no system bar on any computer (the menu bar on a Mac, GNOME's
-   top bar, the Windows and KDE taskbars). The place is chosen in the menu. Buttons: the menu (the computer
-   list), keyboard, stream mode (the speedometer with its three needle positions), statistics, disconnect
-   (asks first). A tap outside folds it. Solid dark background: no blur (UIVisualEffectView is heavy on the
-   A6X over a 60 fps picture). Touches on the panel never reach the mouse. Geometry (places, nearest, frame
-   within 12 pt of the edges) in C with tests.
 ## Later
 
 - **Client:** support iOS 9.3.x on iPad 2 and iPad 3 alongside iOS 10 and iOS 11+ in one codebase.
   Plan a universal build (armv7, armv7s, arm64), a simulator build, iPhone support and an adaptive UI
   (safe areas).
+- **Mirroring:** pick which screen to mirror (today the main one, with the menu bar); keep the mode
+  across a restart of the host app (today it starts as the second display again).
 - **Protocol:** client capabilities in HELLO (screen scale, decoder limit, codecs; optional fields), and
   the host fitting the display to them (aspect ratio, size in points, stream size within the decoder's
   limit) on every platform.
@@ -90,6 +83,11 @@ Open work. What was done, with the measurements behind it: [CHANGELOG.md](CHANGE
   a display created right after one was removed (seen 2026-12-12 and 2026-12-15; a 3 s cooldown guards it).
 - macOS: after the Mac's screens slept, capture waits for the virtual display and resumes when they wake
   (to confirm on the device).
+- macOS mirroring: a session that starts in mirroring first makes the virtual display and then removes
+  it, so windows may jump to it for a moment; switching back to the second display makes the display
+  anew and holds the stream for ~2–3 s.
+- Input lock set in the middle of a momentum scroll drops the scroll's end: the next scroll on the Mac
+  may start with a jerk (not seen yet).
 - Full-screen changes can spike latency to 50–60 ms even over USB (large frames).
 - The iOS 10 keyboard covers about half the screen; the split keyboard (hold the hide key) is smaller.
 - `CGVirtualDisplay` is a private macOS API and may break with a future macOS.

@@ -22,6 +22,9 @@ Every message is `u32 BE length (type + payload)` · `u8 type` · payload. All i
 | 0x18 | LOG | UTF-8 line from the client (diagnostics; the host prints it as "iPad: …") |
 | 0x1A | LEAVING | — the user picked another computer; this session is about to end. A host on the cable then leaves the iPad alone until it is plugged in again |
 | 0x1B | STREAM_MODE | u8 mode (0 full sharpness, 1 balance, 2 low latency) — change the stream size in the running session: the host answers STREAM_MODE; no answer within 1.5 s (an older host): the client starts a new session with the mode in HELLO |
+| 0x1C | DISPLAY_MODE | u8 what the iPad shows: 0 the second display, 1 the computer's own screen (mirroring) — the host answers DISPLAY_MODE; the computer's menu switches it too, the last switch wins |
+| 0x1D | POINTER_REL | trackpad: i16 dx · i16 dy (fractions of the screen shown × 32767) · u8 action (0 move, 1 down, 2 up) · u8 button — the host moves its own cursor from where it is (also after the computer's mouse moved it) and presses there; a host that cannot works out positions from the last one. TCP only |
+| 0x1E | INPUT_LOCK | u8 1 = view only from the iPad's side, 0 = lift it — sets only the iPad's own lock (the computer's stays); the host answers INPUT_LOCK. The host starts every session with the iPad's lock off: the client sends it again after connecting |
 | 0x19 | WAKE | — wake the computer's sleeping screens (a touch on the dark iPad) |
 | 0x09 | KEY | u16 USB HID usage (page 7: letters, Enter, Esc, arrows, F-keys…) · u8 modifiers (bit 0 Ctrl, 1 Shift, 2 Alt/Option, 3 Cmd/Win; by position, mapped by the host to its own keys: bit 4 the key next to Ctrl — Win/Super on a PC, ⌥ on a Mac; bit 5 the one after — Alt on a PC, ⌘ on a Mac) — a press (down + up) |
 
@@ -37,6 +40,9 @@ Every message is `u32 BE length (type + payload)` · `u8 type` · payload. All i
 | 0x87 | AUDIO_STATE | u8 audio mode now in effect (reply to AUDIO_MODE, once after HELLO, and when the computer's menu switches it) |
 | 0x8B | INPUT_UDP | — the client's datagrams arrive (see UDP input); sent once per UDP setup · *optional: u8 flags, bit 0 = the host takes 0x24 "shown at" datagrams* |
 | 0x8C | STREAM_MODE | u8 mode · u8 applied — 1: the stream changed size in place (the next frame is a keyframe of the new size with its SPS/PPS; the session, its sound and input go on), 0: not on this host — the client starts a new session |
+| 0x8D | DISPLAY_MODE | u8 what the iPad shows now (0 second display, 1 mirroring) — after HELLO, only from a host that can mirror (the client offers the switch only then), and on every change. Mirroring: the virtual display is removed and the main screen is captured into the same stream, fitted whole with bars; POINTER coordinates stay fractions of the stream and the host maps them past the bars |
+| 0x8E | NOT_ALLOWED | u8 reason (1 = the computer has no Screen Recording permission) — sent instead of a session: the host makes no virtual display and closes the link; the client says what to do on the computer and does not return there on its own for 30 s (over the cable the host dials again once it is allowed) |
+| 0x8F | INPUT_LOCK | u8 flags: bit 0 = locked on the iPad, bit 1 = locked on the computer (its menu's "Block Input from iPad") — after HELLO and on every change. While either is set the host drops pointer moves and presses (from TCP and UDP), scrolls and keys, and releases any button held when the lock began; a release still passes. Lifting the computer's lock lifts the iPad's too; the iPad cannot lift the computer's |
 | 0x8A | SLEEP | u8 1 = the computer's screens are asleep (or the computer is going to sleep), 0 = awake. Sent after HELLO and on every change; the client goes dark and lets the iPad lock itself, and its next touch sends WAKE instead of a click |
 
 ## Secure channel (network connections)

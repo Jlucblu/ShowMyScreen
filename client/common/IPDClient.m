@@ -21,9 +21,9 @@
 #define IPD_PROTOCOL_VERSION 2
 enum {
     C2H_HELLO = 0x01, C2H_FRAME_SHOWN = 0x02, C2H_PONG = 0x03, C2H_KEYFRAME_REQ = 0x04, C2H_POINTER = 0x05, C2H_SCROLL = 0x06, C2H_AUDIO_MODE = 0x07, C2H_KEY_TEXT = 0x08, C2H_KEY = 0x09,
-    C2H_SEC_HELLO = 0x10, C2H_SEC_NONCE = 0x11, C2H_SEC_CONFIRM = 0x12, C2H_IDENTITY = 0x13, C2H_BUSY = 0x14, C2H_UDP = 0x15, C2H_UDP_OFF = 0x16, C2H_NACK = 0x17, C2H_LOG = 0x18, C2H_WAKE = 0x19, C2H_LEAVING = 0x1A, C2H_STREAM_MODE = 0x1B,
+    C2H_SEC_HELLO = 0x10, C2H_SEC_NONCE = 0x11, C2H_SEC_CONFIRM = 0x12, C2H_IDENTITY = 0x13, C2H_BUSY = 0x14, C2H_UDP = 0x15, C2H_UDP_OFF = 0x16, C2H_NACK = 0x17, C2H_LOG = 0x18, C2H_WAKE = 0x19, C2H_LEAVING = 0x1A, C2H_STREAM_MODE = 0x1B, C2H_DISPLAY_MODE = 0x1C, C2H_POINTER_REL = 0x1D, C2H_INPUT_LOCK = 0x1E,
     H2C_CONFIG = 0x81, H2C_FRAME = 0x82, H2C_PING = 0x83, H2C_STATS = 0x84, H2C_AUDIO_CONFIG = 0x85, H2C_AUDIO = 0x86, H2C_AUDIO_STATE = 0x87,
-    H2C_SEC_HELLO = 0x90, H2C_SEC_NONCE = 0x91, H2C_SEC_CONFIRM = 0x92, H2C_IDENTITY = 0x93, H2C_BUSY = 0x88, H2C_UDP_READY = 0x89, H2C_SLEEP = 0x8A, H2C_INPUT_UDP = 0x8B, H2C_STREAM_MODE = 0x8C,
+    H2C_SEC_HELLO = 0x90, H2C_SEC_NONCE = 0x91, H2C_SEC_CONFIRM = 0x92, H2C_IDENTITY = 0x93, H2C_BUSY = 0x88, H2C_UDP_READY = 0x89, H2C_SLEEP = 0x8A, H2C_INPUT_UDP = 0x8B, H2C_STREAM_MODE = 0x8C, H2C_DISPLAY_MODE = 0x8D, H2C_NOT_ALLOWED = 0x8E, H2C_INPUT_LOCK = 0x8F,
 };
 
 static double nowSec(void) { return CACurrentMediaTime(); }
@@ -272,6 +272,7 @@ static uint16_t socketPort(const struct sockaddr_storage *addr) {
 static uint32_t clientMs(void) { return (uint32_t)(uint64_t)(nowSec() * 1000.0); } // send time, for the host's meter
 
 - (void)sendPointer:(IPDPointerAction)action button:(IPDMouseButton)button x:(float)x y:(float)y {
+    if (self.inputLocked && action != IPDPointerUp) return;
     uint16_t ux = (uint16_t)(fminf(fmaxf(x, 0), 1) * 65535.0f), uy = (uint16_t)(fminf(fmaxf(y, 0), 1) * 65535.0f);
     uint32_t ms = clientMs();
     uint8_t body[IPD_INPUT_BODY_MAX];
@@ -308,9 +309,37 @@ static uint32_t clientMs(void) { return (uint32_t)(uint64_t)(nowSec() * 1000.0);
     [self sendUp:body length:bn];
 }
 
+- (void)sendPointerRel:(IPDPointerAction)action button:(IPDMouseButton)button dx:(float)dx dy:(float)dy {
+    if (self.inputLocked && action != IPDPointerUp) return;
+    static float remX, remY; // the parts too small to send, for the next move
+    remX += dx;
+    remY += dy;
+    int16_t ix = (int16_t)lrintf(fminf(fmaxf(remX, -1), 1) * 32767.0f);
+    int16_t iy = (int16_t)lrintf(fminf(fmaxf(remY, -1), 1) * 32767.0f);
+    if (action == IPDPointerMove && !ix && !iy) return;
+    remX -= ix / 32767.0f;
+    remY -= iy / 32767.0f;
+    uint8_t p[6];
+    wr16(p, (uint16_t)ix);
+    wr16(p + 2, (uint16_t)iy);
+    p[4] = action;
+    p[5] = button;
+    [self send:C2H_POINTER_REL payload:p length:6];
+}
+
+- (void)sendDisplayMode:(uint8_t)mode {
+    [self send:C2H_DISPLAY_MODE payload:&mode length:1];
+}
+
+- (void)sendInputLock:(BOOL)on {
+    uint8_t v = on ? 1 : 0;
+    [self send:C2H_INPUT_LOCK payload:&v length:1];
+}
+
 - (void)sendScrollX:(float)dx y:(float)dy { [self sendScrollX:dx y:dy phase:0]; }
 
 - (void)sendScrollX:(float)dx y:(float)dy phase:(uint8_t)phase {
+    if (self.inputLocked) return;
     int16_t ix = (int16_t)lrintf(fminf(fmaxf(dx, -1), 1) * 32767.0f);
     int16_t iy = (int16_t)lrintf(fminf(fmaxf(dy, -1), 1) * 32767.0f);
     BOOL edge = phase == 1 || phase == 3 || phase == 4 || phase == 6; // begins and ends go even without an offset
@@ -323,6 +352,7 @@ static uint32_t clientMs(void) { return (uint32_t)(uint64_t)(nowSec() * 1000.0);
 }
 
 - (void)sendKeyText:(NSString *)text {
+    if (self.inputLocked) return;
     // in pieces that fit a message, never splitting a character
     __block NSMutableData *piece = [NSMutableData data];
     [text enumerateSubstringsInRange:NSMakeRange(0, text.length) options:NSStringEnumerationByComposedCharacterSequences
@@ -338,6 +368,7 @@ static uint32_t clientMs(void) { return (uint32_t)(uint64_t)(nowSec() * 1000.0);
 }
 
 - (void)sendKey:(uint16_t)hid modifiers:(uint8_t)mods {
+    if (self.inputLocked) return;
     uint8_t p[3];
     wr16(p, hid);
     p[2] = mods;
@@ -930,6 +961,15 @@ static BOOL isLoopbackPeer(int fd) {
             [self failed:NSLocalizedString(@"The computer is busy with another device.", nil)];
             break;
         }
+        if (type == H2C_NOT_ALLOWED) {
+            // the computer has no Screen Recording permission: retrying changes nothing until it is granted
+            [self logLater:@"session ended: the computer may not record its screen (Screen Recording permission)"];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if ([self.delegate respondsToSelector:@selector(ipdClientHostNotAllowed)]) [self.delegate ipdClientHostNotAllowed];
+            });
+            [self failed:NSLocalizedString(@"The computer does not allow screen recording. On the computer: System Settings → Privacy & Security → Screen Recording → turn on ShowMyScreen Host, then reopen it.", nil)];
+            break;
+        }
         @autoreleasepool {
             switch (type) {
                 case H2C_CONFIG:
@@ -967,6 +1007,22 @@ static BOOL isLoopbackPeer(int fd) {
                         uint8_t mode = pl[0];
                         dispatch_async(dispatch_get_main_queue(), ^{
                             if ([self.delegate respondsToSelector:@selector(ipdClientAudioMode:)]) [self.delegate ipdClientAudioMode:mode];
+                        });
+                    }
+                    break;
+                case H2C_INPUT_LOCK:
+                    if (plen >= 1) {
+                        uint8_t flags = pl[0];
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if ([self.delegate respondsToSelector:@selector(ipdClientInputLock:)]) [self.delegate ipdClientInputLock:flags];
+                        });
+                    }
+                    break;
+                case H2C_DISPLAY_MODE:
+                    if (plen >= 1) {
+                        uint8_t mode = pl[0];
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if ([self.delegate respondsToSelector:@selector(ipdClientDisplayMode:)]) [self.delegate ipdClientDisplayMode:mode];
                         });
                     }
                     break;

@@ -25,6 +25,10 @@ extern int ipd_rust_is_paired(const char *id);
 extern void ipd_rust_my_id(char *buf, size_t len);
 extern uint8_t ipd_rust_audio_mode(void);
 extern void ipd_rust_set_audio_mode(uint8_t mode);
+extern uint8_t ipd_rust_display_mode(void);
+extern void ipd_rust_set_display_mode(uint8_t mode);
+extern uint8_t ipd_rust_input_lock(void);
+extern void ipd_rust_set_view_only(uint8_t on);
 
 /// Sends stdout and stderr to the log file (the host's messages go to stderr); keeps one old file.
 // Sends stdout and stderr to `path` (appending); `shown` is what "Show Log" opens. Called at start and at
@@ -40,6 +44,11 @@ int ipd_mac_redirect_log(const char *path, const char *shown) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ setvbuf(stderr, NULL, _IOLBF, 0); setvbuf(stdout, NULL, _IOLBF, 0); });
     return 0;
+}
+
+/// 1 when this process may capture the screen (Screen Recording granted).
+int ipd_mac_capture_allowed(void) {
+    return CGPreflightScreenCaptureAccess() ? 1 : 0;
 }
 
 /// Asks macOS for Screen Recording and Accessibility up front, so the prompts appear when the app
@@ -62,6 +71,8 @@ void ipd_mac_request_permissions(void) {
 @property(strong) NSMenuItem *permissions;
 @property(strong) NSMenuItem *showOn;
 @property(strong) NSMenuItem *soundIpad, *soundComputer;
+@property(strong) NSMenuItem *screenSecond, *screenMirror;
+@property(strong) NSMenuItem *viewOnly;
 @property(strong) NSNetServiceBrowser *browser;
 @property(strong) NSMutableArray<NSNetService *> *ipads; // iPads announcing _ipad-display._tcp
 @property(strong) NSMutableDictionary<NSString *, NSData *> *txt; // latest TXT record per iPad name
@@ -96,6 +107,15 @@ static IPDMenu *gMenu;
     self.soundIpad.target = self;
     self.soundComputer = [m addItemWithTitle:T(@"Sound on This Computer", @"Звук на компьютере") action:@selector(soundToComputer) keyEquivalent:@""];
     self.soundComputer.target = self;
+    [m addItem:NSMenuItem.separatorItem];
+    // what the iPad shows (the iPad has the same switch; the last switch wins); kept for the next session too
+    self.screenSecond = [m addItemWithTitle:T(@"iPad as Second Display", @"iPad как второй монитор") action:@selector(screenToSecond) keyEquivalent:@""];
+    self.screenSecond.target = self;
+    self.screenMirror = [m addItemWithTitle:T(@"Mirror This Screen", @"Дублировать этот экран") action:@selector(screenToMirror) keyEquivalent:@""];
+    self.screenMirror.target = self;
+    // input from the iPad off (view only); the iPad cannot lift this lock, while this item lifts the iPad's own as well
+    self.viewOnly = [m addItemWithTitle:T(@"Block Input from iPad", @"Блокировать ввод с iPad") action:@selector(toggleViewOnly) keyEquivalent:@""];
+    self.viewOnly.target = self;
     [m addItem:NSMenuItem.separatorItem];
     NSMenuItem *log = [m addItemWithTitle:T(@"Open Log", @"Открыть журнал") action:@selector(openLog) keyEquivalent:@""];
     log.target = self;
@@ -226,6 +246,11 @@ static NSString *ipv4(NSNetService *s) {
     BOOL ipad = ipd_rust_audio_mode() == 1;
     self.soundIpad.state = ipad ? NSControlStateValueOn : NSControlStateValueOff;
     self.soundComputer.state = ipad ? NSControlStateValueOff : NSControlStateValueOn;
+    BOOL mirror = ipd_rust_display_mode() == 1;
+    self.screenSecond.state = mirror ? NSControlStateValueOff : NSControlStateValueOn;
+    self.screenMirror.state = mirror ? NSControlStateValueOn : NSControlStateValueOff;
+    uint8_t lock = ipd_rust_input_lock(); // a dash: locked on the iPad only
+    self.viewOnly.state = lock & 2 ? NSControlStateValueOn : lock & 1 ? NSControlStateValueMixed : NSControlStateValueOff;
     if (@available(macOS 13.0, *)) {
         self.login.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     } else {
@@ -235,6 +260,9 @@ static NSString *ipv4(NSNetService *s) {
 
 - (void)soundToIpad { ipd_rust_set_audio_mode(1); }
 - (void)soundToComputer { ipd_rust_set_audio_mode(0); }
+- (void)screenToSecond { ipd_rust_set_display_mode(0); }
+- (void)screenToMirror { ipd_rust_set_display_mode(1); }
+- (void)toggleViewOnly { ipd_rust_set_view_only(ipd_rust_input_lock() ? 0 : 1); }
 
 - (void)openPermissions {
     NSString *pane = !CGPreflightScreenCaptureAccess() ? @"Privacy_ScreenCapture" : @"Privacy_Accessibility";

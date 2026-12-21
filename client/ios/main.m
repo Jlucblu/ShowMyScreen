@@ -14,6 +14,8 @@
 static NSString *const kStatsHiddenKey = @"statsHidden";
 static NSString *const kLowLatencyKey = @"lowLatency"; // before the stream modes: YES = low latency
 static NSString *const kStreamModeKey = @"streamMode";   // IPDStreamMode
+static NSString *const kTrackpadKey = @"trackpad";       // BOOL: one finger moves the cursor as on a trackpad
+static NSString *const kPointerSpeedKey = @"pointerSpeed"; // float: 0 slow, 1 fast
 static NSString *const kSleepMinutesKey = @"sleepMinutes"; // the disconnect timer, 0 = off
 static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the last Wi-Fi computer
 static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's side: -1 nearest edge, 0…3 top, right, bottom, left
@@ -37,6 +39,7 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     BOOL _autoPending;      // an automatic connection is scheduled
     NSTimer *_retry;
     NSDate *_lastAutoAttempt;
+    NSDate *_autoHoldUntil; // the computer refused (no Screen Recording permission): no automatic return until then
     UILabel *_stats;
     NSString *_statsText;   // the host's last statistics line
     BOOL _statsHidden;      // the user turned the overlay off (remembered)
@@ -47,6 +50,9 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
                             // session ends first and the computer dials back ~0.5 s later)
     uint8_t _audioMode;
     BOOL _audioModeKnown;
+    BOOL _lockAwait; // our lock was sent and the host has not reported it yet: its older reports do not count
+    BOOL _lockMine, _lockHost; // view only: set here (kept for the app's life) / on the computer (the iPad cannot lift it)
+    int _displayMode; // what the iPad shows: -1 unknown (no session, or the host cannot switch), 0 second display, 1 mirroring
     UIControl *_sleepView;  // covers everything while the computer's screens sleep
     BOOL _dark;
     NSDate *_lastAutoConnect; // when an automatic return last went out (timer and Bonjour both start one)
@@ -127,6 +133,9 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     _mouse.onThreeFingerHold = ^(CGPoint where) { [weakSelf threeFingerHold:where]; };
     _mouse.onThreeFingerSwipe = ^(int dx, int dy) { [weakSelf threeFingerSwipe:dx dy:dy]; };
     _mouse.onPinch = ^(int phase, CGPoint c, CGFloat spread) { [weakSelf pinch:phase at:c spread:spread]; };
+    _mouse.trackpad = [ud boolForKey:kTrackpadKey];
+    _mouse.pointerSpeed = [ud objectForKey:kPointerSpeedKey] ? [ud floatForKey:kPointerSpeedKey] : 0.5f;
+    _displayMode = -1;
 
     _picker = [[IPDHostPicker alloc] initWithFrame:CGRectMake(0, 0, 560, 440)];
     _picker.autoConnectName = [NSUserDefaults.standardUserDefaults stringForKey:kLastHostKey];
@@ -144,6 +153,15 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     _panelSide = [pd objectForKey:kPanelSideKey] ? (int)[pd integerForKey:kPanelSideKey] : IPD_SIDE_NEAREST;
     _picker.panelSide = _panelSide;
     _picker.onPanelSide = ^(int side) { [weakSelf setPanelSide:side]; };
+    _picker.pointerSpeed = _mouse.pointerSpeed;
+    _picker.onPointerSpeed = ^(float speed) {
+        IPDViewController *s = weakSelf;
+        if (!s) return;
+        s->_mouse.pointerSpeed = speed;
+        [ud setFloat:speed forKey:kPointerSpeedKey];
+    };
+    _picker.displayMode = -1;
+    _picker.onDisplayMode = ^(int mode) { IPDViewController *s = weakSelf; [s->_client sendDisplayMode:(uint8_t)mode]; };
     _keyboard = [[IPDKeyboard alloc] initWithClient:_client];
     [self.view addSubview:_keyboard];
     [self.view addSubview:_picker];
@@ -179,6 +197,9 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     _panel.onStreamMode = ^{ [weakSelf panelNextStreamMode]; };
     _panel.onStats = ^{ IPDViewController *s = weakSelf; [s setStatsShown:s->_statsHidden]; };
     _panel.onDisconnect = ^{ [weakSelf panelDisconnect]; };
+    _panel.trackpad = _mouse.trackpad;
+    _panel.onTrackpad = ^{ IPDViewController *s = weakSelf; [s setTrackpad:!s->_mouse.trackpad]; };
+    _panel.onLock = ^{ [weakSelf panelLock]; };
     [self.view addSubview:_panel];
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(keyboardFrameWillChange:) name:UIKeyboardWillChangeFrameNotification object:nil];
@@ -289,6 +310,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
 }
 
 - (void)showKeyboard {
+    if (_client.inputLocked) return;
     _picker.hidden = YES;
     [_keyboard show];
 }
@@ -316,9 +338,64 @@ static const NSTimeInterval kBackgroundGrace = 30;
 
 - (void)panelNextStreamMode {
     IPDStreamMode m = _client.streamMode;
-    IPDStreamMode next = m == IPDStreamLowLatency ? IPDStreamBalanced : m == IPDStreamBalanced ? IPDStreamQuality : IPDStreamLowLatency;
+    // the needle steps right: sharpness → balance → low latency, then back to sharpness
+    IPDStreamMode next = m == IPDStreamQuality ? IPDStreamBalanced : m == IPDStreamBalanced ? IPDStreamLowLatency : IPDStreamQuality;
     _picker.streamMode = next; // the menu's speedometer too
     [self setStreamMode:next];
+}
+
+- (void)setTrackpad:(BOOL)on {
+    _mouse.trackpad = on;
+    _panel.trackpad = on;
+    [NSUserDefaults.standardUserDefaults setBool:on forKey:kTrackpadKey];
+    [self showToast:on ? NSLocalizedString(@"Trackpad", nil) : NSLocalizedString(@"Direct touch", nil)];
+}
+
+#pragma mark - view only
+
+// The panel's padlock: locks or lifts the iPad's own lock; the computer's lock cannot be lifted here.
+- (void)panelLock {
+    if (_lockHost) {
+        [self showToast:NSLocalizedString(@"Locked on the computer", nil)];
+        return;
+    }
+    _lockMine = !_lockMine;
+    [self sendLock];
+    [self applyLock];
+    [self showToast:_lockMine ? NSLocalizedString(@"Input blocked", nil) : NSLocalizedString(@"Input on", nil)];
+}
+
+- (void)sendLock {
+    [_client sendInputLock:_lockMine];
+    _lockAwait = YES;
+}
+
+- (void)applyLock {
+    BOOL locked = _lockMine || _lockHost;
+    _client.inputLocked = locked;
+    _panel.locked = locked;
+    if (locked && _keyboard.shown) [_keyboard hide];
+}
+
+- (void)ipdClientInputLock:(uint8_t)flags {
+    BOOL host = (flags & 2) != 0;
+    if (host != _lockHost)
+        [self showToast:host ? NSLocalizedString(@"Locked on the computer", nil) : NSLocalizedString(@"Unlocked on the computer", nil)];
+    _lockHost = host;
+    BOOL mine = (flags & 1) != 0;
+    // a report the host sent before it read our lock (the session's first one, a toggle in flight) would
+    // flip the padlock back for a moment; once it reports ours, later reports count again — then a 0 here
+    // means the computer lifted ours with its own
+    if (_lockAwait && mine == _lockMine) _lockAwait = NO;
+    if (!_lockAwait) _lockMine = mine;
+    [self applyLock];
+}
+
+- (void)ipdClientDisplayMode:(uint8_t)mode {
+    BOOL show = _displayMode >= 0 && mode != _displayMode; // not on connect, only when it changes
+    _displayMode = mode;
+    _picker.displayMode = mode;
+    if (show) [self showToast:mode == 1 ? NSLocalizedString(@"Screen: mirroring", nil) : NSLocalizedString(@"Screen: second display", nil)];
 }
 
 - (void)panelDisconnect {
@@ -363,6 +440,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     NSString *last = [NSUserDefaults.standardUserDefaults stringForKey:kLastHostKey];
     if (_client.connected || _userDisconnected || _autoPending || !last || self.userPickPending) return;
     if (_lastAutoAttempt && -_lastAutoAttempt.timeIntervalSinceNow < 6) return; // one attempt at a time (setup takes seconds)
+    if (_autoHoldUntil.timeIntervalSinceNow > 0) return; // the computer said it cannot show its screen yet
     _lastAutoAttempt = [NSDate date];
     _picker.autoConnectName = last;
     [_picker autoConnectIfVisible];
@@ -372,8 +450,11 @@ static const NSTimeInterval kBackgroundGrace = 30;
     // remember the computer whichever way we reached it: the cable's computer is the one to return to
     [NSUserDefaults.standardUserDefaults setObject:host forKey:kLastHostKey];
     _picker.connectedName = host;
+    _autoHoldUntil = nil;
     _userDisconnected = NO;
     _userConnecting = NO;
+    _lockAwait = NO;
+    if (_lockMine) [self sendLock]; // the host starts each session open
     [self updateAdvert];
 }
 
@@ -429,6 +510,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     if (!byUser) {
         // automatic return to the last computer: give the cable a moment to reconnect first
         if (_autoPending) return;
+        if (_autoHoldUntil.timeIntervalSinceNow > 0) return; // that computer cannot show its screen yet (Bonjour finds it again and again)
         _autoPending = YES;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             self->_autoPending = NO;
@@ -459,6 +541,12 @@ static const NSTimeInterval kBackgroundGrace = 30;
     [self updateAdvert];
     _picker.autoConnectName = nil;
     [_client disconnect];
+}
+
+- (void)ipdClientHostNotAllowed {
+    // the user has to act on the computer first; then try again now and then (a cable session comes
+    // back by itself: the computer dials once it is allowed)
+    _autoHoldUntil = [NSDate dateWithTimeIntervalSinceNow:30];
 }
 
 - (void)ipdClientConnectFailed:(NSString *)reason {
@@ -575,7 +663,10 @@ static const NSTimeInterval kBackgroundGrace = 30;
     _toast.text = text;
     CGSize s = [_toast sizeThatFits:CGSizeMake(600, 60)];
     CGSize b = self.view.bounds.size;
-    _toast.frame = CGRectMake((b.width - s.width - 40) / 2, b.height - s.height - 80, s.width + 40, s.height + 20);
+    CGRect f = CGRectMake((b.width - s.width - 40) / 2, b.height - s.height - 80, s.width + 40, s.height + 20);
+    // the panel at the bottom: above it, not over its buttons
+    if (_panel.shown && CGRectIntersectsRect(f, CGRectInset(_panel.frame, -12, -12))) f.origin.y = CGRectGetMinY(_panel.frame) - f.size.height - 16;
+    _toast.frame = f;
     [self.view bringSubviewToFront:_toast];
     [_toast.layer removeAllAnimations];
     _toast.alpha = 1;
@@ -625,6 +716,10 @@ static const NSTimeInterval kBackgroundGrace = 30;
     }
     if (_picker.connected) _sessionEndedAt = [NSDate date];
     _picker.connected = NO;
+    _displayMode = -1; // the next computer says whether it can switch
+    _picker.displayMode = -1;
+    _lockHost = NO; // the next computer says whether it holds a lock
+    [self applyLock];
     [_panel hide];
     _picker.connectedName = nil;
     [self armSleepTimer]; // no session: off, and the countdown alert goes away

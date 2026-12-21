@@ -23,6 +23,8 @@ pub const KIND_PROBE: u8 = 0x25;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Cmd {
     Pointer(PointerAction, MouseButton, f64, f64),
+    /// trackpad (POINTER_REL): a move by dx, dy (fractions of the screen shown) or a press where the cursor is
+    Rel(PointerAction, MouseButton, f64, f64),
 }
 
 #[derive(Default)]
@@ -124,6 +126,12 @@ impl PointerPath {
     }
 
     /// A POINTER over TCP: queued unless its UDP copy came first. False: already applied.
+    /// A POINTER_REL (trackpad, TCP only): queued in order with everything else.
+    pub fn rel(&self, action: PointerAction, button: MouseButton, dx: f64, dy: f64) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = g.1.send(Cmd::Rel(action, button, dx, dy));
+    }
+
     pub fn tcp(&self, action: PointerAction, button: MouseButton, x: f64, y: f64, number: Option<u16>) -> bool {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (merge, tx, _) = &mut *g;
@@ -142,6 +150,13 @@ pub struct Held {
     /// 1 << button: Left 0, Right 1, Middle 2
     buttons: u8,
     at: (f64, f64),
+    /// the platform moves its cursor by itself (Stream::relative_pointer); otherwise trackpad moves are
+    /// turned into positions from `at`
+    relative: bool,
+    /// the last command was a trackpad one: release where the cursor is, without moving it
+    last_rel: bool,
+    /// view only (session::INPUT_LOCK): moves and presses are dropped
+    locked: bool,
 }
 
 const BUTTONS: [MouseButton; 3] = [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
@@ -151,10 +166,31 @@ fn bit(b: MouseButton) -> u8 {
 }
 
 impl Held {
+    pub fn relative() -> Self {
+        Held { relative: true, ..Default::default() }
+    }
+
     /// Passes a command on to `post`; a release of a button that is not held is dropped.
     pub fn pass(&mut self, c: Cmd, mut post: impl FnMut(Cmd)) {
-        let Cmd::Pointer(action, button, x, y) = c;
-        self.at = (x, y);
+        let (action, button, c) = match c {
+            Cmd::Pointer(a, b, x, y) => {
+                self.at = (x, y);
+                self.last_rel = false;
+                (a, b, c)
+            }
+            Cmd::Rel(a, b, ..) if self.relative => {
+                self.last_rel = true;
+                (a, b, c)
+            }
+            Cmd::Rel(a, b, dx, dy) => {
+                self.at = ((self.at.0 + dx).clamp(0.0, 1.0), (self.at.1 + dy).clamp(0.0, 1.0));
+                self.last_rel = false;
+                (a, b, Cmd::Pointer(a, b, self.at.0, self.at.1))
+            }
+        };
+        if self.locked && action != PointerAction::Up {
+            return;
+        }
         match action {
             PointerAction::Down => self.buttons |= bit(button),
             PointerAction::Up if self.buttons & bit(button) == 0 => return,
@@ -164,11 +200,23 @@ impl Held {
         post(c);
     }
 
+    /// View only on or off; turning it on releases what is held (a drag must not stay pressed).
+    pub fn set_locked(&mut self, on: bool, post: impl FnMut(Cmd)) {
+        if on && !self.locked {
+            self.release_all(post);
+        }
+        self.locked = on;
+    }
+
     /// Releases every button still held, where the pointer is.
     pub fn release_all(&mut self, mut post: impl FnMut(Cmd)) {
         for b in BUTTONS {
             if self.buttons & bit(b) != 0 {
-                post(Cmd::Pointer(PointerAction::Up, b, self.at.0, self.at.1));
+                post(if self.last_rel {
+                    Cmd::Rel(PointerAction::Up, b, 0.0, 0.0)
+                } else {
+                    Cmd::Pointer(PointerAction::Up, b, self.at.0, self.at.1)
+                });
             }
         }
         self.buttons = 0;
@@ -179,10 +227,15 @@ impl Held {
 /// the buttons it left held down.
 pub fn post(rx: Receiver<Cmd>, stream: &dyn crate::platform::Stream, alive: &std::sync::atomic::AtomicBool) {
     use std::sync::mpsc::RecvTimeoutError;
-    let mut held = Held::default();
-    let to_system = |Cmd::Pointer(a, b, x, y): Cmd| stream.pointer(a, b, x, y);
+    let mut held = if stream.relative_pointer() { Held::relative() } else { Held::default() };
+    let to_system = |c: Cmd| match c {
+        Cmd::Pointer(a, b, x, y) => stream.pointer(a, b, x, y),
+        Cmd::Rel(a, b, dx, dy) => stream.pointer_rel(a, b, dx, dy),
+    };
     while alive.load(std::sync::atomic::Ordering::SeqCst) {
-        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+        let got = rx.recv_timeout(std::time::Duration::from_millis(100));
+        held.set_locked(crate::session::INPUT_LOCK.locked(), to_system);
+        match got {
             Ok(c) => held.pass(c, to_system),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -286,6 +339,51 @@ mod tests {
         let mut again = Vec::new();
         h.release_all(|c| again.push(c));
         assert!(again.is_empty());
+    }
+
+    #[test]
+    fn without_a_relative_pointer_the_trackpad_moves_from_the_last_place() {
+        let mut h = Held::default(); // the platform takes only absolute positions
+        let out = feed(
+            &mut h,
+            &[Cmd::Pointer(Move, Left, 0.5, 0.5), Cmd::Rel(Move, Left, 0.1, -0.2), Cmd::Rel(Down, Left, 0.0, 0.0), Cmd::Rel(Move, Left, 0.6, 0.0)],
+        );
+        let near = |c: Cmd, a: PointerAction, x: f64, y: f64| match c {
+            Cmd::Pointer(ca, Left, cx, cy) => ca == a && (cx - x).abs() < 1e-9 && (cy - y).abs() < 1e-9,
+            _ => false,
+        };
+        assert!(near(out[1], Move, 0.6, 0.3));
+        assert!(near(out[2], Down, 0.6, 0.3), "a tap clicks where the cursor is");
+        assert!(near(out[3], Move, 1.0, 0.3), "the cursor stays on the screen");
+        let mut end = Vec::new();
+        h.release_all(|c| end.push(c));
+        assert!(near(end[0], Up, 1.0, 0.3));
+    }
+
+    #[test]
+    fn a_relative_pointer_gets_the_moves_and_the_last_release() {
+        let mut h = Held::relative();
+        let out = feed(&mut h, &[Cmd::Rel(Down, Left, 0.0, 0.0), Cmd::Rel(Move, Left, 0.1, 0.1)]);
+        assert_eq!(out, vec![Cmd::Rel(Down, Left, 0.0, 0.0), Cmd::Rel(Move, Left, 0.1, 0.1)]);
+        let mut end = Vec::new();
+        h.release_all(|c| end.push(c));
+        assert_eq!(end, vec![Cmd::Rel(Up, Left, 0.0, 0.0)], "released where the cursor is, not moved");
+        assert!(feed(&mut h, &[Cmd::Rel(Up, Left, 0.0, 0.0)]).is_empty());
+    }
+
+    #[test]
+    fn view_only_releases_what_is_held_and_drops_the_rest() {
+        let mut h = Held::default();
+        assert_eq!(feed(&mut h, &[Cmd::Pointer(Down, Left, 0.2, 0.2)]).len(), 1);
+        let mut end = Vec::new();
+        h.set_locked(true, |c| end.push(c));
+        assert_eq!(end, vec![Cmd::Pointer(Up, Left, 0.2, 0.2)], "a drag does not stay held under the lock");
+        let none = feed(&mut h, &[Cmd::Pointer(Move, Left, 0.5, 0.5), Cmd::Pointer(Down, Right, 0.5, 0.5), Cmd::Rel(Move, Left, 0.1, 0.0)]);
+        assert!(none.is_empty());
+        h.set_locked(true, |c| end.push(c)); // still locked: nothing more to release
+        assert_eq!(end.len(), 1);
+        h.set_locked(false, |c| end.push(c));
+        assert_eq!(feed(&mut h, &[Cmd::Pointer(Move, Left, 0.6, 0.6)]).len(), 1);
     }
 
     #[test]

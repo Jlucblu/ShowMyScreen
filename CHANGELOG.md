@@ -3,6 +3,55 @@
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
 ### 2026-12-21
+- **Input lock, "view only", from either side (host and client).** A padlock in the floating panel locks
+  input from the iPad; on the computer, "Block Input from iPad" / "Блокировать ввод с iPad" in the host's
+  menu (a check mark: locked here; a dash: locked on the iPad only). INPUT_LOCK (c2h 0x1E, h2c 0x8F) carries
+  two flags; while either is set the host drops pointer moves and presses (TCP and UDP alike), scrolls and
+  keys, and releases a button held when the lock began. The iPad sets and lifts only its own lock and
+  cannot lift the computer's ("Locked on the computer"); lifting the computer's lifts both. The iPad's
+  lock is cleared when its session begins and ends, but only by the latest session (a cable session takes
+  over from Wi-Fi before the Wi-Fi one has ended), and the iPad sends it again on every connect; until
+  the host reports it, older reports do not flip the padlock back (tested on the host). Locked, the
+  keyboard closes and the keyboard and trackpad buttons dim; the panel and pinch zoom still work.
+  Checked on the device (iPad and Mac locks, switching links).
+- **Mirroring the computer's screen (macOS host, client).** The iPad shows either the second display or
+  the Mac's main screen, switched in the host's menu ("iPad as Second Display" / "Mirror This Screen") or
+  in the iPad's menu ("Screen", only from a host that can switch); the last switch wins, without a new
+  session (DISPLAY_MODE, c2h 0x1C / h2c 0x8D). Mirroring removes the virtual display and captures the main
+  screen into the same stream, fitted whole with bars; touches are mapped past the bars (letterbox,
+  tested). Checked on the device.
+- **Trackpad mode (host and client).** A panel button switches one finger from direct touch to a
+  trackpad: the real cursor moves from where it is (POINTER_REL, c2h 0x1D, TCP), taps, double taps and
+  two-finger taps click there, hold and move drags, two fingers scroll there. A host that cannot move its
+  cursor itself works positions out from the last one (tested). Remembered on the iPad.
+- **Floating panel (client).** A three-finger hold opens a dark capsule of buttons at the chosen side or
+  the edge nearest the fingers (ui-sketches 002, 004): menu, keyboard, trackpad, stream mode, statistics,
+  padlock, disconnect; a tap outside closes it, and it fades away by itself after 6 s without a touch.
+  A press shows a light circle; stateful buttons show their state by colour (blue on, the padlock amber
+  `#e6930f`) and the statistics also by shape (the tallest bar in the middle). The stream mode's
+  speedometer reads as speed: full sharpness on the left, balance on top, low latency on the right, with a
+  comet's-tail trail behind the needle that grows to the right; the buttons step it right. A toast that
+  would cover the panel at the bottom goes above it. Geometry in C with tests (IPDPanel.c).
+- **Host app signing (macOS).** make-app.sh without SIGN_ID signs with the project certificate when the
+  keychain has it (an ad hoc build lost Screen Recording on every rebuild) and keeps one copy of the app.
+- **Trackpad: a smooth acceleration curve and a pointer speed slider (client).** One finger moves the
+  cursor with a gain that grows smoothly with the finger's speed, like a Mac's: exact when slow (1:1 at
+  the middle setting), about 1.9× at 700 pt/s, up to 2.8×, no step between (ipd_pointer_gain; the speed
+  is smoothed over ~80 ms and starts from rest at every touch; tested). Before, the scroll's ramp up to 3×
+  overshot, 1:1 was slow over long ways and a fixed 1.5× sped up too soon. "Pointer speed" in the menu
+  (after "Panel position", remembered) moves both ends: at rest 0.6–1.4×, the cap 1.6–4×.
+- **Trackpad across all screens (macOS host).** The cursor goes on from where it is over every screen,
+  as with the Mac's own trackpad: across to a screen it touches, along an edge with nothing beyond
+  (platform::move_across, tested); before, it was held on the iPad's screen and one elsewhere jumped to
+  its centre.
+- **No reconnect storm without Screen Recording (host and client).** A host without the permission made
+  the virtual display for every attempt and only then failed to capture, and the cable dialled again
+  at once: the computer's screens rearranged every ~4 s until the iPad was locked by hand. Now the host
+  checks first, makes no display and tells the iPad why (NOT_ALLOWED, 0x8E); over the cable it waits for
+  the permission, then dials by itself. Any cable session that ends within 10 s is retried after 1, 2, 4…
+  up to 30 s (retry.rs, tested). The iPad says what to allow on the computer and does not return there
+  on its own for 30 s. `IPD_TEST_NO_CAPTURE=1` pretends the permission is missing. Checked on the device
+  (cable: one attempt, then waiting; Wi-Fi: refused without a display).
 - **Scrolling and pinch to zoom (client; the scroll phases also on the macOS host).** Two-finger scrolling
   goes out as a trackpad's (SCROLL carries the gesture's phase and the momentum after it; the macOS host
   posts continuous scroll events): Terminal no longer jumps many lines. Fast moves speed up as on a

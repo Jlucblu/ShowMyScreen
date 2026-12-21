@@ -24,7 +24,7 @@ int main(void) {
             ipd_icon_battery(c, sizes[s][0], sizes[s][1], white, i / 100.0, false);
             ipd_icon_battery(c, sizes[s][0], sizes[s][1], white, i / 100.0, true);
         }
-    for (CGFloat s = 4; s <= 60; s += 1) { ipd_icon_stats(c, s, white); ipd_icon_keyboard(c, s, white); for (int p = -1; p <= 3; p++) ipd_icon_speed(c, s, white, p); ipd_icon_timer(c, s, white); ipd_icon_gear(c, s, white); ipd_icon_power(c, s, white); }
+    for (CGFloat s = 4; s <= 60; s += 1) { ipd_icon_stats(c, s, white); ipd_icon_stats_on(c, s, white); ipd_icon_keyboard(c, s, white); for (int p = -1; p <= 3; p++) ipd_icon_speed(c, s, white, p); ipd_icon_timer(c, s, white); ipd_icon_gear(c, s, white); ipd_icon_power(c, s, white); ipd_icon_trackpad(c, s, white); ipd_icon_lock(c, s, white, false); ipd_icon_lock(c, s, white, true); }
     printf(bad ? "icons: %d FAILED\n" : "icons: all drawn\n", bad);
     CGColorRelease(white);
     CGContextRelease(c);

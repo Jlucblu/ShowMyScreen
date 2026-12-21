@@ -43,6 +43,7 @@
 "Continue" = "Continue";
 "Disconnect now" = "Disconnect";
 "Panel position" = "Panel position";
+"Pointer speed" = "Pointer speed";
 "The panel opens with a three-finger hold." = "The panel opens with a three-finger hold.";
 "Nearest edge" = "Nearest edge";
 "Top" = "Top";
@@ -50,3 +51,15 @@
 "Bottom" = "Bottom";
 "Left" = "Left";
 "Disconnect from the computer?" = "Disconnect from the computer?";
+"Screen" = "Screen";
+"Mirroring" = "Mirroring";
+"Second display" = "Second display";
+"Screen: mirroring" = "Screen: mirroring";
+"Screen: second display" = "Screen: second display";
+"Trackpad" = "Trackpad";
+"Direct touch" = "Direct touch";
+"Input blocked" = "Input blocked";
+"Input on" = "Input on";
+"Locked on the computer" = "Locked on the computer";
+"Unlocked on the computer" = "Unlocked on the computer";
+"The computer does not allow screen recording. On the computer: System Settings → Privacy & Security → Screen Recording → turn on ShowMyScreen Host, then reopen it." = "The computer does not allow screen recording. On the computer: System Settings → Privacy & Security → Screen Recording → turn on ShowMyScreen Host, then reopen it.";

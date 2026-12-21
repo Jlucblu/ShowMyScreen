@@ -5,3 +5,4 @@ client/build/
 client/install-ssh.local
 
 /ui-sketches/
+graphify-out/

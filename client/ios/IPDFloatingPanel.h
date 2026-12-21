@@ -8,9 +8,13 @@
 @property (nonatomic, copy) void (^onKeyboard)(void);
 @property (nonatomic, copy) void (^onStreamMode)(void); // the speedometer: the next mode
 @property (nonatomic, copy) void (^onStats)(void);      // the chart: statistics on / off
+@property (nonatomic, copy) void (^onTrackpad)(void);   // the trackpad: on / off
+@property (nonatomic, copy) void (^onLock)(void);       // the padlock: view only on / off
 @property (nonatomic, copy) void (^onDisconnect)(void);
 @property (nonatomic) IPDStreamMode streamMode;          // where the needle stands
 @property (nonatomic) BOOL statsShown;                   // the chart is lit
+@property (nonatomic) BOOL trackpad;                     // the trackpad is lit
+@property (nonatomic) BOOL locked;                       // view only: the padlock shut and lit, keyboard and trackpad dimmed
 @property (nonatomic, readonly) BOOL shown;
 // Shows the panel at a side (IPD_SIDE_*) of its superview: fades in, growing from 93 %.
 - (void)showAtSide:(int)side;

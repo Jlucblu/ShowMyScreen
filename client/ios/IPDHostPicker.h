@@ -14,6 +14,10 @@
 @property (nonatomic) int sleepMinutes;         // the disconnect timer row: 0 off, else minutes
 @property (nonatomic) int panelSide;            // the floating panel's side row: IPD_SIDE_NEAREST or IPD_SIDE_*
 @property (nonatomic, copy) void (^onPanelSide)(int side); // the row was tapped (next choice)
+@property (nonatomic) float pointerSpeed;    // 0 slow, 1 fast
+@property (nonatomic, copy) void (^onPointerSpeed)(float speed);
+@property (nonatomic) int displayMode;          // the screen row: -1 none (no session, or the host cannot switch), 0 second display, 1 mirroring
+@property (nonatomic, copy) void (^onDisplayMode)(int mode); // the row was tapped (the other mode)
 @property (nonatomic, copy) void (^onSleepTimer)(int minutes); // the row was tapped (next choice)
 @property (nonatomic, copy) NSString *connectedName; // the computer of the running session: marked "Connected"
 @property (nonatomic, copy) NSString *message;  // status line under the title

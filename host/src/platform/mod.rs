@@ -118,6 +118,50 @@ impl Sink {
     }
 }
 
+/// A point on a stream that shows a screen of another shape fitted whole (bars on two sides, centred):
+/// x, y are fractions of the stream (stream_w × stream_h), the result fractions of the screen
+/// (screen_w × screen_h). A point on a bar goes to the nearest edge.
+pub fn letterbox(x: f64, y: f64, stream_w: u32, stream_h: u32, screen_w: f64, screen_h: f64) -> (f64, f64) {
+    let (sw, sh) = (stream_w as f64, stream_h as f64);
+    if sw <= 0.0 || sh <= 0.0 || screen_w <= 0.0 || screen_h <= 0.0 {
+        return (x, y);
+    }
+    let k = (sw / screen_w).min(sh / screen_h);
+    let (cw, ch) = (screen_w * k, screen_h * k);
+    let fx = (x * sw - (sw - cw) / 2.0) / cw;
+    let fy = (y * sh - (sh - ch) / 2.0) / ch;
+    (fx.clamp(0.0, 1.0), fy.clamp(0.0, 1.0))
+}
+
+/// A screen's frame on the desktop, in points: x, y, width, height (y grows downwards, as macOS's
+/// global display coordinates).
+pub type ScreenRect = (f64, f64, f64, f64);
+
+/// Trackpad: the cursor at `p` moved by `d` (points), over all the computer's screens as the Mac's own
+/// trackpad moves it: across to a screen it touches, along an edge with nothing beyond, never off every
+/// screen. A cursor on no screen starts from the centre of the first one (the screen the iPad shows).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Linux works out trackpad positions in input::Held
+pub fn move_across(screens: &[ScreenRect], p: (f64, f64), d: (f64, f64)) -> (f64, f64) {
+    // how far inside its far edges a stopped cursor stays (the edge itself is the next screen's)
+    const EDGE: f64 = 0.5;
+    let on = |r: &ScreenRect, q: (f64, f64)| q.0 >= r.0 && q.0 < r.0 + r.2 && q.1 >= r.1 && q.1 < r.1 + r.3;
+    let screen_at = |q: (f64, f64)| screens.iter().find(|r| on(r, q));
+    let inside = |r: &ScreenRect, q: (f64, f64)| (q.0.clamp(r.0, r.0 + r.2 - EDGE), q.1.clamp(r.1, r.1 + r.3 - EDGE));
+    let Some(first) = screens.first() else { return p };
+    let p = if screen_at(p).is_some() { p } else { (first.0 + first.2 / 2.0, first.1 + first.3 / 2.0) };
+    let q = (p.0 + d.0, p.1 + d.1);
+    if screen_at(q).is_some() {
+        return q;
+    }
+    // into an edge: the axis that can still go on does (across to a neighbour or along this screen)
+    for part in [(q.0, p.1), (p.0, q.1)] {
+        if let Some(r) = screen_at(part) {
+            return inside(r, q);
+        }
+    }
+    screen_at(p).map_or(p, |r| inside(r, q))
+}
+
 pub trait Display: Send + Sync {
     fn start_stream(&self, p: &StreamParams, sink: Arc<Sink>) -> anyhow::Result<Box<dyn Stream>>;
     fn describe(&self) -> String;
@@ -160,6 +204,23 @@ pub trait Stream: Send + Sync + crate::keys::Keys {
     }
     /// types text as characters (independent of the keyboard layout)
     fn key_text(&self, text: &str);
+    /// Whether the platform moves its cursor by itself (pointer_rel); otherwise trackpad input reaches
+    /// `pointer` as positions the session works out from the last one.
+    fn relative_pointer(&self) -> bool {
+        false
+    }
+    /// Trackpad: moves the cursor by dx, dy (fractions of the screen shown) from where it is, or presses
+    /// and releases a button there (dx, dy 0). Only called where relative_pointer is true.
+    fn pointer_rel(&self, _action: PointerAction, _button: MouseButton, _dx: f64, _dy: f64) {}
+    /// Whether this platform can show the computer's own screen instead of the second display.
+    fn can_mirror(&self) -> bool {
+        false
+    }
+    /// Shows the computer's own screen (true) or the second display (false) in the running stream; returns
+    /// what is in effect afterwards.
+    fn set_mirror(&self, _on: bool) -> bool {
+        false
+    }
 }
 
 /// What the menu-bar item shows (app mode only).
@@ -215,6 +276,19 @@ mod power_default {
     }
 }
 
+// Whether this computer may capture its screen now. macOS asks the user (Screen Recording); without it
+// ScreenCaptureKit fails only after the virtual display was made, so a session checks first.
+// IPD_TEST_NO_CAPTURE=1 pretends the permission is missing (to try the refusal without revoking it).
+pub fn capture_allowed() -> bool {
+    if std::env::var_os("IPD_TEST_NO_CAPTURE").is_some_and(|v| v == "1") {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    return macos::capture_allowed();
+    #[cfg(not(target_os = "macos"))]
+    true
+}
+
 /// The display cannot be created right now but can be later (Linux: GNOME inhibits screencast sessions
 /// while the screen is locked); the session waits instead of ending.
 pub fn display_retry_later(e: &anyhow::Error) -> bool {
@@ -265,3 +339,94 @@ pub use linux::{advertise, ask_pairing, create_display, is_app_bundle, now_us, r
 mod unsupported;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub use unsupported::{advertise, ask_pairing, create_display, is_app_bundle, now_us, run_app, run_main_loop, set_status, start_app_mode, start_audio};
+
+#[cfg(test)]
+mod tests {
+    use super::{move_across, ScreenRect};
+
+    // two screens side by side: the Mac's 1440×900 and the iPad's 1024×768 to its right
+    const MAC: ScreenRect = (0.0, 0.0, 1440.0, 900.0);
+    const IPAD: ScreenRect = (1440.0, 0.0, 1024.0, 768.0);
+
+    #[test]
+    fn a_move_on_one_screen_goes_exactly_as_far() {
+        assert_eq!(move_across(&[IPAD, MAC], (1500.0, 100.0), (10.5, -20.0)), (1510.5, 80.0));
+    }
+
+    #[test]
+    fn the_cursor_crosses_to_the_screen_beside() {
+        // from the iPad's screen leftwards onto the Mac's, and back
+        assert_eq!(move_across(&[IPAD, MAC], (1450.0, 300.0), (-30.0, 0.0)), (1420.0, 300.0));
+        assert_eq!(move_across(&[IPAD, MAC], (1420.0, 300.0), (30.0, 0.0)), (1450.0, 300.0));
+    }
+
+    #[test]
+    fn the_cursor_crosses_to_a_screen_below() {
+        let below: ScreenRect = (0.0, 900.0, 1024.0, 768.0);
+        assert_eq!(move_across(&[below, MAC], (500.0, 890.0), (0.0, 20.0)), (500.0, 910.0));
+    }
+
+    #[test]
+    fn an_edge_with_no_screen_beyond_stops_the_cursor() {
+        let (x, y) = move_across(&[IPAD, MAC], (2450.0, 300.0), (40.0, 0.0));
+        assert!(x < 2464.0 && x >= 2463.0, "x {x}");
+        assert_eq!(y, 300.0);
+        let (x, y) = move_across(&[IPAD, MAC], (100.0, 5.0), (0.0, -40.0));
+        assert_eq!((x, y), (100.0, 0.0));
+    }
+
+    #[test]
+    fn a_slanted_move_into_an_edge_slides_along_it() {
+        let (x, y) = move_across(&[IPAD, MAC], (2450.0, 300.0), (40.0, 25.0));
+        assert!(x >= 2463.0 && x < 2464.0, "x {x}");
+        assert_eq!(y, 325.0);
+    }
+
+    #[test]
+    fn below_a_shorter_screen_the_side_is_an_edge() {
+        // the Mac's screen is 900 high, the iPad's 768: at y 850 there is nothing to the right
+        let (x, y) = move_across(&[IPAD, MAC], (1430.0, 850.0), (30.0, 0.0));
+        assert!(x >= 1439.0 && x < 1440.0, "x {x}");
+        assert_eq!(y, 850.0);
+    }
+
+    #[test]
+    fn a_cursor_on_no_screen_starts_from_the_first_ones_centre() {
+        assert_eq!(move_across(&[IPAD, MAC], (-500.0, -500.0), (10.0, 0.0)), (1962.0, 384.0));
+        assert_eq!(move_across(&[], (5.0, 5.0), (1.0, 1.0)), (5.0, 5.0));
+    }
+    use super::letterbox;
+
+    fn near(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9
+    }
+
+    #[test]
+    fn the_same_shape_maps_one_to_one() {
+        assert!(near(letterbox(0.25, 0.75, 2048, 1536, 1024.0, 768.0), (0.25, 0.75)));
+    }
+
+    #[test]
+    fn a_wider_screen_has_bars_above_and_below() {
+        // 1600×1000 into 1600×1200: the picture is 1000 high, 100 of bar on each side
+        let f = |y: f64| letterbox(0.3, y / 1200.0, 1600, 1200, 1600.0, 1000.0);
+        assert!(near(f(600.0), (0.3, 0.5)));
+        assert!(near(f(100.0), (0.3, 0.0)));
+        assert!(near(f(1100.0), (0.3, 1.0)));
+        assert!(near(f(20.0), (0.3, 0.0)), "a touch on the bar goes to the edge");
+        assert!(near(f(1190.0), (0.3, 1.0)));
+    }
+
+    #[test]
+    fn a_taller_screen_has_bars_left_and_right() {
+        // 1000×1000 into 1200×1000: 100 of bar on each side
+        assert!(near(letterbox(600.0 / 1200.0, 0.4, 1200, 1000, 1000.0, 1000.0), (0.5, 0.4)));
+        assert!(near(letterbox(350.0 / 1200.0, 0.4, 1200, 1000, 1000.0, 1000.0), (0.25, 0.4)));
+        assert!(near(letterbox(0.0, 0.4, 1200, 1000, 1000.0, 1000.0), (0.0, 0.4)));
+    }
+
+    #[test]
+    fn nothing_to_fit_into_passes_through() {
+        assert!(near(letterbox(0.2, 0.6, 0, 0, 0.0, 0.0), (0.2, 0.6)));
+    }
+}

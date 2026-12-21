@@ -1,4 +1,5 @@
 #include "IPDInput.h"
+#include <math.h>
 #include "IPDBytes.h"
 #include <string.h>
 
@@ -41,4 +42,39 @@ float ipd_scroll_gain(float speed) {
     if (speed <= slow) return 1;
     if (speed >= fast) return top;
     return 1 + (top - 1) * (speed - slow) / (fast - slow);
+}
+
+// gain = rest + (cap - rest) · x² / (1 + x²), x = speed / 700 pt/s: flat at rest (zero slope, so slow moves
+// stay exact), half-way at 700 pt/s, near the cap past ~2000. The slider moves both ends: at rest 0.6 … 1.4
+// (1.0, 1:1, in the middle), the cap 1.6 … 4.0.
+float ipd_pointer_gain(float speed, float tracking) {
+    const float mid = 700;
+    if (tracking < 0) tracking = 0;
+    if (tracking > 1) tracking = 1;
+    float rest = 0.6f + 0.8f * tracking, cap = 1.6f + 2.4f * tracking;
+    float x = fabsf(speed) / mid, x2 = x * x;
+    return rest + (cap - rest) * x2 / (1 + x2);
+}
+
+void ipd_pointer_speed_reset(IPDPointerSpeed *s) {
+    s->t = 0;
+    s->speed = 0;
+    s->valid = 0;
+}
+
+float ipd_pointer_speed_step(IPDPointerSpeed *s, double t, float dx, float dy) {
+    const double tau = 0.08, pause = 0.1; // smoothing time; a gap this long is a rest
+    double dt = t - s->t;
+    if (!s->valid || dt > pause || dt <= 0) {
+        s->valid = 1;
+        s->t = t;
+        s->speed = 0;
+        return 0;
+    }
+    if (dt < 0.001) dt = 0.001;
+    float now = sqrtf(dx * dx + dy * dy) / (float)dt;
+    float a = (float)(1 - exp(-dt / tau));
+    s->speed += a * (now - s->speed);
+    s->t = t;
+    return s->speed;
 }

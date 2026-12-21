@@ -1,0 +1,2 @@
+# Vendored third-party code (opus, monocypher): keep it out of the knowledge graph
+third_party/

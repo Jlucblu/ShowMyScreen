@@ -11,6 +11,7 @@ mod platform;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // capture pacing: macOS for now
 mod pace;
 mod protocol;
+mod retry;
 mod secure;
 mod session;
 mod udp;
@@ -230,7 +231,21 @@ fn log_once(last: &mut String, msg: String) {
 fn usb_watch(args: &Args, hub: &hub::Hub, run_session: &dyn Fn(Box<dyn Conn>, hub::Link) -> Result<()>) -> ! {
     let mut declined: std::collections::HashSet<u64> = Default::default();
     let mut last = String::new();
+    let mut backoff = retry::Backoff::default();
+    let mut no_permission = false; // the last session found no Screen Recording permission
     loop {
+        if no_permission {
+            if platform::capture_allowed() {
+                eprintln!("Screen Recording is allowed now: connecting to the iPad again");
+                no_permission = false;
+                backoff.reset();
+            } else {
+                log_once(&mut last, "USB: waiting for the Screen Recording permission before connecting to the iPad".into());
+                hub.expire_display();
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+        }
         match usbmux::list_devices() {
             Ok(devs) => {
                 let usb: Vec<_> = devs
@@ -243,12 +258,19 @@ fn usb_watch(args: &Args, hub: &hub::Hub, run_session: &dyn Fn(Box<dyn Conn>, hu
                     eprintln!("an iPad picked this computer over Wi-Fi: trying the cable again");
                     declined.clear();
                 }
-                if let Some(d) = usb.iter().find(|d| !declined.contains(&d.id)) {
+                if usb.is_empty() {
+                    backoff.reset(); // a new plug starts over
+                }
+                let now = std::time::Instant::now();
+                if let Some(d) = usb.iter().find(|d| !declined.contains(&d.id)).filter(|_| backoff.ready(now)) {
                     match usbmux::connect_id(d.id, args.port) {
                         Ok(c) => {
                             last.clear();
                             eprintln!("iPad connected over USB");
-                            match run_session(c, hub::Link::Usb) {
+                            let started = std::time::Instant::now();
+                            let result = run_session(c, hub::Link::Usb);
+                            let lasted = started.elapsed();
+                            match result {
                                 Err(e) if e.downcast_ref::<session::Declined>().is_some() => {
                                     eprintln!("the iPad chose charge only — leaving it alone until the cable is plugged in again");
                                     declined.insert(d.id);
@@ -257,13 +279,28 @@ fn usb_watch(args: &Args, hub: &hub::Hub, run_session: &dyn Fn(Box<dyn Conn>, hu
                                     eprintln!("the iPad switched to another computer — leaving it alone until the cable is plugged in again");
                                     declined.insert(d.id);
                                 }
-                                Err(e) => eprintln!("USB session ended: {e:#}"),
-                                Ok(()) => {}
+                                Err(e) if e.downcast_ref::<session::NotAllowed>().is_some() => {
+                                    eprintln!("USB session refused: {e:#}");
+                                    no_permission = true;
+                                }
+                                result => {
+                                    if let Err(e) = result {
+                                        eprintln!("USB session ended: {e:#}");
+                                    }
+                                    let pause = backoff.ended(std::time::Instant::now(), lasted);
+                                    if !pause.is_zero() {
+                                        eprintln!(
+                                            "USB: the session lasted {:.1} s — next attempt in {} s",
+                                            lasted.as_secs_f64(),
+                                            pause.as_secs()
+                                        );
+                                    }
+                                }
                             }
                         }
                         Err(e) => log_once(&mut last, format!("USB: {e:#}")),
                     }
-                } else if usb.is_empty() {
+                } else if usb.is_empty() && backoff.ready(now) {
                     log_once(&mut last, "USB: no iPad on the cable".into());
                 }
             }

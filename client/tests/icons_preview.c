@@ -18,11 +18,15 @@ int main(int argc, char **argv) {
     #define AT(dx, dy, body) do { CGContextSaveGState(c); CGContextTranslateCTM(c, dx, dy); body; CGContextRestoreGState(c); } while (0)
     AT(x, 20, ipd_icon_keyboard(c, 28, white)); x += 44;
     AT(x, 20, ipd_icon_stats(c, 28, white)); x += 44;
+    AT(x, 20, ipd_icon_stats_on(c, 28, white)); x += 44;
     AT(x, 20, ipd_icon_stats(c, 28, dim)); x += 44;
     AT(x, 20, ipd_icon_speed(c, 28, white, 0)); x += 44;
     AT(x, 20, ipd_icon_speed(c, 28, white, 1)); x += 44;
     AT(x, 20, ipd_icon_speed(c, 28, white, 2)); x += 44;
     AT(x, 20, ipd_icon_gear(c, 28, white)); x += 44;
+    AT(x, 20, ipd_icon_trackpad(c, 28, white)); x += 44;
+    AT(x, 20, ipd_icon_lock(c, 28, white, false)); x += 44;
+    AT(x, 20, ipd_icon_lock(c, 28, white, true)); x += 44;
     AT(x, 20, ipd_icon_power(c, 28, white)); x += 64;
     // the overlay: black strip, green text colour, battery 22 x 11 pt
     CGContextSetRGBFillColor(c, 0, 0, 0, 0.55);
@@ -36,8 +40,7 @@ int main(int argc, char **argv) {
     AT(140, 80, ipd_icon_stats(c, 100, white));
     AT(260, 100, ipd_icon_battery(c, 120, 60, green, -1, true));
     AT(400, 100, ipd_icon_battery(c, 120, 60, green, 0.6, false));
-    AT(560, 80, ipd_icon_speed(c, 100, white, 1));
-    CGImageRef img = CGBitmapContextCreateImage(c);
+    AT(560, 80, ipd_icon_speed(c, 100, white, 1));    CGImageRef img = CGBitmapContextCreateImage(c);
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)out, (CFIndex)strlen(out), false);
     CGImageDestinationRef d = CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL);
     CGImageDestinationAddImage(d, img, NULL);

@@ -28,6 +28,12 @@ pub mod c2h {
     pub const LEAVING: u8 = 0x1A;
     /// u8 stream mode (0 full sharpness, 1 balance, 2 low latency): change the stream size in the running session
     pub const STREAM_MODE: u8 = 0x1B;
+    /// u8 what the iPad shows: 0 the second display, 1 the computer's screen (mirroring)
+    pub const DISPLAY_MODE: u8 = 0x1C;
+    /// trackpad: i16 dx · i16 dy (fractions of the screen shown × 32767) · u8 action (0 move, 1 down, 2 up) · u8 button
+    pub const POINTER_REL: u8 = 0x1D;
+    /// u8 1: lock input on the iPad's side (view only), 0: lift it; the computer's own lock stays
+    pub const INPUT_LOCK: u8 = 0x1E;
 }
 
 pub mod h2c {
@@ -48,6 +54,14 @@ pub mod h2c {
     pub const INPUT_UDP: u8 = 0x8B;
     /// u8 mode · u8 applied (1: the stream changed size in place, 0: not here — restart the session)
     pub const STREAM_MODE: u8 = 0x8C;
+    /// u8 what the iPad shows now (0 second display, 1 mirroring): after HELLO where the host can mirror, and on every change
+    pub const DISPLAY_MODE: u8 = 0x8D;
+    /// u8 reason (1 = no Screen Recording permission): this computer cannot show its screen now; the
+    /// session ends without a virtual display, and the client stops returning here on its own for a while
+    pub const NOT_ALLOWED: u8 = 0x8E;
+    /// u8 flags (bit 0 locked on the iPad, bit 1 locked on the computer): after HELLO and on every change;
+    /// input is dropped while either is set
+    pub const INPUT_LOCK: u8 = 0x8F;
 }
 
 /// Writes a message with a single write to avoid small packets.

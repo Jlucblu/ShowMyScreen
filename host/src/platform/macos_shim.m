@@ -62,6 +62,8 @@ void ipd_mac_run_main_loop(void) { CFRunLoopRun(); }
 @end
 
 static id gVirtualDisplay; // keep a reference, otherwise the display disappears
+static uint32_t gMadeW, gMadeH, gMadeRefresh; // the last display's parameters: mirroring removes it, its end recreates it
+static int gMadeHidpi;
 
 static BOOL selectMode(uint32_t did, uint32_t w, uint32_t h, BOOL hidpi, NSMutableString *log) {
     NSDictionary *opts = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
@@ -126,6 +128,7 @@ static void reconfigured(CGDirectDisplayID d, CGDisplayChangeSummaryFlags f, voi
 
 uint32_t ipd_mac_display_create(uint32_t w, uint32_t h, int hidpi, uint32_t refresh, char *info, size_t infoLen) {
     @autoreleasepool {
+        gMadeW = w; gMadeH = h; gMadeHidpi = hidpi; gMadeRefresh = refresh;
         NSMutableString *log = [NSMutableString string];
         Class DescC = NSClassFromString(@"CGVirtualDisplayDescriptor");
         Class DispC = NSClassFromString(@"CGVirtualDisplay");
@@ -220,6 +223,24 @@ void ipd_mac_display_destroy(void) {
     };
     if ([NSThread isMainThread]) work();
     else dispatch_sync(dispatch_get_main_queue(), work);
+}
+
+// The virtual display again, as it was last made (mirroring ended). 0 on failure (info says why).
+uint32_t ipd_mac_display_recreate(char *info, size_t infoLen) {
+    if (!gMadeW || !gMadeH) { snprintf(info, infoLen, "no display was made before"); return 0; }
+    return ipd_mac_display_create(gMadeW, gMadeH, gMadeHidpi, gMadeRefresh, info, infoLen);
+}
+
+// The screen to mirror: the main one (with the menu bar), or the first other active screen if the main one
+// is `exclude` (the virtual display). 0 if there is none.
+uint32_t ipd_mac_mirror_target(uint32_t exclude) {
+    CGDirectDisplayID main = CGMainDisplayID();
+    if (main && main != exclude) return main;
+    CGDirectDisplayID ids[16];
+    uint32_t n = 0;
+    if (CGGetActiveDisplayList(16, ids, &n) != kCGErrorSuccess) return 0;
+    for (uint32_t i = 0; i < n; i++) if (ids[i] != exclude) return ids[i];
+    return 0;
 }
 
 // ---------- capture + encoding ----------
@@ -571,6 +592,8 @@ void *ipd_mac_stream_start(uint32_t displayID, uint32_t w, uint32_t h, uint32_t 
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange; // NV12 — the encoder's native format
         cfg.queueDepth = 5;
         cfg.showsCursor = YES;
+        // a screen of another shape (mirroring) is fitted whole, centred, with bars: input maps back the same way
+        if (@available(macOS 14.0, *)) cfg.preservesAspectRatio = YES;
         s->_cfg = cfg;
         s->_periodUs = 1000000 / (fps ? fps : 60);
         s->_displayID = displayID;
@@ -645,6 +668,20 @@ int ipd_mac_stream_resize(void *h, uint32_t w, uint32_t hh) {
     return ok;
 }
 
+// Captures another screen in the running stream (mirroring on or off): the encoder, the session and its
+// sound go on; the restart sends a keyframe.
+void ipd_mac_stream_retarget(void *h, uint32_t displayID) {
+    IPDStream *s = (__bridge IPDStream *)h;
+    dispatch_sync(s->_q, ^{
+        if (atomic_load(&s->_stopped) || s->_displayID == displayID) return;
+        fprintf(stderr, "capture: display %u → %u\n", s->_displayID, displayID);
+        s->_displayID = displayID;
+        s->_lastCompleteUs = 0;
+        // a restart under way picks the new display on its next look; otherwise start one
+        [s beginRestart];
+    });
+}
+
 void ipd_mac_stream_request_keyframe(void *h) {
     IPDStream *s = (__bridge IPDStream *)h;
     atomic_store(&s->_forceKey, true);
@@ -711,6 +748,12 @@ static CGRect ipd_display_frame(uint32_t displayID) {
     return fresh ? f : CGDisplayBounds(displayID);
 }
 
+void ipd_mac_display_size(uint32_t displayID, double *w, double *h) {
+    CGRect b = ipd_display_frame(displayID);
+    *w = b.size.width;
+    *h = b.size.height;
+}
+
 static CGPoint ipd_point(uint32_t displayID, double x, double y) {
     CGRect b = ipd_display_frame(displayID);
     x = fmin(fmax(x, 0), 1); y = fmin(fmax(y, 0), 1);
@@ -750,10 +793,10 @@ static CGEventType ipd_type(int action, int button) {
     return button == 1 ? kCGEventRightMouseUp : button == 2 ? kCGEventOtherMouseUp : kCGEventLeftMouseUp;
 }
 
-void ipd_mac_pointer(uint32_t displayID, int action, int button, double x, double y) {
+// Posts a move, press or release at p (desktop points); x, y are p as fractions of the display, for the log.
+static void ipd_pointer_post(uint32_t displayID, int action, int button, CGPoint p, double x, double y) {
     if (button < 0 || button > 2) button = 0;
     atomic_fetch_add(&gInputSinceFrame, 1);
-    CGPoint p = ipd_point(displayID, x, y);
     if (action == 0) { // move: with a button held this is a drag
         if (s_buttons & 1) ipd_post_mouse(kCGEventLeftMouseDragged, p, 0, 0);
         else if (s_buttons & 2) ipd_post_mouse(kCGEventRightMouseDragged, p, 1, 0);
@@ -776,6 +819,50 @@ void ipd_mac_pointer(uint32_t displayID, int action, int button, double x, doubl
         s_buttons &= ~(1 << button);
     }
     ipd_post_mouse(ipd_type(action, button), p, button, s_clickCount > 0 ? s_clickCount : 1);
+}
+
+void ipd_mac_pointer(uint32_t displayID, int action, int button, double x, double y) {
+    ipd_pointer_post(displayID, action, button, ipd_point(displayID, x, y), x, y);
+}
+
+// Trackpad: a move, press or release at a desktop point (x, y in points, any screen). Where the cursor
+// goes is worked out in Rust (platform::move_across) from ipd_mac_cursor and ipd_mac_screens.
+void ipd_mac_pointer_at(uint32_t displayID, int action, int button, double x, double y) {
+    CGRect b = ipd_display_frame(displayID);
+    double fx = b.size.width > 0 ? (x - b.origin.x) / b.size.width : 0;
+    double fy = b.size.height > 0 ? (y - b.origin.y) / b.size.height : 0;
+    ipd_pointer_post(displayID, action, button, CGPointMake(x, y), fx, fy);
+}
+
+// Where the cursor is now (desktop points).
+void ipd_mac_cursor(double *x, double *y) {
+    CGEventRef cur = CGEventCreate(NULL);
+    CGPoint p = cur ? CGEventGetLocation(cur) : CGPointZero;
+    if (cur) CFRelease(cur);
+    *x = p.x;
+    *y = p.y;
+}
+
+// The frames of the screens the cursor can go to (x, y, w, h each, desktop points), `first` (the screen the
+// iPad shows) first; mirrors of another screen are left out. Returns how many.
+int ipd_mac_screens(uint32_t first, double *out, int max) {
+    CGDirectDisplayID ids[16];
+    uint32_t n = 0;
+    if (CGGetActiveDisplayList(16, ids, &n) != kCGErrorSuccess) n = 0;
+    int k = 0;
+    CGRect f = ipd_display_frame(first);
+    if (f.size.width >= 1 && f.size.height >= 1 && k < max) {
+        out[0] = f.origin.x; out[1] = f.origin.y; out[2] = f.size.width; out[3] = f.size.height;
+        k = 1;
+    }
+    for (uint32_t i = 0; i < n && k < max; i++) {
+        if (ids[i] == first || CGDisplayMirrorsDisplay(ids[i]) != kCGNullDirectDisplay) continue;
+        CGRect b = CGDisplayBounds(ids[i]);
+        if (b.size.width < 1 || b.size.height < 1) continue;
+        double *o = out + 4 * k++;
+        o[0] = b.origin.x; o[1] = b.origin.y; o[2] = b.size.width; o[3] = b.size.height;
+    }
+    return k;
 }
 
 void ipd_mac_scroll(uint32_t displayID, double dx, double dy) {

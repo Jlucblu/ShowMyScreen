@@ -21,6 +21,7 @@ static UIImage *iconImage(CGFloat s, void (^draw)(CGContextRef c)) {
     UIButton *_keyboardButton, *_statsButton, *_speedButton;
     UIImage *_speedImages[3]; // the needle at position 0, 1, 2
     UITableView *_table;
+    UISlider *_pointerSlider;
     NSNetServiceBrowser *_browser;
     NSMutableArray<NSNetService *> *_services;
     NSNetService *_pending; // the one the user tapped, being resolved
@@ -48,7 +49,7 @@ static UIImage *iconImage(CGFloat s, void (^draw)(CGContextRef c)) {
         [_keyboardButton addTarget:self action:@selector(keyboardTapped) forControlEvents:UIControlEventTouchUpInside];
         _keyboardButton.hidden = YES;
         [self addSubview:_keyboardButton];
-        UIImage *on = iconImage(s, ^(CGContextRef c) { ipd_icon_stats(c, s, UIColor.whiteColor.CGColor); });
+        UIImage *on = iconImage(s, ^(CGContextRef c) { ipd_icon_stats_on(c, s, UIColor.whiteColor.CGColor); });
         UIImage *off = iconImage(s, ^(CGContextRef c) { ipd_icon_stats(c, s, [UIColor colorWithWhite:1 alpha:0.35].CGColor); });
         _statsButton = [UIButton buttonWithType:UIButtonTypeCustom];
         [_statsButton setImage:off forState:UIControlStateNormal];
@@ -56,11 +57,11 @@ static UIImage *iconImage(CGFloat s, void (^draw)(CGContextRef c)) {
         _statsButton.accessibilityLabel = NSLocalizedString(@"Statistics", nil);
         [_statsButton addTarget:self action:@selector(statsTapped) forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:_statsButton];
-        // the stream mode: the needle left (low latency), on top (balance) or right (full sharpness)
+        // the stream mode: the needle left (full sharpness), on top (balance) or right (low latency)
         for (int p = 0; p < 3; p++)
             _speedImages[p] = iconImage(s, ^(CGContextRef c) { ipd_icon_speed(c, s, UIColor.whiteColor.CGColor, p); });
         _speedButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        [_speedButton setImage:_speedImages[2] forState:UIControlStateNormal];
+        [_speedButton setImage:_speedImages[0] forState:UIControlStateNormal];
         _speedButton.accessibilityLabel = NSLocalizedString(@"Stream mode", nil);
         [_speedButton addTarget:self action:@selector(speedTapped) forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:_speedButton];
@@ -70,6 +71,14 @@ static UIImage *iconImage(CGFloat s, void (^draw)(CGContextRef c)) {
         _message.font = [UIFont systemFontOfSize:15];
         _message.numberOfLines = 2;
         [self addSubview:_message];
+
+        _pointerSlider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 220, 31)];
+        _pointerSlider.minimumValue = 0;
+        _pointerSlider.maximumValue = 1;
+        _pointerSlider.continuous = YES;
+        _pointerSlider.minimumTrackTintColor = [UIColor colorWithRed:0.3 green:0.85 blue:0.45 alpha:1];
+        [_pointerSlider addTarget:self action:@selector(pointerSpeedChanged:) forControlEvents:UIControlEventValueChanged];
+        self.pointerSpeed = 0.5f;
 
         _table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
         _table.backgroundColor = UIColor.clearColor;
@@ -117,7 +126,9 @@ static UIImage *iconImage(CGFloat s, void (^draw)(CGContextRef c)) {
 }
 
 // the needle's position for a mode: left low latency, top balance, right full sharpness
-static int needle(IPDStreamMode m) { return m == IPDStreamLowLatency ? 0 : m == IPDStreamBalanced ? 1 : 2; }
+// the scale reads as speed: full sharpness on the left, balance on top, low latency on the right (the
+// longest trail, "full throttle")
+static int needle(IPDStreamMode m) { return m == IPDStreamLowLatency ? 2 : m == IPDStreamBalanced ? 1 : 0; }
 
 - (void)setStreamMode:(IPDStreamMode)mode {
     _streamMode = mode;
@@ -126,8 +137,9 @@ static int needle(IPDStreamMode m) { return m == IPDStreamLowLatency ? 0 : m == 
 
 // a tap moves the needle one tick to the right: low latency → balance → full sharpness → low latency
 - (void)speedTapped {
-    IPDStreamMode next = self.streamMode == IPDStreamLowLatency ? IPDStreamBalanced
-                       : self.streamMode == IPDStreamBalanced ? IPDStreamQuality : IPDStreamLowLatency;
+    // the needle steps right: sharpness → balance → low latency, then back to sharpness
+    IPDStreamMode next = self.streamMode == IPDStreamQuality ? IPDStreamBalanced
+                       : self.streamMode == IPDStreamBalanced ? IPDStreamLowLatency : IPDStreamQuality;
     self.streamMode = next;
     self.message = next == IPDStreamLowLatency ? NSLocalizedString(@"Low latency: a smaller picture the iPad decodes faster, a little softer.", nil)
                  : next == IPDStreamBalanced   ? NSLocalizedString(@"Balance: a medium picture, sharper than low latency, decoded with room to spare.", nil)
@@ -159,6 +171,33 @@ static NSString *panelSideLabel(int side) {
 - (void)setPanelSide:(int)side {
     _panelSide = side;
     [_table reloadData];
+}
+
+- (void)setPointerSpeed:(float)speed {
+    _pointerSlider.value = speed;
+    _pointerSpeed = _pointerSlider.value;
+}
+
+- (void)pointerSpeedChanged:(UISlider *)slider {
+    _pointerSpeed = slider.value;
+    if (self.onPointerSpeed) self.onPointerSpeed(_pointerSpeed);
+}
+
+- (void)setDisplayMode:(int)mode {
+    _displayMode = mode;
+    [_table reloadData];
+}
+
+// Section 0's rows, in order: the timer, the panel's side, the pointer speed (a slider), the screen (when the
+// host can switch it), Disconnect (while connected).
+typedef NS_ENUM(int, PickerRow) { RowTimer, RowPanel, RowPointer, RowScreen, RowDisconnect };
+
+- (PickerRow)rowKind:(NSInteger)row {
+    if (row == 0) return RowTimer;
+    if (row == 1) return RowPanel;
+    if (row == 2) return RowPointer;
+    if (row == 3 && self.connected && self.displayMode >= 0) return RowScreen;
+    return RowDisconnect;
 }
 
 - (void)sleepTapped {
@@ -274,25 +313,36 @@ static NSString *panelSideLabel(int side) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 2; }
 
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return self.connected ? 3 : 2; // the disconnect timer, the panel's side, Disconnect
+    if (section == 0) return self.connected ? (self.displayMode >= 0 ? 5 : 4) : 3;
     return MAX((NSInteger)_services.count, 1);
 }
 
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
-    UITableViewCell *c = [t dequeueReusableCellWithIdentifier:@"c"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"c"];
+    PickerRow kind = ip.section == 0 ? [self rowKind:ip.row] : RowDisconnect;
+    NSString *identifier = kind == RowPointer ? @"pointer" : @"c";
+    UITableViewCell *c = [t dequeueReusableCellWithIdentifier:identifier] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:identifier];
     c.backgroundColor = UIColor.clearColor;
     c.textLabel.font = [UIFont systemFontOfSize:19];
     c.detailTextLabel.textColor = UIColor.grayColor;
     c.selectionStyle = UITableViewCellSelectionStyleDefault;
-    if (ip.section == 0 && ip.row == 0) {
+    if (ip.section == 0 && kind == RowTimer) {
         c.textLabel.text = NSLocalizedString(@"Disconnect timer", nil);
         c.textLabel.textColor = UIColor.whiteColor;
         c.detailTextLabel.text = sleepLabel(self.sleepMinutes);
         c.detailTextLabel.textColor = self.sleepMinutes ? [UIColor colorWithRed:0.3 green:0.85 blue:0.45 alpha:1] : UIColor.grayColor;
-    } else if (ip.section == 0 && ip.row == 1) {
+    } else if (ip.section == 0 && kind == RowPanel) {
         c.textLabel.text = NSLocalizedString(@"Panel position", nil);
         c.textLabel.textColor = UIColor.whiteColor;
         c.detailTextLabel.text = panelSideLabel(self.panelSide);
+    } else if (kind == RowPointer) {
+        c.textLabel.text = NSLocalizedString(@"Pointer speed", nil);
+        c.textLabel.textColor = UIColor.whiteColor;
+        c.accessoryView = _pointerSlider;
+        c.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else if (ip.section == 0 && kind == RowScreen) {
+        c.textLabel.text = NSLocalizedString(@"Screen", nil);
+        c.textLabel.textColor = UIColor.whiteColor;
+        c.detailTextLabel.text = self.displayMode == 1 ? NSLocalizedString(@"Mirroring", nil) : NSLocalizedString(@"Second display", nil);
     } else if (ip.section == 0) {
         c.textLabel.text = NSLocalizedString(@"Disconnect", nil);
         c.textLabel.textColor = [UIColor colorWithRed:1 green:0.4 blue:0.4 alpha:1];
@@ -318,11 +368,17 @@ static NSString *panelSideLabel(int side) {
 
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [t deselectRowAtIndexPath:ip animated:YES];
-    if (ip.section == 0 && ip.row == 0) {
+    PickerRow kind = ip.section == 0 ? [self rowKind:ip.row] : RowDisconnect;
+    if (kind == RowPointer) return;
+    if (ip.section == 0 && kind == RowTimer) {
         [self sleepTapped];
         return;
     }
-    if (ip.section == 0 && ip.row == 1) {
+    if (ip.section == 0 && kind == RowScreen) {
+        if (self.onDisplayMode) self.onDisplayMode(self.displayMode == 1 ? 0 : 1); // the host answers; the row follows
+        return;
+    }
+    if (ip.section == 0 && kind == RowPanel) {
         self.panelSide = self.panelSide >= IPD_SIDE_LEFT ? IPD_SIDE_NEAREST : self.panelSide + 1;
         self.message = NSLocalizedString(@"The panel opens with a three-finger hold.", nil);
         if (self.onPanelSide) self.onPanelSide(self.panelSide);

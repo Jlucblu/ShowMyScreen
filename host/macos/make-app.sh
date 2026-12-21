@@ -57,6 +57,12 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONTMP/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 
+# no SIGN_ID given: use the project's self-signed certificate when the keychain has it (it is
+# "not trusted" as a CA, so `find-identity -v` hides it, but codesign signs with it fine)
+DEFAULT_SIGN_ID="iPad Display Host Signing"
+if [ -z "${SIGN_ID:-}" ] && security find-identity -p codesigning | grep -q "\"$DEFAULT_SIGN_ID\""; then
+    SIGN_ID="$DEFAULT_SIGN_ID"
+fi
 if [ -n "${SIGN_ID:-}" ]; then
     codesign --force --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$APP"
 else
@@ -73,6 +79,14 @@ if [ "${1:-}" = "--install" ]; then
     pkill -x ipd-host 2>/dev/null && sleep 1 || true
     rm -rf "$DEST/$NAME.app" "$DEST/$OLD_NAME.app"
     cp -R "$APP" "$DEST/"
+    # one copy only: a second app with the same bundle id (the build here, the old name) makes macOS
+    # ask for permissions for one copy while System Settings lists another
+    LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+    for stale in "$APP" "target/$OLD_NAME.app"; do
+        [ -e "$stale" ] || continue
+        "$LSREGISTER" -u "$stale" 2>/dev/null || true
+        rm -rf "$stale"
+    done
     echo "installed: $DEST/$NAME.app"
     open "$DEST/$NAME.app"
 fi

@@ -11,14 +11,24 @@ static void roundRect(CGContextRef c, CGRect r, CGFloat radius) {
     CGPathRelease(p);
 }
 
-void ipd_icon_stats(CGContextRef c, CGFloat s, CGColorRef color) {
+static void statsBars(CGContextRef c, CGFloat s, CGColorRef color, const CGFloat heights[3]) {
     CGContextSetFillColorWithColor(c, color);
-    const CGFloat bw = 0.2 * s, bottom = 0.88 * s, heights[3] = {0.36, 0.58, 0.8};
+    const CGFloat bw = 0.2 * s, bottom = 0.88 * s;
     for (int i = 0; i < 3; i++) {
         CGFloat x = (0.1 + 0.3 * i) * s, hh = heights[i] * s;
         roundRect(c, CGRectMake(x, bottom - hh, bw, hh), 0.04 * s);
     }
     CGContextFillPath(c);
+}
+
+void ipd_icon_stats(CGContextRef c, CGFloat s, CGColorRef color) {
+    static const CGFloat rising[3] = {0.36, 0.58, 0.8};
+    statsBars(c, s, color, rising);
+}
+
+void ipd_icon_stats_on(CGContextRef c, CGFloat s, CGColorRef color) {
+    static const CGFloat peak[3] = {0.36, 0.8, 0.58}; // the middle and right bars swapped
+    statsBars(c, s, color, peak);
 }
 
 void ipd_icon_keyboard(CGContextRef c, CGFloat s, CGColorRef color) {
@@ -57,6 +67,35 @@ void ipd_icon_speed(CGContextRef c, CGFloat s, CGColorRef color, int position) {
     // the needle, on the tick of the position (out of range: clamped)
     int p = position < 0 ? 0 : position > 2 ? 2 : position;
     double a = M_PI + 0.35 + p * (M_PI - 0.7) / 2;
+    // its trail, a comet's tail: full by the needle, narrowing towards the rim and fading to nothing at its
+    // end. The further right, the longer: short at the first tick, long at the second, longest at the third.
+    static const double trail[3] = {0.4, 1.35, 2.3};
+    double len = trail[p], ro = r * 0.9;
+    const int steps = 24;
+    CGContextSaveGState(c);
+    // the shape: the rim from the needle back to the end, then an inner edge that rises from the rim at
+    // the end to the hub at the needle
+    CGContextMoveToPoint(c, cx + cos(a) * ro, cy + sin(a) * ro);
+    CGContextAddArc(c, cx, cy, ro, a, a - len, 1);
+    for (int i = steps; i >= 0; i--) {
+        double t = (double)i / steps, at = a - len * t, ri = ro * pow(t, 0.8); // t: 0 at the needle, 1 at the end
+        CGContextAddLineToPoint(c, cx + cos(at) * ri, cy + sin(at) * ri);
+    }
+    CGContextClosePath(c);
+    CGContextClip(c);
+    // inside it, nested wedges from further back up to the needle: their faint layers add up towards it
+    // (no seams, as side-by-side slices leave)
+    CGColorRef tc = CGColorCreateCopyWithAlpha(color, CGColorGetAlpha(color) * 0.045);
+    CGContextSetFillColorWithColor(c, tc);
+    CGColorRelease(tc);
+    for (int i = 1; i <= steps; i++) {
+        CGContextMoveToPoint(c, cx, cy);
+        CGContextAddArc(c, cx, cy, ro, a - len * i / steps, a, 0);
+        CGContextClosePath(c);
+        CGContextFillPath(c);
+    }
+    CGContextRestoreGState(c);
+    CGContextSetFillColorWithColor(c, color);
     CGContextSetLineWidth(c, lw);
     CGContextMoveToPoint(c, cx, cy);
     CGContextAddLineToPoint(c, cx + cos(a) * r * 0.85, cy + sin(a) * r * 0.85);
@@ -131,6 +170,46 @@ void ipd_icon_gear(CGContextRef c, CGFloat s, CGColorRef color) {
         CGContextClosePath(c);
     }
     CGContextFillPath(c);
+}
+
+void ipd_icon_trackpad(CGContextRef c, CGFloat s, CGColorRef color) {
+    const CGFloat k = s / 32; // drawn on the sketch's 32-unit grid (ui-sketches/004)
+    CGContextSetStrokeColorWithColor(c, color);
+    CGContextSetLineWidth(c, 1.9 * k);
+    CGContextSetLineCap(c, kCGLineCapRound);
+    roundRect(c, CGRectMake(2 * k, 5 * k, 28 * k, 22 * k), 4 * k);
+    CGContextStrokePath(c);
+    CGContextMoveToPoint(c, 2 * k, 21 * k);
+    CGContextAddLineToPoint(c, 30 * k, 21 * k);
+    CGContextMoveToPoint(c, 16 * k, 21 * k);
+    CGContextAddLineToPoint(c, 16 * k, 27 * k);
+    CGContextStrokePath(c);
+    // a quarter circle round the finger's dot (upper left)
+    CGContextAddArc(c, 16 * k, 15 * k, 6 * k, M_PI, 1.5 * M_PI, false);
+    CGContextStrokePath(c);
+    CGContextSetFillColorWithColor(c, color);
+    CGContextAddEllipseInRect(c, CGRectMake(13.5 * k, 12.5 * k, 5 * k, 5 * k));
+    CGContextFillPath(c);
+}
+
+void ipd_icon_lock(CGContextRef c, CGFloat s, CGColorRef color, bool locked) {
+    const CGFloat k = s / 32; // the sketch's 32-unit grid: the body 20 x 15 at (6, 14), the shackle r 6
+    CGContextSetStrokeColorWithColor(c, color);
+    CGContextSetLineWidth(c, 2.1 * k);
+    CGContextSetLineCap(c, kCGLineCapRound);
+    CGContextSetLineJoin(c, kCGLineJoinRound);
+    roundRect(c, CGRectMake(6 * k, 14 * k, 20 * k, 15 * k), 3 * k);
+    CGContextStrokePath(c);
+    // open: the shackle stands to the right, one leg out of the body; shut: centred over it
+    CGFloat cx = (locked ? 16 : 21) * k;
+    CGContextMoveToPoint(c, cx - 6 * k, 14 * k);
+    CGContextAddLineToPoint(c, cx - 6 * k, 9 * k);
+    CGContextAddArc(c, cx, 9 * k, 6 * k, M_PI, 2 * M_PI, 0); // y-down: through the top
+    CGContextAddLineToPoint(c, cx + 6 * k, 14 * k);
+    CGContextStrokePath(c);
+    CGContextMoveToPoint(c, 16 * k, 20 * k); // the keyhole
+    CGContextAddLineToPoint(c, 16 * k, 23 * k);
+    CGContextStrokePath(c);
 }
 
 void ipd_icon_power(CGContextRef c, CGFloat s, CGColorRef color) {
