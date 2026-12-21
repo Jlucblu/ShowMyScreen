@@ -420,6 +420,46 @@ impl Audio<'_> {
 /// The stream size for a client that prefers low latency: at most 1280×960 worth of pixels, the same
 /// aspect ratio, multiples of 16 (whole macroblocks). The iPad 4 decodes a 1664×1248 frame in ~14 ms and
 /// a 1280×960 one in ~10.5 ms (keyframes 33 → 16 ms; BACKLOG 10.1), at the cost of a softer picture.
+/// The balanced stream: the largest size with the screen's exact aspect ratio, whole macroblocks on both
+/// sides, of at most 1440×1080 pixels (the iPad 4: 1408×1056, decoded steadily at 60 fps — 2026-12-21,
+/// 1440×1080 p95 13.2 ms against 1664×1248's 15.3). No exact size: as low_latency_size, at that limit.
+fn balanced_size(w: u32, h: u32) -> (u32, u32) {
+    const MAX_PIXELS: u64 = 1440 * 1080;
+    if w as u64 * h as u64 <= MAX_PIXELS {
+        return (w, h);
+    }
+    let mut ew = w / 16 * 16;
+    while ew >= 16 {
+        if (ew as u64 * h as u64).is_multiple_of(w as u64) {
+            let eh = (ew as u64 * h as u64 / w as u64) as u32;
+            if eh.is_multiple_of(16) && ew as u64 * eh as u64 <= MAX_PIXELS {
+                return (ew, eh);
+            }
+        }
+        ew -= 16;
+    }
+    let k = (MAX_PIXELS as f64 / (w as f64 * h as f64)).sqrt();
+    let round16 = |v: f64| ((v / 16.0).floor() as u32 * 16).max(16);
+    (round16(w as f64 * k), round16(h as f64 * k))
+}
+
+/// The stream size of a mode (HELLO flags or STREAM_MODE): 0 full sharpness, 1 balance, 2 low latency.
+fn mode_size(full: (u32, u32), mode: u8) -> (u32, u32) {
+    match mode {
+        1 => balanced_size(full.0, full.1),
+        2 => low_latency_size(full.0, full.1),
+        _ => full,
+    }
+}
+
+/// The stream's current size, shared by the reader (STREAM_MODE changes it) and the writer (CONFIG over TCP).
+struct StreamSize {
+    full: (u32, u32),
+    cur: Mutex<(u32, u32)>,
+    /// set by the reader when the size changed: the writer waits for the new keyframe
+    changed: AtomicBool,
+}
+
 fn low_latency_size(w: u32, h: u32) -> (u32, u32) {
     const MAX_PIXELS: f64 = 1280.0 * 960.0;
     let px = w as f64 * h as f64;
@@ -519,9 +559,8 @@ pub fn run(
         bail!("incompatible protocol version {} (need {VERSION})", hello.version);
     }
     let mut params = StreamParams { fps: base.fps.min(hello.max_fps.max(1) as u32), ..*base };
-    if hello.low_latency {
-        (params.width, params.height) = low_latency_size(params.width, params.height);
-    }
+    let full = (params.width, params.height);
+    (params.width, params.height) = mode_size(full, if hello.balanced { 1 } else if hello.low_latency { 2 } else { 0 });
 
     // one session at a time: USB takes over from Wi-Fi, otherwise the newcomer is told we are busy
     let _holding = match hub.claim(link, peer, cancel) {
@@ -539,7 +578,7 @@ pub fn run(
     // GNOME refuses new screencast sessions while the screen is locked: keep the link, let the iPad go
     // dark (SLEEP) and try again every second until the screen is unlocked or the iPad goes away
     let mut waiting = false;
-    let pipe = hub.lend(loop {
+    let mut pipe = hub.lend(loop {
         match hub.take_pipeline(&params, make_display) {
             Ok(p) => break p,
             Err(e) if crate::platform::display_retry_later(&e) => {
@@ -567,7 +606,7 @@ pub fn run(
         params.height,
         params.fps,
         params.bitrate_kbps,
-        if hello.low_latency { " (low latency: the client asked for a smaller stream)" } else { "" }
+        if hello.balanced { " (balanced: the client asked for a medium stream)" } else if hello.low_latency { " (low latency: the client asked for a smaller stream)" } else { "" }
     );
 
     let (atx, arx) = sync_channel::<AudioPacket>(AUDIO_QUEUE_DEPTH);
@@ -581,7 +620,15 @@ pub fn run(
     // video and audio over UDP once the client asks for it (network sessions only)
     let udp: Mutex<Option<UdpTx>> = Mutex::new(None);
     let (pointer, pointer_rx) = PointerPath::new();
-    let media = Media { udp: &udp, udp_seq: udp::Seq::default(), key: udp_key, up_key, peer: peer_addr, input: pointer };
+    let media = Media {
+        udp: &udp,
+        udp_seq: udp::Seq::default(),
+        key: udp_key,
+        up_key,
+        peer: peer_addr,
+        input: pointer,
+        size: StreamSize { full, cur: Mutex::new((params.width, params.height)), changed: AtomicBool::new(false) },
+    };
     let alive = AtomicBool::new(true);
     let stats = Mutex::new(Stats {
         link: link.label(),
@@ -602,7 +649,7 @@ pub fn run(
         });
         let inp = sc.spawn(|| input_loop(&media, &stats, &writer, &alive));
         let post = sc.spawn(|| crate::input::post(pointer_rx, stream, &alive));
-        let res = writer_loop(&writer, rx, sink, stream, &stats, &alive, &params, hello.russian, &udp, wifi_kbps, &audio, &mut audio_seen);
+        let res = writer_loop(&writer, rx, sink, stream, &stats, &alive, &params, &media.size, hello.russian, &udp, wifi_kbps, &audio, &mut audio_seen);
         alive.store(false, Ordering::SeqCst);
         writer.lock().unwrap().conn.shutdown_conn();
         let rres = rd.join().unwrap_or_else(|_| bail!("reader thread panicked"));
@@ -612,6 +659,8 @@ pub fn run(
         res.and(rres).and(ares)
     });
     *audio.capture.lock().unwrap() = None; // stop audio first: it unmutes the computer
+    let (sw, sh) = *media.size.cur.lock().unwrap();
+    pipe.set_size(sw, sh); // a reconnect reuses the pipeline only at its current size
     drop(pipe); // kept briefly so a reconnect is quick (any early return above hands it back too)
     if left.load(Ordering::SeqCst) {
         return Err(Left.into());
@@ -680,6 +729,8 @@ struct Media<'a> {
     peer: Option<std::net::SocketAddr>,
     /// pointer input arriving over UDP and TCP, merged
     input: PointerPath,
+    /// the stream's size (STREAM_MODE changes it during the session)
+    size: StreamSize,
 }
 
 /// Datagrams from the client on the media socket: pointer moves, frame acknowledgements and NACKs. They
@@ -832,6 +883,7 @@ fn writer_loop(
     stats: &Mutex<Stats>,
     alive: &AtomicBool,
     p: &StreamParams,
+    size: &StreamSize,
     client_ru: bool,
     udp: &Mutex<Option<UdpTx>>,
     wifi_kbps: u32,
@@ -890,6 +942,14 @@ fn writer_loop(
                 last_probe_us = now;
             }
         }
+        if size.changed.swap(false, Ordering::SeqCst) {
+            // STREAM_MODE changed the size: frames of the old size still in flight are dropped, the encoder's
+            // next frame is a keyframe of the new size with its SPS/PPS
+            waiting_key = true;
+            resuming = true;
+            config = None;
+            stats.lock().unwrap().size = *size.cur.lock().unwrap();
+        }
         if wifi {
             let last_heard = stats.lock().unwrap().last_heard_us;
             match silence.update(now, last_heard) {
@@ -944,12 +1004,15 @@ fn writer_loop(
                 if over_udp {
                     continue; // goes out with the keyframe that follows
                 }
+                // read once: two locks in one expression hold the first guard while taking the second (a
+                // deadlock that froze every cable session, 2026-12-21)
+                let (sw, sh) = *size.cur.lock().unwrap();
                 send(
                     w,
                     h2c::CONFIG,
                     &[
-                        &(p.width as u16).to_be_bytes(),
-                        &(p.height as u16).to_be_bytes(),
+                        &(sw as u16).to_be_bytes(),
+                        &(sh as u16).to_be_bytes(),
                         &(sps.len() as u16).to_be_bytes(),
                         &sps,
                         &(pps.len() as u16).to_be_bytes(),
@@ -1144,6 +1207,18 @@ fn reader_loop(
                 eprintln!("{} iPad touched: waking the screens", wall_clock());
                 crate::platform::wake_screens();
             }
+            c2h::STREAM_MODE if !p.is_empty() => {
+                // the session, its sound and input go on: only the stream changes size (decided 2026-12-21)
+                let want = mode_size(media.size.full, p[0]);
+                let cur = *media.size.cur.lock().unwrap();
+                let applied = want == cur || stream.resize(want.0, want.1);
+                if applied && want != cur {
+                    *media.size.cur.lock().unwrap() = want;
+                    media.size.changed.store(true, Ordering::SeqCst);
+                }
+                eprintln!("stream mode {}: {}x{} {}", p[0], want.0, want.1, if applied { "in place" } else { "needs a new session" });
+                send(w, h2c::STREAM_MODE, &[&[p[0], applied as u8]])?;
+            }
             c2h::LOG => eprintln!("iPad: {}", String::from_utf8_lossy(&p)),
             c2h::KEY_TEXT => {
                 if !typed {
@@ -1230,6 +1305,26 @@ mod tests {
         assert_eq!(low_latency_size(1024, 768), (1024, 768)); // already small: kept
         let (w, h) = low_latency_size(1920, 1080);
         assert!(w % 16 == 0 && h % 16 == 0 && w * h <= 1280 * 960, "{w}x{h}");
+        assert!((w as f64 / h as f64 - 16.0 / 9.0).abs() < 0.03, "{w}x{h}");
+    }
+
+    #[test]
+    fn a_mode_picks_the_size_from_the_full_one() {
+        let full = (1664, 1248);
+        assert_eq!(mode_size(full, 0), (1664, 1248)); // full sharpness
+        assert_eq!(mode_size(full, 1), (1408, 1056)); // balance
+        assert_eq!(mode_size(full, 2), (1280, 960)); // low latency
+        assert_eq!(mode_size(full, 9), (1664, 1248)); // unknown: full
+    }
+
+    #[test]
+    fn balanced_stream_size() {
+        // the iPad 4: exact 4:3, whole macroblocks, within 1440×1080 (decoded at p95 13.2 ms, steady for
+        // 10 min on 2026-12-21; 1664×1248 15.3 ms, not)
+        assert_eq!(balanced_size(1664, 1248), (1408, 1056));
+        assert_eq!(balanced_size(1280, 960), (1280, 960)); // already smaller: kept
+        let (w, h) = balanced_size(1920, 1080);
+        assert!(w % 16 == 0 && h % 16 == 0 && w * h <= 1440 * 1080, "{w}x{h}");
         assert!((w as f64 / h as f64 - 16.0 / 9.0).abs() < 0.03, "{w}x{h}");
     }
 

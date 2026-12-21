@@ -21,9 +21,9 @@
 #define IPD_PROTOCOL_VERSION 2
 enum {
     C2H_HELLO = 0x01, C2H_FRAME_SHOWN = 0x02, C2H_PONG = 0x03, C2H_KEYFRAME_REQ = 0x04, C2H_POINTER = 0x05, C2H_SCROLL = 0x06, C2H_AUDIO_MODE = 0x07, C2H_KEY_TEXT = 0x08, C2H_KEY = 0x09,
-    C2H_SEC_HELLO = 0x10, C2H_SEC_NONCE = 0x11, C2H_SEC_CONFIRM = 0x12, C2H_IDENTITY = 0x13, C2H_BUSY = 0x14, C2H_UDP = 0x15, C2H_UDP_OFF = 0x16, C2H_NACK = 0x17, C2H_LOG = 0x18, C2H_WAKE = 0x19, C2H_LEAVING = 0x1A,
+    C2H_SEC_HELLO = 0x10, C2H_SEC_NONCE = 0x11, C2H_SEC_CONFIRM = 0x12, C2H_IDENTITY = 0x13, C2H_BUSY = 0x14, C2H_UDP = 0x15, C2H_UDP_OFF = 0x16, C2H_NACK = 0x17, C2H_LOG = 0x18, C2H_WAKE = 0x19, C2H_LEAVING = 0x1A, C2H_STREAM_MODE = 0x1B,
     H2C_CONFIG = 0x81, H2C_FRAME = 0x82, H2C_PING = 0x83, H2C_STATS = 0x84, H2C_AUDIO_CONFIG = 0x85, H2C_AUDIO = 0x86, H2C_AUDIO_STATE = 0x87,
-    H2C_SEC_HELLO = 0x90, H2C_SEC_NONCE = 0x91, H2C_SEC_CONFIRM = 0x92, H2C_IDENTITY = 0x93, H2C_BUSY = 0x88, H2C_UDP_READY = 0x89, H2C_SLEEP = 0x8A, H2C_INPUT_UDP = 0x8B,
+    H2C_SEC_HELLO = 0x90, H2C_SEC_NONCE = 0x91, H2C_SEC_CONFIRM = 0x92, H2C_IDENTITY = 0x93, H2C_BUSY = 0x88, H2C_UDP_READY = 0x89, H2C_SLEEP = 0x8A, H2C_INPUT_UDP = 0x8B, H2C_STREAM_MODE = 0x8C,
 };
 
 static double nowSec(void) { return CACurrentMediaTime(); }
@@ -106,6 +106,7 @@ static uint16_t socketPort(const struct sockaddr_storage *addr) {
     volatile double _udpReadyAt; // when the host confirmed UDP (0 = not yet): starts the fallback clock
     volatile double _udpRetryAt; // fell back to TCP: offer UDP again at this time (0 = no retry pending)
     volatile double _lastTcpAt;  // when the last message came over TCP (the UDP thread tells a dead UDP path by it)
+    volatile BOOL _modeAnswered; // the host answered the last STREAM_MODE (in place or not)
     volatile double _tcpSince;   // when TCP's current unbroken run of messages began (see ipd_udp_gone)
     IPDGapMeter _txUdpGap;       // under _upLock: gaps between datagrams sent (the "link 10 s" log line)
     IPDGapMeter _txTcpGap;       // under _lock: gaps between messages sent over TCP
@@ -385,6 +386,23 @@ static uint32_t clientMs(void) { return (uint32_t)(uint64_t)(nowSec() * 1000.0);
     });
 }
 
+- (void)changeStreamMode:(IPDStreamMode)mode {
+    _streamMode = mode;
+    pthread_mutex_lock(&_lock);
+    BOOL live = _fd >= 0 && _ready;
+    pthread_mutex_unlock(&_lock);
+    if (!live) return; // the next HELLO carries it
+    // decided 2026-12-21: the session, its sound and input go on, only the host's stream changes size. An
+    // older host does not answer (it skips the message): then the session starts over, as it used to.
+    _modeAnswered = NO;
+    uint8_t m = mode;
+    [self send:C2H_STREAM_MODE payload:&m length:1];
+    [self log:[NSString stringWithFormat:@"stream mode %u asked in place", m]];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (!self->_modeAnswered) { [self log:@"stream mode: no answer from the host — a new session"]; [self restartSession]; }
+    });
+}
+
 - (void)restartSession {
     pthread_mutex_lock(&_lock);
     int fd = _fd;
@@ -403,7 +421,7 @@ static uint32_t clientMs(void) { return (uint32_t)(uint64_t)(nowSec() * 1000.0);
     } else {
         inet_ntop(AF_INET, &((struct sockaddr_in *)&peer)->sin_addr, ip, sizeof ip);
     }
-    [self log:[NSString stringWithFormat:@"restarting the session (low latency %@)", _lowLatency ? @"on" : @"off"]];
+    [self log:[NSString stringWithFormat:@"restarting the session (stream: %@)", _streamMode == IPDStreamLowLatency ? @"low latency" : _streamMode == IPDStreamBalanced ? @"balance" : @"full sharpness"]];
     [self connectToHost:@(ip) port:port byUser:YES]; // takes the session over from the running one
 }
 
@@ -853,8 +871,8 @@ static BOOL isLoopbackPeer(int fd) {
     // UI language iOS picked for the app: the host sends stats in the same language
     hello[7] = [NSBundle.mainBundle.preferredLocalizations.firstObject hasPrefix:@"ru"] ? 1 : 0;
     // flags: bit 0 — play system audio, bit 1 — Opus decoded here, bit 2 — recovery frames understood,
-    // bit 3 — low latency preferred (a smaller stream)
-    hello[8] = (_audioEnabled ? 1 : 0) | 2 | 4 | (_lowLatency ? 8 : 0);
+    // bit 3 — low latency preferred (a smaller stream), bits 3 and 4 — balance (a medium stream)
+    hello[8] = (_audioEnabled ? 1 : 0) | 2 | 4 | (_streamMode == IPDStreamLowLatency ? 8 : _streamMode == IPDStreamBalanced ? 8 | 16 : 0);
 }
 
 - (void)serve:(int)fd {
@@ -948,6 +966,15 @@ static BOOL isLoopbackPeer(int fd) {
                         });
                     }
                     break;
+                case H2C_STREAM_MODE: // the host's answer to a stream mode change in the running session
+                    if (plen >= 2) {
+                        _modeAnswered = YES;
+                        if (!pl[1]) { // this host cannot change the size in place: a new session, as before
+                            [self logLater:@"stream mode: the host needs a new session"];
+                            dispatch_async(dispatch_get_main_queue(), ^{ [self restartSession]; });
+                        }
+                    }
+                    break;
                 case H2C_INPUT_UDP:
                     _shownAt = plen >= 1 && (pl[0] & 1);
                     _udpInput = _udpMedia && _udpHostKnown;
@@ -1026,6 +1053,7 @@ static void udpLog(void *ctx, const char *message) {
     // and goes on when the same session sets UDP up again (after UDP_OFF)
     if (_upFresh) _upSeq = 0;
     _upFresh = NO;
+    _txUdpGap = (IPDGapMeter){0}; // the "link 10 s" line measures this run, not the time since the last one
     _udpFd = fd;
     IPDUdpRun *run = [IPDUdpRun new];
     run->done = dispatch_semaphore_create(0);

@@ -1,5 +1,6 @@
 // Panel listing computers found over Bonjour (_ipd-host._tcp): pick one to connect over Wi-Fi.
 #import <UIKit/UIKit.h>
+#import "IPDClient.h" // IPDStreamMode
 
 @interface IPDHostPicker : UIView
 @property (nonatomic, copy) void (^onConnect)(NSString *host, uint16_t port, NSString *name, BOOL byUser);
@@ -7,8 +8,8 @@
 @property (nonatomic, copy) void (^onKeyboard)(void);   // the keyboard icon (top right, while connected)
 @property (nonatomic, copy) void (^onStats)(BOOL shown); // the statistics icon (top right) was toggled
 @property (nonatomic) BOOL statsShown;                  // the statistics icon is lit
-@property (nonatomic, copy) void (^onLowLatency)(BOOL on); // the speedometer icon (top right) was toggled
-@property (nonatomic) BOOL lowLatency;                  // the speedometer icon is lit
+@property (nonatomic, copy) void (^onStreamMode)(IPDStreamMode mode); // the speedometer icon (top right) was tapped
+@property (nonatomic) IPDStreamMode streamMode;                       // where its needle stands
 @property (nonatomic) BOOL connected;           // adds a "Disconnect" row and the keyboard icon
 @property (nonatomic) int sleepMinutes;         // the disconnect timer row: 0 off, else minutes
 @property (nonatomic, copy) void (^onSleepTimer)(int minutes); // the row was tapped (next choice)

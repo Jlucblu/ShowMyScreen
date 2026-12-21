@@ -37,7 +37,7 @@ void ipd_icon_keyboard(CGContextRef c, CGFloat s, CGColorRef color) {
     CGContextFillPath(c);
 }
 
-void ipd_icon_speed(CGContextRef c, CGFloat s, CGColorRef color) {
+void ipd_icon_speed(CGContextRef c, CGFloat s, CGColorRef color, int position) {
     CGFloat cx = 0.5 * s, cy = 0.64 * s, r = 0.4 * s, lw = 0.07 * s;
     CGContextSetStrokeColorWithColor(c, color);
     CGContextSetFillColorWithColor(c, color);
@@ -54,8 +54,9 @@ void ipd_icon_speed(CGContextRef c, CGFloat s, CGColorRef color) {
     }
     CGContextSetLineWidth(c, lw * 0.7);
     CGContextStrokePath(c);
-    // the needle, far to the right
-    double a = 1.8 * M_PI;
+    // the needle, on the tick of the position (out of range: clamped)
+    int p = position < 0 ? 0 : position > 2 ? 2 : position;
+    double a = M_PI + 0.35 + p * (M_PI - 0.7) / 2;
     CGContextSetLineWidth(c, lw);
     CGContextMoveToPoint(c, cx, cy);
     CGContextAddLineToPoint(c, cx + cos(a) * r * 0.85, cy + sin(a) * r * 0.85);

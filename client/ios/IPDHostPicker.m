@@ -18,6 +18,7 @@ static UIImage *iconImage(CGFloat s, void (^draw)(CGContextRef c)) {
 @implementation IPDHostPicker {
     UILabel *_title, *_message, *_hint;
     UIButton *_keyboardButton, *_statsButton, *_speedButton;
+    UIImage *_speedImages[3]; // the needle at position 0, 1, 2
     UITableView *_table;
     NSNetServiceBrowser *_browser;
     NSMutableArray<NSNetService *> *_services;
@@ -54,13 +55,12 @@ static UIImage *iconImage(CGFloat s, void (^draw)(CGContextRef c)) {
         _statsButton.accessibilityLabel = NSLocalizedString(@"Statistics", nil);
         [_statsButton addTarget:self action:@selector(statsTapped) forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:_statsButton];
-        // lit: low latency (a smaller stream the iPad decodes faster, a softer picture); dim: full sharpness
-        UIImage *fast = iconImage(s, ^(CGContextRef c) { ipd_icon_speed(c, s, UIColor.whiteColor.CGColor); });
-        UIImage *sharp = iconImage(s, ^(CGContextRef c) { ipd_icon_speed(c, s, [UIColor colorWithWhite:1 alpha:0.35].CGColor); });
+        // the stream mode: the needle left (low latency), on top (balance) or right (full sharpness)
+        for (int p = 0; p < 3; p++)
+            _speedImages[p] = iconImage(s, ^(CGContextRef c) { ipd_icon_speed(c, s, UIColor.whiteColor.CGColor, p); });
         _speedButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        [_speedButton setImage:sharp forState:UIControlStateNormal];
-        [_speedButton setImage:fast forState:UIControlStateSelected];
-        _speedButton.accessibilityLabel = NSLocalizedString(@"Low latency", nil);
+        [_speedButton setImage:_speedImages[2] forState:UIControlStateNormal];
+        _speedButton.accessibilityLabel = NSLocalizedString(@"Stream mode", nil);
         [_speedButton addTarget:self action:@selector(speedTapped) forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:_speedButton];
 
@@ -115,16 +115,23 @@ static UIImage *iconImage(CGFloat s, void (^draw)(CGContextRef c)) {
     if (self.onStats) self.onStats(self.statsShown);
 }
 
-- (void)setLowLatency:(BOOL)on {
-    _lowLatency = on;
-    _speedButton.selected = on;
+// the needle's position for a mode: left low latency, top balance, right full sharpness
+static int needle(IPDStreamMode m) { return m == IPDStreamLowLatency ? 0 : m == IPDStreamBalanced ? 1 : 2; }
+
+- (void)setStreamMode:(IPDStreamMode)mode {
+    _streamMode = mode;
+    [_speedButton setImage:_speedImages[needle(mode)] forState:UIControlStateNormal];
 }
 
+// a tap moves the needle one tick to the right: low latency → balance → full sharpness → low latency
 - (void)speedTapped {
-    self.lowLatency = !self.lowLatency;
-    self.message = self.lowLatency ? NSLocalizedString(@"Low latency: a smaller picture the iPad decodes faster, a little softer.", nil)
-                                   : NSLocalizedString(@"Full sharpness: the largest picture the iPad can decode.", nil);
-    if (self.onLowLatency) self.onLowLatency(self.lowLatency);
+    IPDStreamMode next = self.streamMode == IPDStreamLowLatency ? IPDStreamBalanced
+                       : self.streamMode == IPDStreamBalanced ? IPDStreamQuality : IPDStreamLowLatency;
+    self.streamMode = next;
+    self.message = next == IPDStreamLowLatency ? NSLocalizedString(@"Low latency: a smaller picture the iPad decodes faster, a little softer.", nil)
+                 : next == IPDStreamBalanced   ? NSLocalizedString(@"Balance: a medium picture, sharper than low latency, decoded with room to spare.", nil)
+                                               : NSLocalizedString(@"Full sharpness: the largest picture the iPad can decode.", nil);
+    if (self.onStreamMode) self.onStreamMode(next);
 }
 
 - (void)setSleepMinutes:(int)minutes {

@@ -9,7 +9,8 @@
 #import "IPDSleepTimer.h"
 
 static NSString *const kStatsHiddenKey = @"statsHidden";
-static NSString *const kLowLatencyKey = @"lowLatency";
+static NSString *const kLowLatencyKey = @"lowLatency"; // before the stream modes: YES = low latency
+static NSString *const kStreamModeKey = @"streamMode";   // IPDStreamMode
 static NSString *const kSleepMinutesKey = @"sleepMinutes"; // the disconnect timer, 0 = off
 static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the last Wi-Fi computer
 
@@ -97,7 +98,10 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     _client.screenHeight = (uint16_t)MIN(px.width, px.height);
     _client.maxFps = 60;
     _client.audioEnabled = YES;
-    _client.lowLatency = [NSUserDefaults.standardUserDefaults boolForKey:kLowLatencyKey];
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    if ([ud objectForKey:kStreamModeKey]) _client.streamMode = (IPDStreamMode)[ud integerForKey:kStreamModeKey];
+    else _client.streamMode = [ud boolForKey:kLowLatencyKey] ? IPDStreamLowLatency : IPDStreamQuality; // the old switch
+    if (_client.streamMode > IPDStreamLowLatency) _client.streamMode = IPDStreamQuality;
     _client.deviceName = UIDevice.currentDevice.name;
     _mouse = [[IPDTouchMouse alloc] initWithView:self.view client:_client];
     __weak IPDViewController *weakSelf = self;
@@ -112,8 +116,8 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
     _picker.onKeyboard = ^{ [weakSelf showKeyboard]; };
     _picker.statsShown = !_statsHidden;
     _picker.onStats = ^(BOOL shown) { [weakSelf setStatsShown:shown]; };
-    _picker.lowLatency = _client.lowLatency;
-    _picker.onLowLatency = ^(BOOL on) { [weakSelf setLowLatency:on]; };
+    _picker.streamMode = _client.streamMode;
+    _picker.onStreamMode = ^(IPDStreamMode mode) { [weakSelf setStreamMode:mode]; };
     _sleepMinutes = (int)[NSUserDefaults.standardUserDefaults integerForKey:kSleepMinutesKey];
     _picker.sleepMinutes = _sleepMinutes;
     _picker.onSleepTimer = ^(int minutes) { [weakSelf setSleepMinutes:minutes]; };
@@ -531,15 +535,17 @@ static const NSTimeInterval kBackgroundGrace = 30;
 
 // The stream size is fixed for a session: a change starts it over with the same computer (the virtual
 // display stays; only capture restarts).
-- (void)setLowLatency:(BOOL)on {
-    [NSUserDefaults.standardUserDefaults setBool:on forKey:kLowLatencyKey];
-    _client.lowLatency = on;
+- (void)setStreamMode:(IPDStreamMode)mode {
+    [NSUserDefaults.standardUserDefaults setInteger:mode forKey:kStreamModeKey];
     if (_client.connected) {
-        // the panel closes when the session is back and takes its message along: say it over the picture
-        _modeToast = on ? NSLocalizedString(@"Mode: low latency", nil) : NSLocalizedString(@"Mode: full sharpness", nil);
-        _restartUntil = [NSDate dateWithTimeIntervalSinceNow:3];
-        [_client restartSession];
+        // the session and its sound go on, the host changes the stream's size (an older host: a new session,
+        // and the picture is kept meanwhile)
+        [self showToast:mode == IPDStreamLowLatency ? NSLocalizedString(@"Mode: low latency", nil)
+                      : mode == IPDStreamBalanced   ? NSLocalizedString(@"Mode: balance", nil)
+                                                    : NSLocalizedString(@"Mode: full sharpness", nil)];
+        _restartUntil = [NSDate dateWithTimeIntervalSinceNow:5];
     }
+    [_client changeStreamMode:mode];
 }
 
 #pragma mark - disconnect timer

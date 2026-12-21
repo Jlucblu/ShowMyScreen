@@ -75,6 +75,16 @@ pub struct Lease<'a> {
     pipe: Option<Pipeline>,
 }
 
+impl Lease<'_> {
+    /// The stream changed size during the session: a reconnect reuses the pipeline only at that size.
+    pub fn set_size(&mut self, width: u32, height: u32) {
+        if let Some(p) = self.pipe.as_mut() {
+            p.params.width = width;
+            p.params.height = height;
+        }
+    }
+}
+
 impl std::ops::Deref for Lease<'_> {
     type Target = Pipeline;
     fn deref(&self) -> &Pipeline {

@@ -11,7 +11,7 @@ Every message is `u32 BE length (type + payload)` · `u8 type` · payload. All i
 ## Client → host
 | Type | Name | Payload |
 |---|---|---|
-| 0x01 | HELLO | u16 version · u16 screen width px · u16 screen height px · u8 max fps · *optional: u8 language (1 = Russian, otherwise English) · u8 flags (bit 0 = plays audio, bit 1 = decodes Opus, bit 2 = takes recovery frames, bit 3 = prefers low latency: the host sends a smaller stream, at most 1280×960 pixels, which the iPad 4 decodes ~4 ms faster)* |
+| 0x01 | HELLO | u16 version · u16 screen width px · u16 screen height px · u8 max fps · *optional: u8 language (1 = Russian, otherwise English) · u8 flags (bit 0 = plays audio, bit 1 = decodes Opus, bit 2 = takes recovery frames, bit 3 = prefers low latency: the host sends a smaller stream, at most 1280×960 pixels, which the iPad 4 decodes ~4 ms faster; bit 4 = balance: at most 1440×1080 pixels, exact aspect ratio and whole macroblocks (1408×1056 for the iPad 4), sent together with bit 3 so that an older host, which knows only bit 3, sends its smaller stream)* |
 | 0x02 | FRAME_SHOWN | u32 frame_id — the frame was handed to the display layer · *optional: u32 client clock, ms, when it was (the same clock as POINTER's)* |
 | 0x03 | PONG | u64 — echo of the PING value |
 | 0x04 | KEYFRAME_REQ | *optional: u8 1 = the decoder was reset and needs a real keyframe* — a frame was lost (see Recovery frames) |
@@ -21,6 +21,7 @@ Every message is `u32 BE length (type + payload)` · `u8 type` · payload. All i
 | 0x08 | KEY_TEXT | UTF-8 text typed on the iPad (inserted as characters, independent of the keyboard layout) |
 | 0x18 | LOG | UTF-8 line from the client (diagnostics; the host prints it as "iPad: …") |
 | 0x1A | LEAVING | — the user picked another computer; this session is about to end. A host on the cable then leaves the iPad alone until it is plugged in again |
+| 0x1B | STREAM_MODE | u8 mode (0 full sharpness, 1 balance, 2 low latency) — change the stream size in the running session: the host answers STREAM_MODE; no answer within 1.5 s (an older host): the client starts a new session with the mode in HELLO |
 | 0x19 | WAKE | — wake the computer's sleeping screens (a touch on the dark iPad) |
 | 0x09 | KEY | u16 USB HID usage (page 7: letters, Enter, Esc, arrows, F-keys…) · u8 modifiers (bit 0 Ctrl, 1 Shift, 2 Alt/Option, 3 Cmd/Win; by position, mapped by the host to its own keys: bit 4 the key next to Ctrl — Win/Super on a PC, ⌥ on a Mac; bit 5 the one after — Alt on a PC, ⌘ on a Mac) — a press (down + up) |
 
@@ -35,6 +36,7 @@ Every message is `u32 BE length (type + payload)` · `u8 type` · payload. All i
 | 0x86 | AUDIO | codec 0: PCM, signed 16-bit **little-endian**, interleaved (~5 ms per message); codec 1: one Opus packet (10 ms, CELT low-delay, ~192 kbit/s stereo) |
 | 0x87 | AUDIO_STATE | u8 audio mode now in effect (reply to AUDIO_MODE, once after HELLO, and when the computer's menu switches it) |
 | 0x8B | INPUT_UDP | — the client's datagrams arrive (see UDP input); sent once per UDP setup · *optional: u8 flags, bit 0 = the host takes 0x24 "shown at" datagrams* |
+| 0x8C | STREAM_MODE | u8 mode · u8 applied — 1: the stream changed size in place (the next frame is a keyframe of the new size with its SPS/PPS; the session, its sound and input go on), 0: not on this host — the client starts a new session |
 | 0x8A | SLEEP | u8 1 = the computer's screens are asleep (or the computer is going to sleep), 0 = awake. Sent after HELLO and on every change; the client goes dark and lets the iPad lock itself, and its next touch sends WAKE instead of a click |
 
 ## Secure channel (network connections)

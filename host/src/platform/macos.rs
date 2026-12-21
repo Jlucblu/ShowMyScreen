@@ -36,6 +36,7 @@ extern "C" {
     fn ipd_mac_stream_request_recovery(h: *mut c_void) -> i32;
     fn ipd_mac_stream_ack_ltr(h: *mut c_void, token: i64);
     fn ipd_mac_stream_set_bitrate(h: *mut c_void, kbps: u32);
+    fn ipd_mac_stream_resize(h: *mut c_void, w: u32, h_: u32) -> i32;
     fn ipd_mac_stream_stop(h: *mut c_void);
     fn ipd_mac_stream_alive(h: *mut c_void) -> i32;
     fn ipd_mac_pointer(display: u32, action: i32, button: i32, x: f64, y: f64);
@@ -269,6 +270,9 @@ impl Stream for MacStream {
     }
     fn set_bitrate(&self, kbps: u32) {
         unsafe { ipd_mac_stream_set_bitrate(self.handle, kbps) }
+    }
+    fn resize(&self, width: u32, height: u32) -> bool {
+        unsafe { ipd_mac_stream_resize(self.handle, width, height) != 0 }
     }
     fn pointer(&self, action: PointerAction, button: MouseButton, x: f64, y: f64) {
         let a = match action {

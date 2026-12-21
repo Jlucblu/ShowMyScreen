@@ -115,6 +115,11 @@ pub trait Stream: Send + Sync + crate::keys::Keys {
     fn ack_ltr(&self, _token: i64) {}
     /// change the target bitrate without restarting the stream
     fn set_bitrate(&self, kbps: u32);
+    /// Changes the stream's size in place (the session, its sound and input go on; the next frame is a
+    /// keyframe of the new size). False where the platform cannot: the client then restarts the session.
+    fn resize(&self, _width: u32, _height: u32) -> bool {
+        false
+    }
     /// x, y are screen fractions 0..1
     fn pointer(&self, action: PointerAction, button: MouseButton, x: f64, y: f64);
     /// content offset in screen fractions; dy > 0 moves content down

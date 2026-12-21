@@ -26,6 +26,8 @@ pub mod c2h {
     pub const LOG: u8 = 0x18;
     pub const WAKE: u8 = 0x19;
     pub const LEAVING: u8 = 0x1A;
+    /// u8 stream mode (0 full sharpness, 1 balance, 2 low latency): change the stream size in the running session
+    pub const STREAM_MODE: u8 = 0x1B;
 }
 
 pub mod h2c {
@@ -44,6 +46,8 @@ pub mod h2c {
     pub const UDP_READY: u8 = 0x89;
     pub const SLEEP: u8 = 0x8A;
     pub const INPUT_UDP: u8 = 0x8B;
+    /// u8 mode · u8 applied (1: the stream changed size in place, 0: not here — restart the session)
+    pub const STREAM_MODE: u8 = 0x8C;
 }
 
 /// Writes a message with a single write to avoid small packets.
@@ -92,6 +96,8 @@ pub struct Hello {
     pub recovery: bool,
     /// flags bit 3: the client prefers low latency to sharpness (a smaller stream decodes faster)
     pub low_latency: bool,
+    /// flags bit 4: between the two — a stream of at most 1440×1080 (sent with bit 3, see PROTOCOL.md)
+    pub balanced: bool,
 }
 
 impl Hello {
@@ -109,6 +115,7 @@ impl Hello {
             opus: p.get(8).is_some_and(|f| f & 2 != 0),
             recovery: p.get(8).is_some_and(|f| f & 4 != 0),
             low_latency: p.get(8).is_some_and(|f| f & 8 != 0),
+            balanced: p.get(8).is_some_and(|f| f & 16 != 0),
         })
     }
 }
@@ -128,5 +135,25 @@ impl AudioMode {
             1 => AudioMode::Ipad,
             _ => AudioMode::Computer,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hello(flags: u8) -> Hello {
+        Hello::parse(&[0, 2, 8, 0, 6, 0, 60, 0, flags]).unwrap()
+    }
+
+    #[test]
+    fn stream_modes_in_hello() {
+        assert!(!hello(0).low_latency && !hello(0).balanced); // quality
+        assert!(hello(8).low_latency && !hello(8).balanced); // low latency
+        // balance sets bit 3 too: an older host, which knows only bit 3, then sends its low-latency
+        // stream, the nearer of its two
+        let b = hello(8 | 16);
+        assert!(b.balanced);
+        assert!(Hello::parse(&[0, 2, 8, 0, 6, 0, 60]).is_ok_and(|h| !h.balanced && !h.low_latency)); // old clients
     }
 }

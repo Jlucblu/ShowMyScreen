@@ -252,6 +252,8 @@ static CGRect gFrame; // defined below with the input code: pointer events since
     uint64_t _paceNext, _periodUs;
     BOOL _held;
     uint32_t _displayID;           // for restarting capture
+    uint32_t _fps, _kbps;          // for a new encoder when the size changes (_q)
+    BOOL _lowLatencyRC;            // the encoder runs low-latency rate control
     SCStreamConfiguration *_cfg;
     // _q only: one restart at a time (the watchdog and didStopWithError both start one); a newer one
     // makes the steps of an older one stop
@@ -531,6 +533,9 @@ void *ipd_mac_stream_start(uint32_t displayID, uint32_t w, uint32_t h, uint32_t 
         // being a keyframe (host/macos/ltr-check.sh shows it on this encoder)
         s->_ltrAcks = [NSMutableArray array];
         s->_ltr = ipdConfigureEncoder(e, fps, kbps, lowLatency);
+        s->_fps = fps;
+        s->_kbps = kbps;
+        s->_lowLatencyRC = lowLatency;
         VTCompressionSessionPrepareToEncodeFrames(e);
         fprintf(stderr, "encoder: H.264 %ux%u, %s%s\n", w, h, lowLatency ? "low-latency rate control" : "normal rate control (low-latency unavailable)",
                 s->_ltr ? ", long-term references" : "");
@@ -599,8 +604,45 @@ void ipd_mac_stream_set_bitrate(void *h, uint32_t kbps) {
     IPDStream *s = (__bridge IPDStream *)h;
     dispatch_async(s->_q, ^{
         if (atomic_load(&s->_stopped) || !s->_enc) return;
+        s->_kbps = kbps;
         ipdSetBitrate(s->_enc, kbps);
     });
+}
+
+// A new stream size in the running session (STREAM_MODE): a new encoder of that size, capture reconfigured in
+// place (no new SCStream), and a keyframe next — the virtual display, the session and its sound go on. Until
+// capture delivers the new size, VideoToolbox scales what comes. 1 on success.
+int ipd_mac_stream_resize(void *h, uint32_t w, uint32_t hh) {
+    IPDStream *s = (__bridge IPDStream *)h;
+    __block int ok = 0;
+    dispatch_sync(s->_q, ^{
+        if (atomic_load(&s->_stopped)) return;
+        NSDictionary *spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl: @YES};
+        VTCompressionSessionRef e = NULL;
+        OSStatus st = VTCompressionSessionCreate(NULL, w, hh, kCMVideoCodecType_H264, s->_lowLatencyRC ? (__bridge CFDictionaryRef)spec : NULL,
+                                                 NULL, NULL, encoderOutput, (__bridge void *)s, &e);
+        if (st != noErr || !e) { fprintf(stderr, "resize: VTCompressionSessionCreate %d\n", (int)st); return; }
+        BOOL ltr = ipdConfigureEncoder(e, s->_fps, s->_kbps, s->_lowLatencyRC);
+        VTCompressionSessionPrepareToEncodeFrames(e);
+        VTCompressionSessionRef old = s->_enc;
+        VTCompressionSessionCompleteFrames(old, kCMTimeInvalid); // the old size's last frames go out first
+        s->_enc = e;
+        s->_ltr = ltr;
+        @synchronized (s->_ltrAcks) { [s->_ltrAcks removeAllObjects]; } // tokens of the old encoder
+        VTCompressionSessionInvalidate(old);
+        CFRelease(old);
+        atomic_store(&s->_forceRefresh, false);
+        atomic_store(&s->_forceKey, true);
+        s->_paceNext = 0;
+        s->_cfg.width = w;
+        s->_cfg.height = hh;
+        [s->_stream updateConfiguration:s->_cfg completionHandler:^(NSError *err) {
+            if (err) fprintf(stderr, "resize: capture reconfiguration: %s\n", err.localizedDescription.UTF8String);
+        }];
+        fprintf(stderr, "encoder: H.264 %ux%u (resized in place)%s\n", w, hh, ltr ? ", long-term references" : "");
+        ok = 1;
+    });
+    return ok;
 }
 
 void ipd_mac_stream_request_keyframe(void *h) {

@@ -25,6 +25,9 @@
 "Low latency" = "Low latency";
 "Mode: low latency" = "Mode: low latency";
 "Mode: full sharpness" = "Mode: full sharpness";
+"Mode: balance" = "Mode: balance";
+"Stream mode" = "Stream mode";
+"Balance: a medium picture, sharper than low latency, decoded with room to spare." = "Balance: a medium picture, sharper than low latency, decoded with room to spare.";
 "Low latency: a smaller picture the iPad decodes faster, a little softer." = "Low latency: a smaller picture the iPad decodes faster, a little softer.";
 "Full sharpness: the largest picture the iPad can decode." = "Full sharpness: the largest picture the iPad can decode.";
 "“%@” wants to show its screen here" = "“%@” wants to show its screen here";

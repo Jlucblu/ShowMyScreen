@@ -9,8 +9,9 @@
 void ipd_icon_stats(CGContextRef c, CGFloat s, CGColorRef color);
 // A keyboard: rounded outline, two rows of keys and a space bar.
 void ipd_icon_keyboard(CGContextRef c, CGFloat s, CGColorRef color);
-// A speedometer, the needle far right: the low-latency mode (a smaller, faster stream).
-void ipd_icon_speed(CGContextRef c, CGFloat s, CGColorRef color);
+// A speedometer for the stream mode, the needle on one of its three ticks: position 0 left (low latency,
+// the smallest stream), 1 the top (balance), 2 right (full sharpness).
+void ipd_icon_speed(CGContextRef c, CGFloat s, CGColorRef color, int position);
 // A stopwatch: the disconnect timer.
 void ipd_icon_timer(CGContextRef c, CGFloat s, CGColorRef color);
 // A battery w × h (about 2:1): a bolt while charging, otherwise filled to level (0…1; < 0 = unknown).

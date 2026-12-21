@@ -41,8 +41,11 @@ typedef NS_ENUM(uint8_t, IPDMouseButton) { IPDMouseLeft = 0, IPDMouseRight = 1, 
 @property (nonatomic) uint8_t maxFps;
 // Ask the host for system audio and play it (set before -start).
 @property (nonatomic) BOOL audioEnabled;
-// Ask the host for a smaller stream (HELLO flags bit 3): the iPad 4 decodes it faster. Read at each HELLO.
-@property (nonatomic) BOOL lowLatency;
+// The stream size asked for (HELLO flags, read at each HELLO): full sharpness; balance, a medium stream (bits
+// 3 and 4: an older host knows only bit 3 and sends its small one); low latency, a small stream the iPad 4
+// decodes fastest (bit 3).
+typedef NS_ENUM(uint8_t, IPDStreamMode) { IPDStreamQuality = 0, IPDStreamBalanced = 1, IPDStreamLowLatency = 2 };
+@property (nonatomic) IPDStreamMode streamMode;
 // Name other computers see while pairing.
 @property (nonatomic, copy) NSString *deviceName;
 
@@ -63,9 +66,13 @@ typedef NS_ENUM(uint8_t, IPDMouseButton) { IPDMouseLeft = 0, IPDMouseRight = 1, 
 // End the current session. Over the cable the computer's immediate redial is refused (BUSY), so the
 // session stays ended until the cable is plugged in again or the iPad picks that computer over Wi-Fi.
 - (void)disconnect;
-// Starts the session with the same computer over again (a new HELLO, e.g. after lowLatency changed):
+// Starts the session with the same computer over again (a new HELLO, e.g. after streamMode changed):
 // over Wi-Fi it dials the computer again, over USB the computer dials back by itself.
 - (void)restartSession;
+// A new stream mode: in the running session the host changes the stream's size in place (the session and its
+// sound go on); a host that cannot, or does not answer within 1.5 s, gets a new session. Without a session
+// the next HELLO carries it.
+- (void)changeStreamMode:(IPDStreamMode)mode;
 // Removes the image kept by a restart (the restarted session did not come back).
 - (void)clearPicture;
 @property (nonatomic, readonly) BOOL connected;
