@@ -6,6 +6,7 @@
 //!   GStreamer: appsrc → VA-API scaler + H.264 encoder (x264 as a fallback) → appsink;
 //! - system audio: the default sink's monitor through PipeWire, muted locally with wpctl.
 use super::gst::{self, Element, Pipeline};
+use super::ScrollPhase;
 use super::{AudioCapture, AudioPacket, Display, DisplayOptions, Event, MouseButton, PointerAction, Sink, Stream, StreamParams};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
@@ -296,19 +297,19 @@ impl Display for LinuxDisplay {
         let (node, fps, params) = (self.node, self.refresh.max(p.fps), *p);
         // frames come from linux_pw.c at most fps a second (the framerate in the caps is what the
         // encoder spreads the bitrate over); a frame that finds the encoder busy replaces the queued one
-        let describe = move |kbps: u32| {
+        let describe = move |kbps: u32, (width, height): (u32, u32)| {
             format!(
                 "appsrc name=src is-live=true format=time do-timestamp=true max-buffers=1 leaky-type=upstream \
                  caps=video/x-raw,format=BGRx,width={pw},height={ph},framerate={fps}/1 ! {enc} ! \
                  h264parse ! video/x-h264,stream-format=avc,alignment=au ! \
                  appsink name=sink sync=false max-buffers=4",
-                enc = encoder_chain(&StreamParams { bitrate_kbps: kbps, ..params })
+                enc = encoder_chain(&StreamParams { bitrate_kbps: kbps, width, height, ..params })
             )
         };
         let kept = still_listed(self.monitor.lock().unwrap_or_else(|e| e.into_inner()).clone(), &connectors(&self.conn));
         let before = kept.as_ref().map(|(_, b)| b.clone()).unwrap_or_else(|| snapshot(&self.conn));
         let source = PwSource { node, w: pw, h: ph, fps };
-        let capture = Arc::new(Capture::start(Box::new(describe), source, p.bitrate_kbps)?);
+        let capture = Arc::new(Capture::start(Box::new(describe), source, p.bitrate_kbps, (p.width, p.height))?);
         let (connector, scale) = match kept {
             Some((c, _)) => {
                 let s = scale_of(&self.conn, &c).unwrap_or(1.0);
@@ -367,17 +368,22 @@ impl Display for LinuxDisplay {
                 }
             })?
         };
-        Ok(Box::new(LinuxStream { capture, stop, dead: self.dead.clone(), threads: Mutex::new(vec![pull, watch]), input, logical }))
+        Ok(Box::new(LinuxStream { capture, stop, dead: self.dead.clone(), threads: Mutex::new(vec![pull, watch]), input, scroll_away: AtomicBool::new(false), logical }))
     }
     fn describe(&self) -> String {
         format!("Mutter virtual monitor {}x{} px (scale {}), PipeWire node {}", self.px.0, self.px.1, self.scale, self.node)
     }
 }
 
+type Describe = Box<dyn Fn(u32, (u32, u32)) -> String + Send + Sync>;
+
 /// The capture + encoder pipeline, rebuilt on demand (see restart).
 struct Capture {
-    describe: Box<dyn Fn(u32) -> String + Send + Sync>,
+    /// the pipeline for a bitrate (kbit/s) and a stream size
+    describe: Describe,
     source: PwSource,
+    /// the stream's size; a change is taken up by the next rebuild
+    size: Mutex<(u32, u32)>,
     kbps: std::sync::atomic::AtomicU32,
     /// the bitrate the encoder has now, and when it was set
     applied: Mutex<(u32, Instant)>,
@@ -416,6 +422,7 @@ extern "C" {
     fn ipd_pw_stop(p: *mut IpdPw);
     fn ipd_pw_failed(p: *mut IpdPw) -> i32;
     fn ipd_pw_kick(p: *mut IpdPw);
+    fn ipd_pw_cursor_left(p: *mut IpdPw) -> i32;
     fn ipd_pw_compose(p: *mut IpdPw, dst: *mut u8, stride: i32);
 }
 
@@ -449,6 +456,9 @@ unsafe impl Sync for PwStream {}
 impl PwStream {
     fn start(s: PwSource, appsrc: Arc<Element>) -> Result<PwStream> {
         let ctx = Box::into_raw(Box::new(EmitCtx { appsrc, size: Mutex::new((s.w as i32, s.h as i32)), fps: s.fps }));
+        if cfg!(test) {
+            return Ok(PwStream { p: std::ptr::null_mut(), ctx }); // tests have no virtual monitor to connect to
+        }
         let mut err = [0u8; 256];
         let p = unsafe { ipd_pw_start(s.node, s.w as i32, s.h as i32, s.fps as i32, on_emit, ctx as *mut _, 5000, err.as_mut_ptr(), err.len()) };
         if p.is_null() {
@@ -486,13 +496,13 @@ impl Capture {
         let pw = PwStream::start(source, src)?;
         Ok(Running { pw, pipe, enc, sink, nv: desc.contains("nvh264enc") })
     }
-    fn start(describe: Box<dyn Fn(u32) -> String + Send + Sync>, source: PwSource, kbps: u32) -> Result<Capture> {
-        let mut desc = describe(kbps);
+    fn start(describe: Describe, source: PwSource, kbps: u32, size: (u32, u32)) -> Result<Capture> {
+        let mut desc = describe(kbps, size);
         let r = match Self::launch(&desc, source) {
             Err(e) if desc.contains("nvh264enc") => {
                 eprintln!("capture: NVENC unavailable ({e:#}) — using VA-API");
                 NV_FAILED.store(true, Ordering::SeqCst);
-                desc = describe(kbps);
+                desc = describe(kbps, size);
                 Self::launch(&desc, source)?
             }
             r => r?,
@@ -502,6 +512,7 @@ impl Capture {
         Ok(Capture {
             describe,
             source,
+            size: Mutex::new(size),
             kbps: kbps.into(),
             applied: Mutex::new((kbps, Instant::now())),
             restarts_on_change,
@@ -512,21 +523,32 @@ impl Capture {
     fn restart(&self) {
         self.rebuild.store(true, Ordering::SeqCst);
     }
+    /// The cursor has moved from the virtual monitor to another one (false while that is not known).
+    fn cursor_left(&self) -> bool {
+        self.cur.try_lock().is_ok_and(|r| unsafe { ipd_pw_cursor_left(r.pw.p) != 0 })
+    }
+    /// A new stream size: the encoder is made anew (~200 ms), the virtual monitor and the session stay.
+    fn resize(&self, width: u32, height: u32) {
+        *self.size.lock().unwrap_or_else(|e| e.into_inner()) = (width, height); // before the flag: the rebuild reads it after
+        self.restart();
+    }
     /// Hands the target bitrate to the encoder. VA-API encoders restart their sequence (a full
     /// keyframe) on every change, which on Wi-Fi feeds the congestion the change reacts to; so
     /// there small changes wait for a keyframe that is sent anyway, and only a sharp drop (40%+)
     /// goes through at once, at most every 3 s. x264 changes the rate in place.
     fn apply_bitrate(&self, keyframe_coming: bool) {
-        let want = self.kbps.load(Ordering::SeqCst);
+        // the lock order is cur, then applied, as in maybe_rebuild (the other way round the two hung)
+        let r = self.cur.lock().unwrap_or_else(|e| e.into_inner());
         let mut a = self.applied.lock().unwrap_or_else(|e| e.into_inner());
+        let want = self.kbps.load(Ordering::SeqCst);
         if a.0 == want {
             return;
         }
         let sharp_drop = (want as u64) * 100 <= (a.0 as u64) * 60 && a.1.elapsed() > Duration::from_secs(3);
-        if self.restarts_on_change && !self.uses_nv() && !keyframe_coming && !sharp_drop {
+        if self.restarts_on_change && !r.nv && !keyframe_coming && !sharp_drop {
             return;
         }
-        self.running().1.set_uint("bitrate", want);
+        r.enc.set_uint("bitrate", want);
         *a = (want, Instant::now());
     }
     /// The PipeWire stream died (the monitor went away, PipeWire restarted).
@@ -558,7 +580,8 @@ impl Capture {
         unsafe { ipd_pw_stop(std::mem::replace(&mut r.pw.p, std::ptr::null_mut())) };
         let _ = r.pipe.set_null();
         let kbps = self.kbps.load(Ordering::SeqCst);
-        match Self::launch(&(self.describe)(kbps), self.source) {
+        let size = *self.size.lock().unwrap_or_else(|e| e.into_inner());
+        match Self::launch(&(self.describe)(kbps, size), self.source) {
             Ok(n) => {
                 *r = n;
                 *self.applied.lock().unwrap_or_else(|e| e.into_inner()) = (kbps, Instant::now());
@@ -653,11 +676,26 @@ struct LinuxStream {
     dead: Arc<AtomicBool>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     input: Input,
+    /// the last scroll of the fingers was on another screen (see axis)
+    scroll_away: AtomicBool,
     /// the monitor's size in logical pixels (pointer coordinates)
     logical: Arc<Mutex<(f64, f64)>>,
 }
 
 impl LinuxStream {
+    /// Presses or releases a button where the cursor is.
+    fn press(&self, action: PointerAction, button: MouseButton) {
+        let code = match button {
+            MouseButton::Left => BTN_LEFT,
+            MouseButton::Right => BTN_RIGHT,
+            MouseButton::Middle => BTN_MIDDLE,
+        };
+        match action {
+            PointerAction::Move => {}
+            PointerAction::Down => self.input.button(code, true),
+            PointerAction::Up => self.input.button(code, false),
+        }
+    }
     fn logical(&self) -> (f64, f64) {
         *self.logical.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -693,26 +731,35 @@ impl Stream for LinuxStream {
         self.capture.kbps.store(kbps, Ordering::SeqCst);
         self.capture.apply_bitrate(false);
     }
+    fn resize(&self, width: u32, height: u32) -> bool {
+        self.capture.resize(width, height);
+        true
+    }
     fn pointer(&self, action: PointerAction, button: MouseButton, x: f64, y: f64) {
         let (lw, lh) = self.logical();
         // just inside the edge: Mutter ignores a position exactly on the far border
         let (x, y) = (x.clamp(0.0, 1.0) * (lw - 0.01), y.clamp(0.0, 1.0) * (lh - 0.01));
         self.input.motion(x, y);
-        let code = match button {
-            MouseButton::Left => BTN_LEFT,
-            MouseButton::Right => BTN_RIGHT,
-            MouseButton::Middle => BTN_MIDDLE,
-        };
-        match action {
-            PointerAction::Move => {}
-            PointerAction::Down => self.input.button(code, true),
-            PointerAction::Up => self.input.button(code, false),
+        self.press(action, button);
+    }
+    fn relative_pointer(&self) -> bool {
+        true
+    }
+    fn pointer_rel(&self, action: PointerAction, button: MouseButton, dx: f64, dy: f64) {
+        // Mutter moves the cursor on from where it is, across all screens, as the computer's own mouse does
+        if dx != 0.0 || dy != 0.0 {
+            let (lw, lh) = self.logical();
+            self.input.call("NotifyPointerMotionRelative", &(dx * lw, dy * lh));
         }
+        self.press(action, button);
     }
     fn scroll(&self, dx: f64, dy: f64) {
-        // Mutter: positive dy scrolls down (content moves up) — the opposite of the protocol
-        let (lw, lh) = self.logical();
-        self.input.call("NotifyPointerAxis", &(-dx * lw, -dy * lh, AXIS_FINGER));
+        self.scroll_phase(dx, dy, ScrollPhase::None);
+    }
+    fn scroll_phase(&self, dx: f64, dy: f64, phase: ScrollPhase) {
+        if let Some(a) = axis(dx, dy, phase, self.logical(), &self.scroll_away, || self.capture.cursor_left()) {
+            self.input.call("NotifyPointerAxis", &a);
+        }
     }
     fn key_text(&self, text: &str) {
         // the layout is checked once per piece of text and again whenever the kind of letter changes
@@ -909,7 +956,10 @@ fn setup_monitor(c: &Connection, before: &Snapshot, want: u32) -> Result<(String
 const BTN_LEFT: i32 = 0x110;
 const BTN_RIGHT: i32 = 0x111;
 const BTN_MIDDLE: i32 = 0x112;
-const AXIS_FINGER: u32 = 1 << 2; // smooth (pixel) scrolling like a touchpad
+const AXIS_WHEEL: u32 = 1 << 1;
+/// Mutter's pixels per pixel the page should move: a wheel's click is 10 of them, and apps move the page
+/// about 100 px for it (GTK 97, Firefox 138; measured 2026-12-22).
+const WHEEL_SCALE: f64 = 0.1;
 const KEY_LEFTCTRL: u32 = 29;
 const KEY_LEFTSHIFT: u32 = 42;
 const KEY_LEFTALT: u32 = 56;
@@ -957,6 +1007,25 @@ impl Input {
             self.call("NotifyPointerButton", &(b, false));
         }
     }
+}
+
+/// A scroll as NotifyPointerAxis takes it: positive dy scrolls down (the opposite of the protocol), and
+/// flags. Sent as a smooth wheel, not as a touchpad (2026-12-22): as a touchpad, terminals (VTE 0.84) took
+/// every pixel for a wheel click in full-screen programs, Firefox and GTK multiplied the way by 4 and 2.5
+/// and added momentum of their own, and Firefox ignored all scrolls after a gesture without an end.
+/// None: nothing to send. The client's momentum goes on after the fingers lift; once the mouse has moved the
+/// cursor to another screen it would scroll a window there. `away`: the fingers themselves scrolled on another
+/// screen (trackpad mode takes the cursor there), then the momentum belongs there too.
+fn axis(dx: f64, dy: f64, phase: ScrollPhase, (lw, lh): (f64, f64), away: &AtomicBool, cursor_left: impl Fn() -> bool) -> Option<(f64, f64, u32)> {
+    if dx == 0.0 && dy == 0.0 {
+        return None;
+    }
+    match phase {
+        ScrollPhase::Began | ScrollPhase::Changed => away.store(cursor_left(), Ordering::SeqCst),
+        ScrollPhase::MomentumBegan | ScrollPhase::Momentum if cursor_left() && !away.load(Ordering::SeqCst) => return None,
+        _ => {}
+    }
+    Some((-dx * lw * WHEEL_SCALE, -dy * lh * WHEEL_SCALE, AXIS_WHEEL))
 }
 
 /// A character → X keysym: Latin-1 as is, Cyrillic as the legacy keysyms keyboard layouts use (Mutter
@@ -1095,31 +1164,103 @@ fn evdev_key(hid: u16) -> Option<u32> {
 
 struct LinuxAudio {
     stop: Arc<AtomicBool>,
-    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// mute state of the default sink before we touched it
-    was_muted: Option<bool>,
-    muted: AtomicBool,
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    muted: Arc<AtomicBool>,
+    /// the outputs silent since we started: muted by us, or by the user before
+    silent: Arc<Mutex<Vec<u32>>>,
 }
+
+fn wpctl(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("wpctl").args(args).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+const DEFAULT_SINK: &str = "@DEFAULT_AUDIO_SINK@";
 
 fn sink_muted() -> Option<bool> {
-    let out = std::process::Command::new("wpctl").args(["get-volume", "@DEFAULT_AUDIO_SINK@"]).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).contains("[MUTED]"))
+    Some(wpctl(&["get-volume", DEFAULT_SINK])?.contains("[MUTED]"))
 }
 
-fn set_sink_muted(m: bool) {
-    let r = std::process::Command::new("wpctl").args(["set-mute", "@DEFAULT_AUDIO_SINK@", if m { "1" } else { "0" }]).status();
-    if !matches!(r, Ok(s) if s.success()) {
+/// The PipeWire id of the default output, from `wpctl inspect` ("id 84, type PipeWire:Interface:Node").
+fn sink_id(inspect: &str) -> Option<u32> {
+    inspect.trim_start().strip_prefix("id ")?.split(',').next()?.trim().parse().ok()
+}
+
+fn set_muted(id: u32, m: bool) {
+    if wpctl(&["set-mute", &id.to_string(), if m { "1" } else { "0" }]).is_none() {
         eprintln!("audio: wpctl set-mute failed");
     }
 }
 
-/// The computer is muted by us: a host stopped by a signal (no destructors run) unmutes it on the way out.
-static UNMUTE_ON_EXIT: AtomicBool = AtomicBool::new(false);
+/// What the default output says while the sound plays on the iPad.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SinkCheck {
+    Silent,
+    /// another output became the default (headphones, HDMI): silence it as well
+    New,
+    /// the user turned the sound on here: it plays here from now on, not on both
+    TurnedOn,
+}
+
+fn check_sink(silent: &[u32], id: u32, muted: bool) -> SinkCheck {
+    match (muted, silent.contains(&id)) {
+        (true, _) => SinkCheck::Silent,
+        (false, true) => SinkCheck::TurnedOn,
+        (false, false) => SinkCheck::New,
+    }
+}
+
+/// The outputs we muted: unmuted when the sound comes back here, also by a host stopped by a signal
+/// (no destructors run then).
+static MUTED_BY_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn silence(silent: &Mutex<Vec<u32>>) {
+    let Some(id) = wpctl(&["inspect", DEFAULT_SINK]).as_deref().and_then(sink_id) else { return };
+    if sink_muted() == Some(false) {
+        MUTED_BY_US.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+        set_muted(id, true);
+    }
+    silent.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+}
+
+fn unmute_ours() {
+    for id in std::mem::take(&mut *MUTED_BY_US.lock().unwrap_or_else(|e| e.into_inner())) {
+        set_muted(id, false);
+    }
+}
 
 /// Last things before the process exits on a signal.
 pub fn before_exit() {
-    if UNMUTE_ON_EXIT.swap(false, Ordering::SeqCst) {
-        set_sink_muted(false);
+    unmute_ours();
+}
+
+/// Once a second while the computer is silent for the iPad: has the user turned the sound on here, or has
+/// another output taken over?
+fn watch_sink(stop: &AtomicBool, muted: &AtomicBool, silent: &Mutex<Vec<u32>>) {
+    let mut last = Instant::now();
+    while !stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(100));
+        if last.elapsed() < Duration::from_secs(1) || !muted.load(Ordering::SeqCst) {
+            continue;
+        }
+        last = Instant::now();
+        if sink_muted() != Some(false) {
+            continue;
+        }
+        let Some(id) = wpctl(&["inspect", DEFAULT_SINK]).as_deref().and_then(sink_id) else { continue };
+        let known = silent.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match check_sink(&known, id, false) {
+            SinkCheck::Silent => {}
+            SinkCheck::New => {
+                eprintln!("audio: another output on this computer: muted as well");
+                silence(silent);
+            }
+            SinkCheck::TurnedOn => {
+                eprintln!("audio: turned on at this computer: playing here, not on the iPad");
+                crate::session::AUDIO_SWITCH.set(crate::protocol::AudioMode::Computer); // the session applies it and tells the iPad
+                return;
+            }
+        }
     }
 }
 
@@ -1157,32 +1298,40 @@ pub fn start_audio(muted: bool, tx: SyncSender<AudioPacket>) -> Result<Box<dyn A
             }
         })?
     };
-    let a = LinuxAudio { stop, thread: Mutex::new(Some(thread)), was_muted: sink_muted(), muted: AtomicBool::new(false) };
+    let (silent, is_muted) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+    let watch = {
+        let (stop, muted, silent) = (stop.clone(), is_muted.clone(), silent.clone());
+        std::thread::Builder::new().name("ipd-sink".into()).spawn(move || watch_sink(&stop, &muted, &silent))?
+    };
+    let a = LinuxAudio { stop, threads: Mutex::new(vec![thread, watch]), muted: is_muted, silent };
     a.set_local_muted(muted);
     Ok(Box::new(a))
 }
 
 impl AudioCapture for LinuxAudio {
     fn set_local_muted(&self, muted: bool) {
-        if self.muted.swap(muted, Ordering::SeqCst) == muted {
+        if self.muted.load(Ordering::SeqCst) == muted {
             return;
         }
-        // unmuting restores whatever the user had before
-        set_sink_muted(muted || self.was_muted.unwrap_or(false));
-        UNMUTE_ON_EXIT.store(muted && !self.was_muted.unwrap_or(false), Ordering::SeqCst);
+        if muted {
+            silence(&self.silent);
+        }
+        self.muted.store(muted, Ordering::SeqCst); // the watcher looks only once the output is silent
+        if !muted {
+            unmute_ours(); // an output the user had muted stays muted
+        }
     }
 }
 
 impl Drop for LinuxAudio {
     fn drop(&mut self) {
-        self.set_local_muted(false);
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(t) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        for t in std::mem::take(&mut *self.threads.lock().unwrap_or_else(|e| e.into_inner())) {
             let _ = t.join();
         }
+        self.set_local_muted(false);
     }
 }
-
 
 #[cfg(test)]
 mod keysym_tests {
@@ -1197,6 +1346,104 @@ mod keysym_tests {
         assert_eq!(still_listed(Some(("Meta-0".to_string(), 7)), &names(&["eDP-1"])), None);
         // first stream on this display
         assert_eq!(still_listed::<i32>(None, &names(&["eDP-1", "Meta-0"])), None);
+    }
+
+    #[test]
+    fn a_bitrate_change_during_a_rebuild_does_not_hang() {
+        let describe = |kbps: u32, _: (u32, u32)| {
+            format!(
+                "appsrc name=src is-live=true format=time caps=video/x-raw,format=I420,width=64,height=64,framerate=60/1 ! \
+                 x264enc name=enc tune=zerolatency bitrate={kbps} ! appsink name=sink sync=false"
+            )
+        };
+        let c = Arc::new(Capture::start(Box::new(describe), PwSource { node: 0, w: 64, h: 64, fps: 60 }, 8000, (64, 64)).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (a, ta) = (c.clone(), tx.clone());
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                a.restart();
+                a.maybe_rebuild();
+            }
+            ta.send(()).unwrap();
+        });
+        let b = c.clone();
+        std::thread::spawn(move || {
+            for i in 0..200_000u32 {
+                b.kbps.store(8000 + i % 7, Ordering::SeqCst);
+                b.apply_bitrate(false);
+            }
+            tx.send(()).unwrap();
+        });
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(20)).expect("the rebuild and the bitrate change wait for each other");
+        }
+    }
+
+    #[test]
+    fn a_new_stream_size_reaches_the_encoder_without_a_new_stream() {
+        let made = Arc::new(Mutex::new(Vec::new()));
+        let describe = {
+            let made = made.clone();
+            move |kbps: u32, size: (u32, u32)| {
+                made.lock().unwrap().push((kbps, size));
+                format!("appsrc name=src ! x264enc name=enc bitrate={kbps} ! appsink name=sink sync=false")
+            }
+        };
+        let c = Capture::start(Box::new(describe), PwSource { node: 0, w: 64, h: 64, fps: 60 }, 8000, (1408, 1056)).unwrap();
+        c.kbps.store(14000, Ordering::SeqCst);
+        // quick taps: only the last size is built
+        c.resize(1280, 960);
+        c.resize(1664, 1248);
+        c.maybe_rebuild();
+        c.maybe_rebuild(); // nothing asked for: nothing made
+        assert_eq!(*made.lock().unwrap(), [(8000, (1408, 1056)), (14000, (1664, 1248))]);
+        // a reconnect of the capture later on keeps the size
+        c.restart();
+        c.maybe_rebuild();
+        assert_eq!(made.lock().unwrap().last(), Some(&(14000, (1664, 1248))));
+    }
+
+    #[test]
+    fn a_scroll_is_a_smooth_wheel_and_its_momentum_stays_on_the_ipad() {
+        use ScrollPhase as P;
+        let size = (1280.0, 960.0);
+        let away = AtomicBool::new(false);
+        // 96 px of the fingers' way: about one click of a wheel (10)
+        for p in [P::None, P::Began, P::Changed, P::MomentumBegan, P::Momentum] {
+            let (x, y, flags) = axis(0.0, -0.1, p, size, &away, || false).unwrap();
+            assert!(x == 0.0 && (y - 9.6).abs() < 1e-9 && flags == AXIS_WHEEL, "{p:?}: {x} {y} {flags}");
+        }
+        // the ends carry no offset, and a wheel has none to report
+        assert_eq!(axis(0.0, 0.0, P::Ended, size, &away, || false), None);
+        assert_eq!(axis(0.0, 0.0, P::MomentumEnded, size, &away, || false), None);
+        // the mouse took the cursor to another screen: the rest of the momentum must not scroll there
+        assert_eq!(axis(0.0, -0.1, P::MomentumBegan, size, &away, || true), None);
+        assert_eq!(axis(0.0, -0.1, P::Momentum, size, &away, || true), None);
+        // fingers on the glass bring the cursor back: they always count
+        assert!(axis(0.0, -0.1, P::Changed, size, &away, || true).is_some());
+    }
+
+    #[test]
+    fn momentum_goes_on_where_the_fingers_scrolled() {
+        use ScrollPhase as P;
+        let away = AtomicBool::new(false);
+        let sent = |p, left: bool| axis(0.0, -0.1, p, (1280.0, 960.0), &away, || left).is_some();
+        // trackpad mode: the cursor was on the computer's screen all along
+        assert!(sent(P::Began, true) && sent(P::Changed, true) && sent(P::MomentumBegan, true) && sent(P::Momentum, true));
+        // the next one on the iPad's screen; then the mouse takes the cursor away
+        assert!(sent(P::Began, false) && sent(P::Momentum, false));
+        assert!(!sent(P::Momentum, true));
+    }
+
+    #[test]
+    fn sound_turned_on_at_the_computer_leaves_the_ipad() {
+        assert_eq!(sink_id("id 84, type PipeWire:Interface:Node\n    alsa.card = \"1\"\n"), Some(84));
+        assert_eq!(sink_id("Object '-1' not found"), None);
+        assert_eq!(check_sink(&[84], 84, true), SinkCheck::Silent);
+        assert_eq!(check_sink(&[84], 84, false), SinkCheck::TurnedOn); // the user unmuted it
+        assert_eq!(check_sink(&[84], 91, false), SinkCheck::New); // headphones plugged in: not the user's switch
+        assert_eq!(check_sink(&[84, 91], 91, false), SinkCheck::TurnedOn);
+        assert_eq!(check_sink(&[84], 91, true), SinkCheck::Silent);
     }
 
     #[test]

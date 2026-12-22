@@ -82,13 +82,13 @@ static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
     return [_all filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(UIButton *b, NSDictionary *_) { return !b.hidden; }]];
 }
 
-- (void)setRate:(int)mbit steps:(NSArray<NSNumber *> *)steps {
+- (void)setRate:(int)mbit steps:(NSArray<NSNumber *> *)steps automatic:(BOOL)automatic {
     BOOL had = !_rate.hidden;
     _rate.hidden = mbit <= 0;
     if (mbit > 0) [_rate setImage:icon(^(CGContextRef c, CGFloat s) {
         int v[3], n = 0;
         for (NSNumber *x in steps) if (n < 3) v[n++] = x.intValue;
-        ipd_icon_rate(c, s, UIColor.whiteColor.CGColor, mbit, v, n);
+        ipd_icon_rate(c, s, UIColor.whiteColor.CGColor, mbit, v, n, automatic);
     }) forState:UIControlStateNormal];
     if (had == !_rate.hidden) return;
     _buttons = [self present];

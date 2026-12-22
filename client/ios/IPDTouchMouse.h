@@ -3,7 +3,7 @@
 //   long press — hold the left button (until lifted; moving drags), two-finger tap — right click,
 //   two-finger pan — scrolling with inertia, two-finger pinch — onPinch, three-finger tap — onThreeFingerTap, three-finger hold — onThreeFingerHold, three-finger swipe — onThreeFingerSwipe.
 // As a trackpad (trackpad = YES) one finger moves the computer's cursor from where it is, with acceleration;
-//   taps and the two-finger tap click where the cursor is, a long press then a move drags.
+//   taps and the two-finger tap click where the cursor is, a tap then at once a move drags (selects text), as does a long press then a move.
 #import <UIKit/UIKit.h>
 #import "IPDClient.h"
 

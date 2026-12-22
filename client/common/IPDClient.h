@@ -36,7 +36,7 @@ typedef NS_ENUM(uint8_t, IPDMouseButton) { IPDMouseLeft = 0, IPDMouseRight = 1, 
 - (void)ipdClientInputLock:(uint8_t)flags;
 // The bitrate cap in effect and the steps this link offers, lowest first, Mbit/s. After HELLO and on every change; a
 // host without the setting never sends it.
-- (void)ipdClientStreamRate:(int)mbit steps:(NSArray<NSNumber *> *)steps wifi:(BOOL)wifi;
+- (void)ipdClientStreamRate:(int)mbit steps:(NSArray<NSNumber *> *)steps wifi:(BOOL)wifi automatic:(int)automatic; // 1 the cap follows the link, 0 fixed, -1 the host cannot
 // A session started (over USB or the network) with this computer.
 - (void)ipdClientConnectedTo:(NSString *)host usb:(BOOL)usb;
 // An outgoing connection failed or the computer refused it.
@@ -116,7 +116,8 @@ typedef NS_ENUM(uint8_t, IPDStreamMode) { IPDStreamQuality = 0, IPDStreamBalance
 - (void)sendDisplayMode:(uint8_t)mode;
 // View only from the iPad's side (on) or lifted (off); the host answers with -ipdClientInputLock:.
 - (void)sendInputLock:(BOOL)on;
-// The bitrate cap wanted, Mbit/s: one of the steps; the host answers with -ipdClientStreamRate:steps:wifi:.
+// The bitrate cap wanted, Mbit/s: one of the steps, or 255: automatic; the host answers with
+// -ipdClientStreamRate:steps:wifi:automatic:, and again whenever the automatic cap moves.
 - (void)sendStreamRate:(uint8_t)mbit;
 // Holds back pointer moves and presses, scrolls and keys (releases still go, so nothing stays pressed).
 @property (nonatomic) BOOL inputLocked;

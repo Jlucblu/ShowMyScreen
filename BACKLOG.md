@@ -25,15 +25,35 @@ On the other machines:
   code is ready for it: shortcuts (keys.rs: a platform only posts one key event), held buttons released
   at a session's end, float audio → 16-bit, Bonjour through mdns-sd, Windows socket error codes. Not
   built on Windows yet.
-- **Linux after the 2026-12-20 common-code changes**: build, test, a live session (keys and three-finger
-  swipes, clicks and drags, a drop mid-drag, sound). Then the review's findings in the Linux adapter:
-  lock order of `cur`/`applied` in Capture (deadlock on a bitrate change during a rebuild); appsrc
-  `leaky-type=upstream` drops the new frame; fps not capped by the client's max_fps; `failed` not atomic
-  and no bounds on cursor/frame metadata in linux_pw.c; `then_some` unref of NULL in gst.rs; no recovery
-  after a VA-API/x264 error; the RemoteDesktop session left running after a create_display error;
-  gsettings per keystroke and a blocking D-Bus call per pointer move; PrepareForSleep polled; mute
-  restored on another device; a new monitor dropped when the scale is restored; fixed GstBuffer offsets.
-- **Linux capture latency**: DMA-BUF frames from PipeWire into OpenGL with the cursor drawn there
+- **Linux after the 2026-12-20 common-code changes**: the live session is done but for a drop mid-drag and a
+  dead cable handing over to Wi-Fi. Level with the macOS host: mirroring the computer's own screen; a menu
+  (status, "Block Input from iPad"); recovery frames instead of keyframes (the next item, 3). Then the review's
+  findings in the Linux adapter: appsrc `leaky-type=upstream` drops the new frame; fps not capped by the
+  client's max_fps; `failed` not atomic and no bounds on cursor/frame metadata in linux_pw.c; `then_some`
+  unref of NULL in gst.rs; no recovery after a VA-API/x264 error; the RemoteDesktop session left running after
+  a create_display error; gsettings per keystroke and a blocking D-Bus call per pointer move; PrepareForSleep
+  polled; a new monitor dropped when the scale is restored; fixed GstBuffer offsets.
+- **Linux: one path for every desktop** (GNOME, KDE, X11, then Sway / Hyprland; planned 2026-12-22). Today
+  the screen, capture and input go through Mutter, so only GNOME works. Linux only: macOS and Windows keep
+  their own encoders. In order:
+  1. *The current version on the iPad*, as the point to compare with: done 2026-12-22.
+  2. *`evdi` tried in a small program, without the host*, on GNOME with NVIDIA: does the screen appear; does
+     GNOME remember its layout when we set the EDID serial (that would end the reset to 60 Hz / 133 % that
+     breaks fullscreen apps); do frames and the cursor arrive, and how late. Needs `evdi-dkms` (root once;
+     signed where Secure Boot is on). **Decision point:** if it fails, xdg-desktop-portal instead (GNOME and
+     KDE, no root, no X11; Hyprland's has no input).
+  3. *OpenH264 on the CPU with long-term references*, called directly (GStreamer exposes them on no H.264
+     encoder), for recovery frames on any graphics card. Test: drop frames, the picture after the recovery
+     frame is right. Then against NVENC on the iPad: sharp text, latency, load. Does not depend on 2.
+     Measured 2026-12-22 (Ryzen 7 6800H, 1664×1248 at 60 fps, synthetic picture, per frame): NVENC 2.2–2.3 ms,
+     x264 2.5–3.8 ms, OpenH264 2.8–5.2 ms and about 0.8 of a core; scaling from 2560×1920 on the CPU ~5 ms more.
+  4. *Screen and capture through `evdi` in the host*, switched on by hand; the Mutter path stays.
+  5. *Input through `uinput`*: touches, scrolling, keys. It sends key codes only: layouts and emoji need
+     their own solution.
+  6. *Other desktops*: KDE, X11, then Sway or Hyprland. Then decide what is the default and whether the
+     Mutter code goes; NVENC and VA-API stay until the measurements of 3.
+  7. *Installation*: a package with the module and the rights for `uinput`, a dependency check at start-up.
+- **Linux capture latency** (the Mutter path): DMA-BUF frames from PipeWire into OpenGL with the cursor drawn there
   (~3 ms less; today the frame is copied through the CPU). Laptops without NVIDIA use VA-API.
 
 ## Later
@@ -49,19 +69,11 @@ On the other machines:
 
 ## To discuss
 
-- **X11 desktops:** through the `evdi` kernel module (DisplayLink) or through a free connector found in
+- **X11 desktops:** through the `evdi` kernel module (DisplayLink; tried first, see the Linux plan in Next) or through a free connector found in
   `/sys/class/drm` with XShm/XDamage/XTest (Intel/AMD; NVIDIA separately)?
 - **What first:** the Windows host or X11?
-- **KDE Plasma:** the portal back end (xdg-desktop-portal ScreenCast + RemoteDesktop, one path for KDE and
+- **KDE Plasma** (if `evdi` does not work out, see the Linux plan in Next)**:** the portal back end (xdg-desktop-portal ScreenCast + RemoteDesktop, one path for KDE and
   GNOME) or KWin's own `zkde_screencast`?
-- **Automatic stream mode** (R4 033, in progress): the stream size follows the decoder, the user's mode as
-  the ceiling. Step 1, observing: the client logs when its display layer is not ready for more frames
-  (readyForMoreMediaData; FRAME_SHOWN is only the hand-over). Then, if that signal shows overload: down
-  after 3 s of it, up after 60 s of calm, at most once a minute; the network stays with the host's rate
-  control. The speedometer shows "auto" in place of the needle. (The decoder's limits and 1/120 capture
-  were measured and done: CHANGELOG 2026-12-20/21.)
-  2026-12-22: that signal does not work (the layer is never "not ready", even when the decoder fails), and
-  over the cable 1664×1248 at 60 fps held in tests: put off for the cable; for Wi-Fi the network is the limit.
 - **Bitrate over Wi-Fi**: 8 stays the default, 14 and 20 are choices. Measured 2026-12-22 (iPad 4, 1664×1248, the
   Mac on Wi-Fi too, seconds with moving video, one run each):
   - 14 against 8 (151 and 123 s, one after the other): median latency 19.6 and 14.6 ms, p95 85 and 78 ms, 7.5
@@ -70,8 +82,6 @@ On the other machines:
     times a minute; at the cap about half of the time, 14.6 Mbit/s really sent.
   Pauses of ~100 ms come at every step, with AirDrop off as well as on "Contacts Only"; cause unknown. Open: 20
   with the computer on Ethernet.
-- **A step above 40 Mbit/s over the cable** (low priority): first `decode-bench` on the iPad at 40, 50 and 60 Mbit/s,
-  1664×1248 and 1408×1056; only if a frame stays well within 16.7 ms.
 - **HEVC** (A9+ with iOS 11+): not for the iPad 4.
 - **A Safari mode** (MJPEG over HTTP, Wi-Fi only, unencrypted — the screen is visible on the network; off by
   default, access by a one-time code): a probe on iOS 10.3.4 first, or not at all?
@@ -86,6 +96,9 @@ On the other machines:
   later. Workaround: windowed mode or minimize before connecting.
 - Linux: the virtual monitor's connector serial changes every session, so GNOME never remembers its
   settings; the host restores the layout itself. Window positions on it are not restored after a reconnect.
+- Linux: three-finger swipes switch the workspaces of the main monitor only, GNOME's default
+  (`org.gnome.mutter workspaces-only-on-primary`; `false` switches all screens together).
+- Linux: full-screen terminal programs scroll by whole wheel clicks, each program its own number of lines.
 - Linux: GNOME's UI font is larger than macOS's, so app chrome looks bigger on the iPad (use `--display`
   or a 10 pt interface font); a slight cursor lag on fast moves; the first large keyframe over Wi-Fi
   sometimes needs a 2–5 s UDP resync right after connecting.

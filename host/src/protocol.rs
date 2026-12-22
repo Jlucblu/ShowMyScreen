@@ -34,7 +34,7 @@ pub mod c2h {
     pub const POINTER_REL: u8 = 0x1D;
     /// u8 1: lock input on the iPad's side (view only), 0: lift it; the computer's own lock stays
     pub const INPUT_LOCK: u8 = 0x1E;
-    /// u8 the highest bitrate the user wants, Mbit/s: one of the steps in the host's STREAM_RATE
+    /// u8 the highest bitrate the user wants, Mbit/s: one of the steps in the host's STREAM_RATE, or 255: automatic
     pub const STREAM_RATE: u8 = 0x1F;
 }
 

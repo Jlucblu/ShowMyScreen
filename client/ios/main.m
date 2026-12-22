@@ -59,6 +59,7 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     int _rate; // the bitrate cap in effect, Mbit/s (0: the host has no such setting)
     NSArray<NSNumber *> *_rateSteps; // the steps this link offers
     BOOL _rateWifi;  // ...and which link it is: each has its own choice
+    int _rateAuto;   // 1: it follows the link, 0: fixed, -1: the host cannot
     BOOL _rateAsked; // a tap waits for the host's answer: tell the result
     int _displayMode; // what the iPad shows: -1 unknown (no session, or the host cannot switch), 0 second display, 1 mirroring
     UIControl *_sleepView;  // covers everything while the computer's screens sleep
@@ -361,23 +362,24 @@ static const NSTimeInterval kBackgroundGrace = 30;
     int steps[3], n = 0;
     for (NSNumber *x in _rateSteps) if (n < 3) steps[n++] = x.intValue;
     if (!_rate || !n) return;
-    int next = ipd_rate_next(_rate, steps, n);
+    int next = ipd_rate_tap(_rate, _rateAuto, steps, n);
     [NSUserDefaults.standardUserDefaults setInteger:next forKey:_rateWifi ? kStreamRateWifiKey : kStreamRateKey];
     _rateAsked = YES;
     [_client sendStreamRate:(uint8_t)next];
 }
 
-- (void)ipdClientStreamRate:(int)mbit steps:(NSArray<NSNumber *> *)steps wifi:(BOOL)wifi {
+- (void)ipdClientStreamRate:(int)mbit steps:(NSArray<NSNumber *> *)steps wifi:(BOOL)wifi automatic:(int)automatic {
     BOOL first = _rate == 0;
     _rate = mbit;
     _rateSteps = steps;
     _rateWifi = wifi;
-    [_panel setRate:mbit steps:steps];
-    if (_rateAsked) [self showToast:[NSString stringWithFormat:NSLocalizedString(@"Stream: up to %d Mbit/s", nil), mbit]];
+    _rateAuto = automatic;
+    [_panel setRate:mbit steps:steps automatic:automatic == 1];
+    if (_rateAsked) [self showToast:automatic == 1 ? NSLocalizedString(@"Stream: automatic", nil) : [NSString stringWithFormat:NSLocalizedString(@"Stream: up to %d Mbit/s", nil), mbit]];
     _rateAsked = NO;
     // a new session starts with the host's own cap: the one chosen for this link goes out once
     int want = (int)[NSUserDefaults.standardUserDefaults integerForKey:wifi ? kStreamRateWifiKey : kStreamRateKey];
-    if (first && want != mbit && [steps containsObject:@(want)]) [_client sendStreamRate:(uint8_t)want];
+    if (first && want != mbit && ([steps containsObject:@(want)] || (want == IPD_RATE_AUTO && automatic >= 0))) [_client sendStreamRate:(uint8_t)want];
 }
 
 - (void)setTrackpad:(BOOL)on {
@@ -757,7 +759,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     _rate = 0; // and whether it has the bitrate cap
     _rateSteps = nil;
     _rateAsked = NO;
-    [_panel setRate:0 steps:nil];
+    [_panel setRate:0 steps:nil automatic:NO];
     _picker.displayMode = -1;
     _lockHost = NO; // the next computer says whether it holds a lock
     [self applyLock];

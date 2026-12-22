@@ -5,6 +5,12 @@ int ipd_rate_next(int now, const int *steps, int n) {
     return steps[0];
 }
 
+int ipd_rate_tap(int now, int automatic, const int *steps, int n) {
+    if (automatic == 1) return steps[0];
+    if (automatic == 0 && now >= steps[n - 1]) return IPD_RATE_AUTO;
+    return ipd_rate_next(now, steps, n);
+}
+
 int ipd_panel_nearest_side(float x, float y, float w, float h) {
     const float d[4] = {y, w - x, h - y, x};
     int best = 0;

@@ -26,6 +26,7 @@
 "Mode: low latency" = "Mode: low latency";
 "Mode: full sharpness" = "Mode: full sharpness";
 "Mode: balance" = "Mode: balance";
+"Stream: automatic" = "Stream: automatic";
 "Stream: up to %d Mbit/s" = "Stream: up to %d Mbit/s";
 "Stream mode" = "Stream mode";
 "Balance: a medium picture, sharper than low latency, decoded with room to spare." = "Balance: a medium picture, sharper than low latency, decoded with room to spare.";

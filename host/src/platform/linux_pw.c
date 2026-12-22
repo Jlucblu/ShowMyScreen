@@ -32,7 +32,7 @@ struct ipd_pw {
     uint8_t *frame;    // last frame, BGRx, stride w*4
     int have_frame;
 
-    int cur_visible, cx, cy, hx, hy, cw, ch;
+    int cur_visible, cur_seen, cx, cy, hx, hy, cw, ch;
     uint8_t *cbits; // cursor image, premultiplied BGRA, stride cw*4
     size_t cbits_cap;
 
@@ -183,7 +183,7 @@ static int read_cursor(struct ipd_pw *p, struct spa_buffer *buf) {
     }
     if (!p->cur_visible || mc->position.x != p->cx || mc->position.y != p->cy || mc->hotspot.x != p->hx || mc->hotspot.y != p->hy)
         changed = 1;
-    p->cur_visible = 1;
+    p->cur_visible = p->cur_seen = 1;
     p->cx = mc->position.x;
     p->cy = mc->position.y;
     p->hx = mc->hotspot.x;
@@ -366,6 +366,15 @@ fail_msg:
 // the stream died (target gone, PipeWire restarted)
 int ipd_pw_failed(struct ipd_pw *p) {
     return p->failed;
+}
+
+// The cursor was on this monitor and has left it for another (never seen yet: not known to have left).
+int ipd_pw_cursor_left(struct ipd_pw *p) {
+    if (!p) return 0;
+    pw_thread_loop_lock(p->loop);
+    int left = p->cur_seen && !p->cur_visible;
+    pw_thread_loop_unlock(p->loop);
+    return left;
 }
 
 // send the current picture as soon as the frame time allows (a keyframe was asked for)

@@ -78,3 +78,19 @@ float ipd_pointer_speed_step(IPDPointerSpeed *s, double t, float dx, float dy) {
     s->t = t;
     return s->speed;
 }
+
+IPDTapSend ipd_tap_tapped(IPDTapDrag *t) {
+    if (t->held) return IPDTapUpDown;
+    t->held = true;
+    return IPDTapDown;
+}
+
+bool ipd_tap_drag(IPDTapDrag *t) {
+    bool had = t->held;
+    t->held = false;
+    return had;
+}
+
+IPDTapSend ipd_tap_release(IPDTapDrag *t) {
+    return ipd_tap_drag(t) ? IPDTapUp : IPDTapNothing;
+}

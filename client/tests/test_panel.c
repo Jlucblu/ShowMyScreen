@@ -48,6 +48,9 @@ static void t_rate_steps(void) {
     CHECK(ipd_rate_next(8, wifi, 3) == 14 && ipd_rate_next(14, wifi, 3) == 20 && ipd_rate_next(20, wifi, 3) == 8);
     CHECK(ipd_rate_next(8, one, 1) == 8);
     CHECK(ipd_rate_next(12, cable, 3) == 20); // a host started with a cap of its own
+    CHECK(ipd_rate_tap(8, 0, wifi, 3) == 14 && ipd_rate_tap(20, 0, wifi, 3) == IPD_RATE_AUTO);
+    CHECK(ipd_rate_tap(11, 1, wifi, 3) == 8 && ipd_rate_tap(40, 1, cable, 3) == 8);
+    CHECK(ipd_rate_tap(20, -1, wifi, 3) == 8); // a host without the mode
 }
 
 int main(void) {

@@ -3,9 +3,43 @@
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
 ### 2026-12-22
+- **Trackpad: tap, then at once move, to select text or drag (client).** Only a long press then a move did it.
+  The move goes on with the tap's own press, so text is selected by letters, not by words as after a double
+  click; for that a tap in trackpad mode is released 0.2 s later. Two taps are still a double click. Direct
+  touch is unchanged. Not tried on the device yet.
+- **An automatic bitrate cap (host and client).** After the highest step the panel's bitrate button offers "auto":
+  the cap follows the link. Over Wi-Fi it starts at 8 Mbit/s and goes up to 11, 14, 17 and 20 when the picture
+  fills it and the link was calm for 10 s; a step that brings a queue or lost frames is taken back and tried
+  again after 1, 2, 4 … 10 minutes. Three bad seconds in ten lower it later too, never below 8 (the rate control
+  goes lower, as before). Over the cable it is 40, what the decoder takes. The size of the picture is not
+  touched; the defaults stay 20 and 8. In the logs so far 5 % of the seconds were bad at 8, 20 % at 14, 35 % at
+  20. An automatic mode by the decoder's load (R4 033) is dropped: an estimate over ~16 hours of moving video in
+  the logs found no overloaded second. Not tried on the device yet.
+- **No step above 40 Mbit/s: the iPad 4's decoder has no room for it.** decode-bench on a busy picture that
+  fills the bitrate (`BUSY=12 host/macos/stream-sample.sh`, new), a minute at 60 fps each; a frame has 16.7 ms.
+  P-frame median / p95 at 1664×1248: 8 Mbit/s 14.6 / 15.5 ms, 20: 14.8 / 15.8, 40: 15.2 / 17.2 (keeps up),
+  50: 16.6 / 17.4 (74 ms behind after a minute), 60: 17.3 / 20.4 (4 s behind). At 1408×1056, 40: 13.2 / 14.4,
+  50: 14.4 / 15.9, 60: 15.2 / 17.4 (all keep up).
 - **Logs:** while the Mac's screens sleep, "the display is gone" is written once, not every second; the power
   line comes in every session. Checked with 0.2.21 on the iPad 4: half an hour over the cable (6.3 ms, no
   rate cuts), and the picture returns after the Mac's screens slept.
+- **Trackpad mode crosses to the computer's screens (Linux host).** The cursor was held on the iPad's display;
+  it now moves on from where it is, over every screen, as on macOS, and clicks and scrolls there.
+- **Scrolling is a smooth wheel, not a touchpad (Linux host).** As a touchpad's: Firefox, never told that a
+  gesture had ended, ignored every scroll after the next page or tab; Firefox moved the page 4 times the
+  fingers' way and GTK 2.5; VTE terminals took every pixel for a wheel click in full-screen programs (160
+  clicks for an ordinary swipe). Telling the end cured Firefox, but apps then added momentum of their own. As a
+  wheel (10 units a click) the page follows the fingers (GTK 0.9×, Firefox 1.3×), measured with recorded
+  gestures in a separate headless GNOME. The iPad's momentum ends when the mouse takes the cursor to another
+  screen: the rest of it used to scroll the window there.
+- **The stream mode is switched in place (Linux host).** Each switch ended the session, and one shorter than
+  10 s counts as a failure: the cable waited 1, 2, 4 … 16 s and the iPad went over to Wi-Fi meanwhile. The
+  encoder is now made anew at the new size (~200 ms); the session, sound and input go on.
+- **Sound turned on at the computer leaves the iPad (Linux host).** Unmuting the computer while the iPad played
+  gave sound on both. The switch now follows, and another output that becomes the default (headphones, HDMI) is
+  muted as well; each output gets its own state back.
+- **No hang on a bitrate change during a capture rebuild (Linux host).** Two locks were taken in opposite
+  orders; a test hung on it before the fix.
 - **The bolt in the overlay only when the iPad really charges.** iOS reports "charging" to apps on a port too weak
   for the iPad (0.5 A, the Linux machine), while its own status bar says "Not Charging". The app now asks the
   power driver whether the source can charge the iPad; where iOS does not let it, the level falling on the cable
@@ -23,7 +57,8 @@ What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 - **Mirroring: pick the screen, and it is remembered.** With several screens the Mac's menu lists them
   (Mirror Screen ▸); the choice and the mode are kept across restarts of the host. If the mirrored screen is
   unplugged, the main one takes its place, and the chosen one returns when it is back. A host that starts in
-  mirroring no longer makes the virtual display only to remove it at once. Not tried on the devices yet.
+  mirroring no longer makes the virtual display only to remove it at once. Checked on the iPad 4 with one
+  screen: kept across a restart, touches, back to the second display. Several screens: not tried yet.
 - **UDP given up in mid-session:** one frame that referred to lost ones could still go out over TCP; the
   picture now starts over TCP with the keyframe (found by the test bench).
 - **Version 0.2.21** for the host and the iPad app (they said 0.1.0 and 0.1).

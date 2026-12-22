@@ -1,3 +1,4 @@
+use crate::autorate::AutoCap;
 use crate::conn::Conn;
 use crate::platform::{
     now_us, start_audio, AudioCapture, AudioPacket, Event, MouseButton, PointerAction, Sink, Stream, StreamParams,
@@ -130,6 +131,8 @@ struct RateControl {
     wifi: bool,
     rtts: VecDeque<f64>,
     losses: VecDeque<bool>,
+    /// the cap moves by itself (STREAM_RATE 255): `max` follows it
+    auto: Option<AutoCap>,
 }
 
 impl RateControl {
@@ -158,6 +161,7 @@ impl RateControl {
             wifi: false,
             rtts: VecDeque::new(),
             losses: VecDeque::new(),
+            auto: None,
         }
     }
 
@@ -179,8 +183,38 @@ impl RateControl {
         self.bad = 0;
     }
 
-    /// Called once per second with the window just measured; returns a new target if it changed.
+    /// The automatic cap on (from its lowest step) or off; true: `max` changed. Asked again, it goes on as it is.
+    fn set_auto(&mut self, on: bool, cap: u32) -> bool {
+        if on && self.auto.is_some() {
+            return false;
+        }
+        self.auto = on.then(|| AutoCap::new(self.wifi));
+        let cap = self.auto.as_ref().map_or(cap, AutoCap::cap);
+        if cap == self.max {
+            return false;
+        }
+        self.set_max(cap);
+        true
+    }
+
+    /// Called once per second with the window just measured; returns a new target if it changed. With the
+    /// automatic cap `max` may change too.
     fn update(&mut self, w: Window) -> Option<u32> {
+        let before = self.cur;
+        let judged = self.judge(w);
+        if let Some(auto) = self.auto.as_mut() {
+            match judged {
+                Some(bad) => auto.second(w.kbps, bad),
+                None => auto.idle(),
+            }
+            self.max = auto.cap();
+            self.cur = self.cur.min(self.max); // a raised cap is climbed to as after a jam
+        }
+        (self.cur != before).then_some(self.cur)
+    }
+
+    /// Sets `cur` for the second just measured: was the link bad in it? None: nothing to judge.
+    fn judge(&mut self, w: Window) -> Option<bool> {
         if w.frames < 10 {
             return None; // static screen: nothing to judge
         }
@@ -194,8 +228,11 @@ impl RateControl {
         }
         // silence is congestion too: few frames confirmed, or pings no longer answered
         let starving = w.acked * 2 < w.frames || w.pong_age_ms > 1000.0;
-        let next = if self.wifi && w.rtt_ms > 0.0 {
-            self.wifi_next(w, starving)
+        let mut bad = w.dropped > 0 || w.overflow > 0 || starving;
+        self.cur = if self.wifi && w.rtt_ms > 0.0 {
+            let (next, congested) = self.wifi_next(w, starving);
+            bad |= congested;
+            next
         } else if w.dropped > 0 || w.overflow > 0 || w.p95_ms > self.congested_ms || starving {
             self.calm = 0;
             self.bad += 1;
@@ -209,14 +246,11 @@ impl RateControl {
             self.calm = 0;
             self.cur
         };
-        if next == self.cur {
-            return None;
-        }
-        self.cur = next;
-        Some(next)
+        Some(bad)
     }
 
-    fn wifi_next(&mut self, w: Window, starving: bool) -> u32 {
+    /// The next rate, and whether the link was congested.
+    fn wifi_next(&mut self, w: Window, starving: bool) -> (u32, bool) {
         self.rtts.push_back(w.rtt_ms);
         if self.rtts.len() > Self::RTT_BASE_SECS {
             self.rtts.pop_front();
@@ -231,7 +265,7 @@ impl RateControl {
             || w.overflow > 0
             || queue > Self::QUEUE_MS
             || (w.p95_ms > self.congested_ms && queue > Self::SLOW_QUEUE_MS);
-        if congested {
+        let next = if congested {
             self.calm = 0;
             (self.cur * self.backoff / 100).max(self.floor())
         } else if w.dropped > 0 {
@@ -244,7 +278,8 @@ impl RateControl {
         } else {
             self.calm += 1;
             if self.calm >= self.calm_needed { (self.cur * (100 + self.grow) / 100).min(self.max) } else { self.cur }
-        }
+        };
+        (next, congested)
     }
 }
 
@@ -254,10 +289,13 @@ fn rate_steps(wifi: bool) -> [u8; 3] {
     if wifi { [8, 14, 20] } else { [8, 20, 40] }
 }
 
-/// STREAM_RATE for the client: the cap in effect, the highest step, the steps.
-fn rate_msg(cap: u32, wifi: bool) -> [u8; 5] {
+/// STREAM_RATE from the client: the cap follows the link (autorate.rs).
+const RATE_AUTO: u8 = 255;
+
+/// STREAM_RATE for the client: the cap in effect, the highest step, the steps, 1 if the cap is automatic.
+fn rate_msg(cap: u32, wifi: bool, auto: bool) -> [u8; 6] {
     let [a, b, c] = rate_steps(wifi);
-    [(cap / 1000).min(255) as u8, c, a, b, c]
+    [(cap / 1000).min(255) as u8, c, a, b, c, auto as u8]
 }
 
 /// The user's bitrate cap (STREAM_RATE), handed from the reader to the writer; 0: not chosen.
@@ -375,6 +413,8 @@ struct Window {
     pong_age_ms: f64,
     /// median RTT of the window, ms (0: no pong came back)
     rtt_ms: f64,
+    /// video sent, kbit/s
+    kbps: u32,
 }
 
 impl Stats {
@@ -421,7 +461,7 @@ impl Stats {
         let rtt_ms = median_ms(&mut self.rtts);
         self.rtts.clear();
         self.last =
-            Window { frames: self.frames, p95_ms: p95, dropped: self.dropped, overflow: self.overflow, acked: self.acked, pong_age_ms, rtt_ms };
+            Window { frames: self.frames, p95_ms: p95, dropped: self.dropped, overflow: self.overflow, acked: self.acked, pong_age_ms, rtt_ms, kbps: (mbps * 1000.0) as u32 };
         self.overflow = 0;
         self.acked = 0;
         let s = (log, if client_ru { ru } else { en });
@@ -1131,7 +1171,7 @@ fn writer_loop(
     let mut first_frame = true;
     let cap = rate_cap(0, wifi, p.bitrate_kbps, wifi_kbps);
     let mut rate = if wifi { RateControl::for_wifi(cap) } else { RateControl::new(cap) };
-    send(w, h2c::STREAM_RATE, &[&rate_msg(cap, wifi)])?; // the client answers with its user's choice, if any
+    send(w, h2c::STREAM_RATE, &[&rate_msg(cap, wifi, false)])?; // the client answers with its user's choice, if any
     stream.set_bitrate(rate.cur); // Wi-Fi starts at its own cap (the pipeline may come from a USB session)
 
     let mut silence = SilenceGate::default(); // Wi-Fi: no video while the client does not answer
@@ -1183,12 +1223,12 @@ fn writer_loop(
         if rate_ask.changed.swap(false, Ordering::SeqCst) {
             let want = rate_ask.want.load(Ordering::SeqCst);
             let cap = rate_cap(want, wifi, p.bitrate_kbps, wifi_kbps);
-            if cap != rate.max {
-                rate.set_max(cap);
-                stream.set_bitrate(cap);
+            let auto = want == RATE_AUTO;
+            if rate.set_auto(auto, cap) {
+                stream.set_bitrate(rate.cur);
             }
-            eprintln!("{} bitrate cap: {} Mbit/s (asked {want})", wall_clock(), cap / 1000);
-            send(w, h2c::STREAM_RATE, &[&rate_msg(cap, wifi)])?;
+            eprintln!("{} bitrate cap: {} Mbit/s ({})", wall_clock(), rate.max / 1000, if auto { "automatic".into() } else { format!("asked {want}") });
+            send(w, h2c::STREAM_RATE, &[&rate_msg(rate.max, wifi, auto)])?;
         }
         if INPUT_LOCK.changed(&mut lock_seen) {
             let f = INPUT_LOCK.flags();
@@ -1259,10 +1299,15 @@ fn writer_loop(
                     window.dropped += 1;
                 }
             }
+            let cap = rate.max;
             if let Some(kbps) = rate.update(window) {
                 stream.set_bitrate(kbps);
             }
             eprintln!("{clock} {log}");
+            if rate.max != cap {
+                eprintln!("{clock} bitrate cap: {} → {} Mbit/s (automatic)", cap / 1000, rate.max / 1000);
+                send(w, h2c::STREAM_RATE, &[&rate_msg(rate.max, wifi, true)])?;
+            }
             send(
                     w, h2c::STATS, &[text.as_bytes()])?;
             next_report = now + 1_000_000;
@@ -1731,8 +1776,38 @@ mod tests {
         for (want, cap) in [(0, 8000), (8, 8000), (14, 14000), (20, 20000), (40, 8000), (200, 8000)] {
             assert_eq!(rate_cap(want, true, 20000, 8000), cap, "asked {want}");
         }
-        assert_eq!(rate_msg(8000, true), [8, 20, 8, 14, 20]);
-        assert_eq!(rate_msg(20000, false), [20, 40, 8, 20, 40]);
+        assert_eq!(rate_msg(8000, true, false), [8, 20, 8, 14, 20, 0]);
+        assert_eq!(rate_msg(20000, false, false), [20, 40, 8, 20, 40, 0]);
+        assert_eq!(rate_msg(11000, true, true), [11, 20, 8, 14, 20, 1]);
+    }
+
+    /// Wi-Fi with room for 20 Mbit/s, then for 9: the cap follows, and the rate never leaves it
+    #[test]
+    fn the_automatic_cap_follows_the_link() {
+        let mut rc = RateControl::for_wifi(14000);
+        assert!(rc.set_auto(true, 8000));
+        assert_eq!((rc.max, rc.cur), (8000, 8000));
+        let second = |rc: &mut RateControl, room: u32| {
+            let full = Window { kbps: rc.cur, ..if rc.cur > room { wf(180.0, 1, 70.0) } else { wf(30.0, 0, 6.0) } };
+            rc.update(full);
+            assert!(rc.cur <= rc.max);
+        };
+        for _ in 0..90 {
+            second(&mut rc, 100_000);
+        }
+        assert_eq!((rc.max, rc.cur), (20000, 20000));
+        assert!(!rc.set_auto(true, 8000), "asked again: it goes on");
+        assert_eq!(rc.max, 20000);
+        for _ in 0..120 {
+            second(&mut rc, 9_000);
+        }
+        assert!(rc.max <= 11000, "the cap stayed at {}", rc.max);
+        assert!(rc.set_auto(false, 14000));
+        assert_eq!((rc.max, rc.cur), (14000, 14000));
+        // the cable: at once what the decoder takes
+        let mut rc = RateControl::new(20000);
+        rc.set_auto(true, 20000);
+        assert_eq!((rc.max, rc.cur), (40000, 40000));
     }
 
     #[test]

@@ -14,6 +14,11 @@ typedef struct { float x, y, w, h; } IPDPanelFrame;
 // The next step of the bitrate cap after `now` (steps: lowest first, n > 0); from the highest back to the lowest.
 int ipd_rate_next(int now, const int *steps, int n);
 
+#define IPD_RATE_AUTO 255 // the cap follows the link (STREAM_RATE)
+// What a tap on the button asks for: the steps in turn, then automatic, then the lowest again. automatic: 1 on,
+// 0 off, -1 the host has no such mode.
+int ipd_rate_tap(int now, int automatic, const int *steps, int n);
+
 // The side whose edge is closest to x, y on a w × h screen (a tie: top, right, bottom, left in that order).
 int ipd_panel_nearest_side(float x, float y, float w, float h);
 // The side to show the panel at: the one chosen in the menu, or (IPD_SIDE_NEAREST, or anything unknown)

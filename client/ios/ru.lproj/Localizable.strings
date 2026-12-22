@@ -25,6 +25,7 @@
 "Mode: low latency" = "Режим: минимальная задержка";
 "Mode: full sharpness" = "Режим: максимальная чёткость";
 "Mode: balance" = "Режим: баланс";
+"Stream: automatic" = "Поток: автоматически";
 "Stream: up to %d Mbit/s" = "Поток: до %d Мбит/с";
 "Stream mode" = "Режим потока";
 "Balance: a medium picture, sharper than low latency, decoded with room to spare." = "Баланс: картинка среднего размера — чётче, чем при минимальной задержке, и iPad декодирует её с запасом.";

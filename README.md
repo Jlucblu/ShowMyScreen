@@ -89,7 +89,7 @@ two-finger pan — scroll · three-finger tap — switch sound between iPad and 
 disconnect) · keyboard · stream mode — the speedometer: full sharpness (needle left), balance (top), low
 latency (right); a tap moves it on, the session and its sound go on · bitrate cap — 8, 20 or 40 Mbit/s
 (over Wi-Fi 8, 14 or 20; each link keeps its own) · statistics · trackpad (the finger
-moves the cursor from where it is, as on a Mac trackpad) · input lock (view only; the computer's menu has
+moves the cursor from where it is, as on a Mac trackpad; a tap and at once a move selects text or drags) · input lock (view only; the computer's menu has
 **Block Input from iPad** too, which the iPad cannot lift) · disconnect.
 **Mirroring** (menu → Mirroring, or the computer's menu): the iPad shows the computer's own screen instead of a second display:
 the main one, or on a Mac with several screens the one picked in its menu. Kept across restarts of the host.

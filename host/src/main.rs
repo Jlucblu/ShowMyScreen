@@ -1,4 +1,5 @@
 mod audio_codec;
+mod autorate;
 mod conn;
 mod fit;
 mod hub;

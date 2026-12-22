@@ -50,6 +50,8 @@ static const CGFloat kPinchSpread = 12; // pt the spread changes, before the fin
     CGFloat _twoSpreadS;
     NSUInteger _lastN;    // fingers behind _lastC: when the count changes, the centroid jumps — no scroll
     CGPoint _lastS;       // the screen centroid at the same moment
+    IPDTapDrag _tap;      // trackpad: a tap whose release waits for a drag
+    NSTimer *_tapTimer;
     IPDPointerSpeed _glide; // trackpad: the finger's smoothed speed, for the acceleration
 }
 
@@ -93,6 +95,23 @@ static const CGFloat kPinchSpread = 12; // pt the spread changes, before the fin
     [self pointer:IPDPointerMove button:b at:p];
     [self pointer:IPDPointerDown button:b at:p];
     [self pointer:IPDPointerUp button:b at:p];
+}
+
+// Trackpad: a tap and what follows it (IPDInput.h)
+- (void)sendTap:(IPDTapSend)s {
+    if (s == IPDTapUp || s == IPDTapUpDown) [_client sendPointerRel:IPDPointerUp button:IPDMouseLeft dx:0 dy:0];
+    if (s == IPDTapDown || s == IPDTapUpDown) [_client sendPointerRel:IPDPointerDown button:IPDMouseLeft dx:0 dy:0];
+}
+
+- (void)releaseTap {
+    [_tapTimer invalidate]; _tapTimer = nil;
+    [self sendTap:ipd_tap_release(&_tap)];
+}
+
+- (void)tapped {
+    [self sendTap:ipd_tap_tapped(&_tap)];
+    [_tapTimer invalidate];
+    _tapTimer = [NSTimer scheduledTimerWithTimeInterval:IPD_TAP_HOLD target:self selector:@selector(releaseTap) userInfo:nil repeats:NO];
 }
 
 // phase: 1 began, 2 changed, 3 ended, 4 momentum began, 5 momentum, 6 momentum ended (as a trackpad
@@ -174,6 +193,7 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     if (_state == TMIdle) {
         if (_touches.count == 1) {
             _state = TMPending;
+            [_tapTimer invalidate]; _tapTimer = nil; // soon after a tap: its press waits for this finger
             _primary = touches.anyObject;
             _start = _last = [self loc:_primary];
             ipd_pointer_speed_reset(&_glide); // every move starts exact
@@ -206,6 +226,7 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
 }
 
 - (void)enterTwo {
+    [self releaseTap];
     [_longTimer invalidate]; _longTimer = nil;
     if (_touches.count == 3) { [self enterThree]; return; }
     if (_touches.count != 2) { _state = TMDone; return; }
@@ -253,8 +274,9 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
 - (void)longPress {
     _longTimer = nil;
     if (_state != TMPending) return;
-    if (_trackpad) [_client sendPointerRel:IPDPointerDown button:IPDMouseLeft dx:0 dy:0];
-    else [self pointer:IPDPointerDown button:IPDMouseLeft at:_start];
+    BOOL down = ipd_tap_drag(&_tap); // tapped just before: the button is down already
+    if (_trackpad && !down) [_client sendPointerRel:IPDPointerDown button:IPDMouseLeft dx:0 dy:0];
+    else if (!_trackpad) [self pointer:IPDPointerDown button:IPDMouseLeft at:_start];
     _last = _start;
     _state = TMDrag;
 }
@@ -266,8 +288,8 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
         CGPoint p = [self loc:_primary];
         if (dist(p, _start) <= kSlop) break;
         [_longTimer invalidate]; _longTimer = nil;
-        if (_trackpad) { // a move without a press: the cursor glides, the slop's way included
-            _state = TMGlide;
+        if (_trackpad) { // the cursor glides, the slop's way included; right after a tap it drags
+            _state = ipd_tap_drag(&_tap) ? TMDrag : TMGlide;
             [self glideBy:CGPointMake(p.x - _start.x, p.y - _start.y)];
             _last = p;
             break;
@@ -363,9 +385,10 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
         if (![touches containsObject:_primary]) break;
         [_longTimer invalidate]; _longTimer = nil;
         if (!cancelled) {
-            [self click:IPDMouseLeft at:_start];
+            if (_trackpad) [self tapped];
+            else [self click:IPDMouseLeft at:_start];
             _lastTouch = _start; // a click is where text input usually goes
-        }
+        } else [self releaseTap];
         _state = TMIdle;
         break;
     case TMDrag:

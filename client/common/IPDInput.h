@@ -4,6 +4,7 @@
 // Moves go as datagrams: a lost one is replaced by the next. Presses and releases are numbered; every
 // datagram repeats the last few, and they also go over TCP, so the host applies each exactly once.
 #pragma once
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -54,3 +55,13 @@ void ipd_pointer_speed_reset(IPDPointerSpeed *s);
 float ipd_pointer_speed_step(IPDPointerSpeed *s, double t, float dx, float dy);
 // Writes an INPUT body (kind byte first) with the position, the send time and the kept presses.
 size_t ipd_input_body(const IPDPresses *p, uint16_t x, uint16_t y, uint32_t ms, uint8_t out[IPD_INPUT_BODY_MAX]);
+
+// Trackpad taps: a tap presses at once and releases a moment later (IPD_TAP_HOLD). A finger that lands in
+// between and moves drags with that same press (selects text, moves a window: one press, so by letters and not
+// by words); one that lifts again makes a double click. Each call says what to send.
+#define IPD_TAP_HOLD 0.2 // s
+typedef enum { IPDTapNothing, IPDTapDown, IPDTapUp, IPDTapUpDown } IPDTapSend;
+typedef struct { bool held; } IPDTapDrag;
+IPDTapSend ipd_tap_tapped(IPDTapDrag *t);  // a finger tapped: wait IPD_TAP_HOLD, then ipd_tap_release
+bool ipd_tap_drag(IPDTapDrag *t);          // the finger moved or stayed: true: the press is already there, the drag takes it over
+IPDTapSend ipd_tap_release(IPDTapDrag *t); // the wait is over, or another gesture began

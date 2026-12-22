@@ -68,11 +68,15 @@ static void draw_text(CGContextRef c, CFStringRef text, CGFloat size, CGFloat cx
     CFRelease(font);
 }
 
-void ipd_icon_rate(CGContextRef c, CGFloat s, CGColorRef color, int mbit, const int *steps, int n) {
+void ipd_icon_rate(CGContextRef c, CGFloat s, CGColorRef color, int mbit, const int *steps, int n, bool automatic) {
     CGContextSetFillColorWithColor(c, color);
-    CFStringRef num = CFStringCreateWithFormat(NULL, NULL, CFSTR("%d"), mbit);
-    draw_text(c, num, 0.54 * s, 0.5 * s, 0.6 * s);
-    CFRelease(num);
+    if (automatic) {
+        draw_text(c, CFSTR("auto"), 0.4 * s, 0.5 * s, 0.56 * s);
+    } else {
+        CFStringRef num = CFStringCreateWithFormat(NULL, NULL, CFSTR("%d"), mbit);
+        draw_text(c, num, 0.54 * s, 0.5 * s, 0.6 * s);
+        CFRelease(num);
+    }
     CGColorRef faint = CGColorCreateCopyWithAlpha(color, CGColorGetAlpha(color) * 0.35);
     const CGFloat w = 0.24 * s, gap = 0.06 * s, h = 0.09 * s, y = 0.76 * s, x0 = 0.5 * s - (n * w + (n - 1) * gap) / 2;
     for (int i = 0; i < n; i++) {
@@ -93,18 +97,12 @@ void ipd_icon_speed(CGContextRef c, CGFloat s, CGColorRef color, int position) {
     CGContextStrokePath(c);
     // ticks at the left, the top and the right
     for (int i = 0; i < 3; i++) {
-        if (position == IPD_SPEED_AUTO && i != 1) continue; // the word takes the side ticks' room
         double a = M_PI + 0.35 + i * (M_PI - 0.7) / 2;
         CGContextMoveToPoint(c, cx + cos(a) * r * 0.78, cy + sin(a) * r * 0.78);
         CGContextAddLineToPoint(c, cx + cos(a) * r * 0.62, cy + sin(a) * r * 0.62);
     }
     CGContextSetLineWidth(c, lw * 0.7);
     CGContextStrokePath(c);
-    if (position == IPD_SPEED_AUTO) {
-        // the automatic mode: "auto" in place of the needle
-        draw_text(c, CFSTR("auto"), 0.23 * s, cx, cy - 0.02 * s);
-        return;
-    }
     // the needle, on the tick of the position (out of range: clamped)
     int p = position < 0 ? 0 : position > 2 ? 2 : position;
     double a = M_PI + 0.35 + p * (M_PI - 0.7) / 2;

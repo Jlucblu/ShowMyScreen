@@ -128,6 +128,21 @@ static void t_pointer_speed_is_smoothed(void) {
     printf("ok    pointer_speed_is_smoothed\n");
 }
 
+static void t_a_tap_then_a_move_drags(void) {
+    IPDTapDrag t = {0};
+    CHECK(!ipd_tap_drag(&t)); // a move without a tap before it: no press, the cursor glides
+    // a single tap: pressed at once, released after the wait
+    CHECK(ipd_tap_tapped(&t) == IPDTapDown && ipd_tap_release(&t) == IPDTapUp);
+    CHECK(ipd_tap_release(&t) == IPDTapNothing); // once
+    // a tap, then a move: the same press goes on, the drag releases it
+    CHECK(ipd_tap_tapped(&t) == IPDTapDown && ipd_tap_drag(&t));
+    CHECK(ipd_tap_release(&t) == IPDTapNothing && !ipd_tap_drag(&t));
+    // two taps: a double click; a third touch that moves drags with the second press (by words)
+    CHECK(ipd_tap_tapped(&t) == IPDTapDown && ipd_tap_tapped(&t) == IPDTapUpDown && ipd_tap_drag(&t));
+    CHECK(ipd_tap_tapped(&t) == IPDTapDown && ipd_tap_tapped(&t) == IPDTapUpDown && ipd_tap_release(&t) == IPDTapUp);
+    printf("ok    a_tap_then_a_move_drags\n");
+}
+
 int main(void) {
     t_layout();
     t_keeps_the_last_four_oldest_first();
@@ -139,6 +154,7 @@ int main(void) {
     t_pointer_gain_rises_smoothly_to_its_cap();
     t_pointer_speed_setting_scales_the_curve();
     t_pointer_speed_is_smoothed();
+    t_a_tap_then_a_move_drags();
     if (failures) { printf("%d check(s) failed\n", failures); return 1; }
     printf("input: all passed\n");
     return 0;

@@ -4,6 +4,8 @@
 // Run: host/macos/stream-sample.sh [kbit/s] [out] [WxH] [window s]
 // window: the rate limit's window in seconds instead of the host's (R4 028: it turned out to change nothing)
 // A fifth argument: the keyframes' lowest QP instead of the host's IPD_KEY_MIN_QP (0: none, as before R4 028)
+// BUSY=n in the environment adds moving noise of ±n to every pixel, so that the stream really fills its
+// bitrate (the desktop alone stays far below 20 Mbit/s at any setting).
 // File: "IPDS" · u16 width · u16 height · u16 len · SPS · u16 len · PPS · then per frame u32 len · u8 key · AVCC
 #import <Foundation/Foundation.h>
 #include "ipd_encoder.h"
@@ -97,9 +99,23 @@ static void draw(CGContextRef c, int i) {
     CGContextFillEllipseInRect(c, CGRectMake(200 + (i * 11) % 1300, 300 + (i * 5) % 700, 24, 24));
 }
 
+// Noise that differs in every frame: nothing for the encoder to predict, the rate control sets the detail.
+static void addNoise(uint8_t *base, size_t stride, int amp) {
+    static uint32_t x = 2463534242u;
+    for (int row = 0; row < H; row++) {
+        uint8_t *p = base + row * stride;
+        for (int col = 0; col < W; col++, p += 4) {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            int d = (int)(x % (uint32_t)(2 * amp + 1)) - amp;
+            for (int k = 0; k < 3; k++) { int v = p[k] + d; p[k] = v < 0 ? 0 : v > 255 ? 255 : v; }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         int kbps = argc > 1 ? atoi(argv[1]) : 8000;
+        int busy = getenv("BUSY") ? atoi(getenv("BUSY")) : 0;
         if (argc > 3) sscanf(argv[3], "%dx%d", &W, &H);
         NSDictionary *spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl: @YES};
         VTCompressionSessionRef e;
@@ -124,6 +140,7 @@ int main(int argc, char **argv) {
             CGContextScaleCTM(c, W / 1664.0, H / 1248.0); // the same picture at every size
             draw(c, i);
             CGContextRelease(c);
+            if (busy > 0) addNoise(CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), busy);
             CVPixelBufferUnlockBaseAddress(pb, 0);
             // as the host: a forced keyframe with its floor (ipdKeyFloor), the frame after it without; a fifth
             // argument tries another QP for the floor (0: none)

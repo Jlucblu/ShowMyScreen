@@ -1053,8 +1053,9 @@ static BOOL isLoopbackPeer(int fd) {
                         if (plen >= 5) for (int i = 2; i < 5; i++) [steps addObject:@(pl[i])];
                         else for (NSNumber *s in @[@8, @20, @40]) if (s.intValue <= top) [steps addObject:s]; // a host of 2026-12-22
                         BOOL wifi = secure ? YES : NO;
+                        int automatic = plen >= 6 ? pl[5] == 1 : -1;
                         dispatch_async(dispatch_get_main_queue(), ^{
-                            if ([self.delegate respondsToSelector:@selector(ipdClientStreamRate:steps:wifi:)]) [self.delegate ipdClientStreamRate:mbit steps:steps wifi:wifi];
+                            if ([self.delegate respondsToSelector:@selector(ipdClientStreamRate:steps:wifi:automatic:)]) [self.delegate ipdClientStreamRate:mbit steps:steps wifi:wifi automatic:automatic];
                         });
                     }
                     break;

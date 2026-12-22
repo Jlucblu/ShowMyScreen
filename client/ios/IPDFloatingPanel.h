@@ -14,7 +14,7 @@
 @property (nonatomic, copy) void (^onDisconnect)(void);
 @property (nonatomic) IPDStreamMode streamMode;          // where the needle stands
 // The bitrate cap and the steps of this link, Mbit/s; 0: the host has no such setting, no button.
-- (void)setRate:(int)mbit steps:(NSArray<NSNumber *> *)steps;
+- (void)setRate:(int)mbit steps:(NSArray<NSNumber *> *)steps automatic:(BOOL)automatic;
 @property (nonatomic) BOOL statsShown;                   // the chart is lit
 @property (nonatomic) BOOL trackpad;                     // the trackpad is lit
 @property (nonatomic) BOOL locked;                       // view only: the padlock shut and lit, keyboard and trackpad dimmed
