@@ -92,7 +92,7 @@ latency (right); a tap moves it on, the session and its sound go on · bitrate c
 moves the cursor from where it is, as on a Mac trackpad; a tap and at once a move selects text or drags) · input lock (view only; the computer's menu has
 **Block Input from iPad** too, which the iPad cannot lift) · disconnect.
 **Mirroring** (menu → Mirroring, or the computer's menu): the iPad shows the computer's own screen instead of a second display:
-the main one, or on a Mac with several screens the one picked in its menu. Kept across restarts of the host.
+the main one, or with several screens the one picked in the computer's menu. Kept across restarts of the host.
 
 **Keyboard:** menu → Keyboard. Text is typed as characters; the bar adds Esc, Tab, arrows and one-shot
 modifiers by position, the same on every computer: **ctrl**, **⊞ (⌥)** — Win/Super on Windows and Linux,
@@ -107,7 +107,7 @@ Uses Mutter's own D-Bus APIs (virtual monitor, input), PipeWire for capture and 
 (NVENC on NVIDIA, VA-API on AMD/Intel, x264 otherwise; `IPD_ENCODER=nv|va|x264` picks one). No root and no portal dialogs; the iPad connects over Wi-Fi.
 
 ```sh
-sudo apt install libpipewire-0.3-dev libspa-0.2-dev gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-pipewire
+sudo apt install libpipewire-0.3-dev libspa-0.2-dev libegl-dev libgles-dev gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-pipewire
 (cd host && cargo build --release)
 host/target/release/ipd-host --pair     # --pair: accept new iPads without asking in the terminal
 ```
@@ -115,6 +115,7 @@ host/target/release/ipd-host --pair     # --pair: accept new iPads without askin
 The iPad's monitor appears to the right of the others at 200%; arrange it in Settings → Displays.
 If GNOME's text scaling is above 100%, the default size grows by it so apps get the same room as from a Mac.
 Three-finger swipes: ←/→ workspaces, ↑ overview, ↓ app grid.
+The host has a menu in the top bar; plain GNOME (not Ubuntu) needs the AppIndicator extension for it.
 
 ## Tests
 

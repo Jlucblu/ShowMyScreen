@@ -1,6 +1,7 @@
 // Screen capture straight from PipeWire (the GStreamer source drops what we need): frames plus the
 // cursor as metadata (its real image, also when only the cursor moves or the laptop's own mouse
 // moves it), the cursor blended in here, and at most one frame per frame time handed to the host.
+#include <pthread.h>
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
 #include <spa/buffer/meta.h>
@@ -8,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "linux_gl.h"
 
 struct ipd_pw;
 typedef void (*ipd_emit_fn)(void *ctx, struct ipd_pw *pw, int w, int h);
@@ -29,6 +31,9 @@ struct ipd_pw {
     int want_w, want_h, fps;
 
     int w, h;          // negotiated size
+    int dmabuf, bad_reads;
+    uint32_t fourcc;
+    uint64_t modifier;
     uint8_t *frame;    // last frame, BGRx, stride w*4
     int have_frame;
 
@@ -105,12 +110,16 @@ static void on_state_changed(void *data, enum pw_stream_state old, enum pw_strea
 static void on_param_changed(void *data, uint32_t id, const struct spa_pod *param) {
     struct ipd_pw *p = data;
     if (param == NULL || id != SPA_PARAM_Format) return;
-    struct spa_video_info_raw info;
+    struct spa_video_info_raw info = {0};
     uint32_t mt, mst;
     if (spa_format_parse(param, &mt, &mst) < 0 || mt != SPA_MEDIA_TYPE_video || mst != SPA_MEDIA_SUBTYPE_raw) return;
     if (spa_format_video_raw_parse(param, &info) < 0) return;
     int w = info.size.width, h = info.size.height;
     if (debug()) fprintf(stderr, "pw: format %ux%u fmt %u\n", w, h, info.format);
+    p->dmabuf = spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier) != NULL;
+    p->modifier = info.modifier;
+    p->fourcc = info.format == SPA_VIDEO_FORMAT_BGRA ? IPD_FOURCC_AR24 : IPD_FOURCC_XR24;
+    if (debug()) fprintf(stderr, "pw: dmabuf %d modifier %llx\n", p->dmabuf, (unsigned long long)p->modifier);
     if (w != p->w || h != p->h || !p->frame) {
         free(p->frame);
         p->frame = calloc((size_t)w * h, 4);
@@ -123,7 +132,7 @@ static void on_param_changed(void *data, uint32_t id, const struct spa_pod *para
     const struct spa_pod *params[3];
     params[0] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
         SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 8),
-        SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr)));
+        SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(p->dmabuf ? 1 << SPA_DATA_DmaBuf : (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr)));
     params[1] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
         SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
         SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header)));
@@ -196,6 +205,15 @@ static int read_frame(struct ipd_pw *p, struct spa_buffer *buf) {
     if (hdr && (hdr->flags & SPA_META_HEADER_FLAG_CORRUPTED)) return 0;
     if (buf->n_datas < 1 || !p->frame) return 0;
     struct spa_data *d = &buf->datas[0];
+    if (d->type == SPA_DATA_DmaBuf) {
+        if (!d->chunk || d->chunk->size == 0 || (d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) return 0; // cursor-only update
+        if (!ipd_gl_read(d->fd, p->fourcc, p->modifier, d->chunk->offset, d->chunk->stride, p->w, p->h, p->frame)) {
+            if (p->bad_reads++ == 0) fprintf(stderr, "capture: cannot read a DMA-BUF frame (modifier %llx)\n", (unsigned long long)p->modifier);
+            return 0;
+        }
+        p->have_frame = 1;
+        return 1;
+    }
     if (!d->data || !d->chunk || d->chunk->size == 0 || (d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) return 0; // cursor-only update
     int stride = d->chunk->stride ? d->chunk->stride : p->w * 4;
     const uint8_t *src = SPA_PTROFF(d->data, d->chunk->offset, const uint8_t);
@@ -248,10 +266,22 @@ static const struct pw_core_events core_events = {
     .error = on_core_error,
 };
 
-// Copies the last frame to dst (BGRx, stride dst_stride) and draws the cursor on it. Called from
-// the emit callback only (the PipeWire thread).
-void ipd_pw_compose(struct ipd_pw *p, uint8_t *dst, int dst_stride) {
+// Copies the last frame to the middle of dst (dw x dh, BGRx, stride dst_stride; black around it) and draws
+// the cursor on it. Called from the emit callback only (the PipeWire thread).
+void ipd_pw_compose(struct ipd_pw *p, uint8_t *dst, int dst_stride, int dw, int dh) {
     size_t row = (size_t)p->w * 4;
+    int left = (dw - p->w) / 2, top = (dh - p->h) / 2;
+    if (left < 0 || top < 0) return;
+    if (top > 0 || dh > p->h) {
+        memset(dst, 0, (size_t)top * dst_stride);
+        memset(dst + (size_t)(top + p->h) * dst_stride, 0, (size_t)(dh - top - p->h) * dst_stride);
+    }
+    if (dw > p->w)
+        for (int y = top; y < top + p->h; y++) {
+            memset(dst + (size_t)y * dst_stride, 0, (size_t)left * 4);
+            memset(dst + (size_t)y * dst_stride + (size_t)(left + p->w) * 4, 0, (size_t)(dw - left - p->w) * 4);
+        }
+    dst += (size_t)top * dst_stride + (size_t)left * 4;
     if ((size_t)dst_stride == row) memcpy(dst, p->frame, row * p->h);
     else
         for (int y = 0; y < p->h; y++) memcpy(dst + (size_t)y * dst_stride, p->frame + y * row, row);
@@ -274,6 +304,33 @@ void ipd_pw_compose(struct ipd_pw *p, uint8_t *dst, int dst_stride) {
     }
 }
 
+// The last cursor image, kept from one connection to the next: Mutter sends it once per stream, and a
+// new connection to the same stream gets only the position until the cursor changes its shape.
+static struct { pthread_mutex_t lock; uint8_t *bits; int w, h; } last_cursor = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+static void cursor_from_last(struct ipd_pw *p) {
+    pthread_mutex_lock(&last_cursor.lock);
+    size_t n = (size_t)last_cursor.w * last_cursor.h * 4;
+    if (last_cursor.bits && (p->cbits = malloc(n))) {
+        memcpy(p->cbits, last_cursor.bits, n);
+        p->cbits_cap = n;
+        p->cw = last_cursor.w;
+        p->ch = last_cursor.h;
+    }
+    pthread_mutex_unlock(&last_cursor.lock);
+}
+
+static void cursor_to_last(struct ipd_pw *p) {
+    if (!p->cbits || p->cw <= 0) return;
+    pthread_mutex_lock(&last_cursor.lock);
+    free(last_cursor.bits);
+    last_cursor.bits = p->cbits;
+    last_cursor.w = p->cw;
+    last_cursor.h = p->ch;
+    p->cbits = NULL;
+    pthread_mutex_unlock(&last_cursor.lock);
+}
+
 void ipd_pw_stop(struct ipd_pw *p) {
     if (!p) return;
     if (p->loop) pw_thread_loop_stop(p->loop);
@@ -282,13 +339,38 @@ void ipd_pw_stop(struct ipd_pw *p) {
     if (p->core) pw_core_disconnect(p->core);
     if (p->context) pw_context_destroy(p->context);
     if (p->loop) pw_thread_loop_destroy(p->loop);
+    cursor_to_last(p);
     free(p->frame);
     free(p->cbits);
     free(p);
 }
 
+// One format to offer; with modifiers: frames in the graphics card's memory.
+static const struct spa_pod *offer(struct spa_pod_builder *b, struct ipd_pw *p, uint32_t format, const uint64_t *mods, int n) {
+    struct spa_pod_frame f, c;
+    spa_pod_builder_push_object(b, &f, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+    spa_pod_builder_add(b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), 0);
+    if (n > 0) {
+        spa_pod_builder_add(b, SPA_FORMAT_VIDEO_format, SPA_POD_Id(format), 0);
+        spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
+        spa_pod_builder_push_choice(b, &c, SPA_CHOICE_Enum, 0);
+        spa_pod_builder_long(b, mods[0]); // the default
+        for (int i = 0; i < n; i++) spa_pod_builder_long(b, mods[i]);
+        spa_pod_builder_pop(b, &c);
+    } else {
+        spa_pod_builder_add(b, SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA), 0);
+    }
+    spa_pod_builder_add(b, SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&SPA_RECTANGLE(p->want_w, p->want_h)),
+        SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&SPA_FRACTION(0, 1)),
+        SPA_FORMAT_VIDEO_maxFramerate,
+        SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(p->fps, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(p->fps, 1)), 0);
+    return spa_pod_builder_pop(b, &f);
+}
+
 // Connects to node and waits (up to timeout_ms) for the first frame. NULL and err on failure.
-struct ipd_pw *ipd_pw_start(uint32_t node, int w, int h, int fps, ipd_emit_fn emit, void *ctx, int timeout_ms, char *err, size_t errlen) {
+// screen: a monitor of the computer (not a virtual one), whose frames may exist only in the graphics card.
+struct ipd_pw *ipd_pw_start(uint32_t node, int w, int h, int fps, int screen, ipd_emit_fn emit, void *ctx, int timeout_ms, char *err, size_t errlen) {
     static int inited;
     if (!inited) {
         pw_init(NULL, NULL);
@@ -302,6 +384,7 @@ struct ipd_pw *ipd_pw_start(uint32_t node, int w, int h, int fps, ipd_emit_fn em
     p->fps = fps > 0 ? fps : 60;
     p->interval_ns = 1000000000ull / p->fps;
     p->idle_ns = 500000000ull;
+    cursor_from_last(p);
     p->loop = pw_thread_loop_new("ipd-pipewire", NULL);
     if (!p->loop) goto fail_msg;
     pw_thread_loop_lock(p->loop);
@@ -318,20 +401,20 @@ struct ipd_pw *ipd_pw_start(uint32_t node, int w, int h, int fps, ipd_emit_fn em
     p->stream = pw_stream_new(p->core, "ipd-video",
         pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen", NULL));
     pw_stream_add_listener(p->stream, &p->stream_listener, &stream_events, p);
-    uint8_t buf[1024];
+    static const uint32_t formats[2] = { SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA };
+    static const uint32_t fourccs[2] = { IPD_FOURCC_XR24, IPD_FOURCC_AR24 };
+    uint8_t buf[8192];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
-    const struct spa_pod *params[1];
-    // the virtual monitor takes the size we ask for
-    params[0] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-        SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA),
-        SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&SPA_RECTANGLE(w, h)),
-        SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&SPA_FRACTION(0, 1)),
-        SPA_FORMAT_VIDEO_maxFramerate,
-        SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(p->fps, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(p->fps, 1)));
+    const struct spa_pod *params[3];
+    int n = 0;
+    for (int i = 0; screen && i < 2; i++) {
+        uint64_t mods[128];
+        int m = ipd_gl_modifiers(fourccs[i], mods, 128);
+        if (m > 0) params[n++] = offer(&b, p, formats[i], mods, m);
+    }
+    params[n++] = offer(&b, p, 0, NULL, 0); // the size is ours to choose on the virtual monitor
     int r = pw_stream_connect(p->stream, PW_DIRECTION_INPUT, node,
-        PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params, 1);
+        PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params, n);
     if (r < 0) {
         pw_thread_loop_unlock(p->loop);
         snprintf(err, errlen, "cannot connect the stream: %s", spa_strerror(r));
@@ -350,7 +433,7 @@ struct ipd_pw *ipd_pw_start(uint32_t node, int w, int h, int fps, ipd_emit_fn em
         if (pw_thread_loop_timed_wait_full(p->loop, &deadline) < 0) break;
     }
     int ok = p->have_frame && !p->failed;
-    if (!ok) snprintf(err, errlen, "%s", p->failed ? p->err : "no frame from the virtual monitor");
+    if (!ok) snprintf(err, errlen, "%s", p->failed ? p->err : "no frame from the monitor");
     pw_thread_loop_unlock(p->loop);
     if (!ok) {
         ipd_pw_stop(p);

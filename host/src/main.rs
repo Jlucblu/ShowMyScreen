@@ -156,6 +156,9 @@ fn run(args: Args) -> Result<()> {
     // lives as long as the process; the menu asks it whether a device is paired
     let sec: &'static secure::Security = Box::leak(Box::new(secure::Security::load(args.name.clone(), args.pair)?));
     knock::set_security(sec);
+    if !args.test_picture {
+        platform::start_menu();
+    }
     let hub = hub::Hub::new();
     let run_session = |c: Box<dyn Conn>, link: hub::Link| {
         let secure = link == hub::Link::Net;

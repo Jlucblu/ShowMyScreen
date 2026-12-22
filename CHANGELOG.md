@@ -15,6 +15,11 @@ What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
   touched; the defaults stay 20 and 8. In the logs so far 5 % of the seconds were bad at 8, 20 % at 14, 35 % at
   20. An automatic mode by the decoder's load (R4 033) is dropped: an estimate over ~16 hours of moving video in
   the logs found no overloaded second. Not tried on the device yet.
+- **A menu in the top bar (Linux host),** the same as on the Mac: the state, Show on iPad, where the sound plays,
+  second display or mirroring (with several screens, a list of them), Block Input from iPad, Quit; in Russian or
+  English, as the desktop. It is a StatusNotifierItem: Ubuntu, KDE and others show it as they are, plain GNOME needs
+  the AppIndicator extension; without a tray the host runs as before. Not in it: the log and opening at login (the
+  host runs from a terminal). Tried by clicking in a separate headless GNOME; with the iPad 4, Show on iPad and Quit.
 - **No step above 40 Mbit/s: the iPad 4's decoder has no room for it.** decode-bench on a busy picture that
   fills the bitrate (`BUSY=12 host/macos/stream-sample.sh`, new), a minute at 60 fps each; a frame has 16.7 ms.
   P-frame median / p95 at 1664×1248: 8 Mbit/s 14.6 / 15.5 ms, 20: 14.8 / 15.8, 40: 15.2 / 17.2 (keeps up),
@@ -23,6 +28,18 @@ What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 - **Logs:** while the Mac's screens sleep, "the display is gone" is written once, not every second; the power
   line comes in every session. Checked with 0.2.21 on the iPad 4: half an hour over the cable (6.3 ms, no
   rate cuts), and the picture returns after the Mac's screens slept.
+- **Mirroring on the Linux host.** The iPad shows the computer's screen, switched on the iPad while the session
+  goes on (0.5–0.9 s on the bench). The virtual monitor goes meanwhile and comes back after; a host that starts in
+  mirroring makes none, so the computer's screens are not touched. A screen of another shape is shown whole, with black
+  bars. The screen is the main one: the menu (above) chooses another. Tried in a separate headless GNOME
+  (also at scale 1.25) and on the iPad 4 over the cable: ten minutes, both ways while running, ~10 ms, no frame
+  dropped; unplugging the mirrored screen is not tried. The first try on a real screen got no picture: a full-screen window goes to the screen directly, and Mutter then hands frames only as
+  DMA-BUF, not in plain memory. The computer's screen is now taken that way and read back through EGL
+  (linux_gl.c), on the card GNOME draws with. If mirroring still cannot start, the iPad gets a second display.
+- **A missing picture is no longer blamed on NVENC (Linux host).** It switched the host to VA-API for good.
+- **The cursor stays after the capture reconnects (Linux host).** Mutter sends its image once per stream, so
+  after a reconnect to the same stream only its position came, and the cursor was invisible until it changed its shape.
+  The last image is now kept.
 - **Trackpad mode crosses to the computer's screens (Linux host).** The cursor was held on the iPad's display;
   it now moves on from where it is, over every screen, as on macOS, and clicks and scrolls there.
 - **Scrolling is a smooth wheel, not a touchpad (Linux host).** As a touchpad's: Firefox, never told that a

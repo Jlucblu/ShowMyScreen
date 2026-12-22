@@ -26,6 +26,17 @@ extern "C" fn on_signal(sig: i32) {
     EXIT.store(sig, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Exits as on SIGTERM (the menu's Quit). Without announcements nobody waits for the signal.
+#[allow(dead_code)] // the Linux menu
+pub fn quit() {
+    EXIT.store(15, std::sync::atomic::Ordering::SeqCst);
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        super::before_exit();
+        unsafe { _exit(128 + 15) };
+    });
+}
+
 /// On Ctrl+C / SIGTERM / SIGHUP, withdraws the announcements before exiting: without the "goodbye"
 /// packets iPads keep listing this computer for up to 75 minutes (the PTR record's TTL).
 fn exit_handler(daemon: &'static mdns_sd::ServiceDaemon) {

@@ -377,7 +377,14 @@ mod gst;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{advertise, ask_pairing, create_display, is_app_bundle, now_us, run_app, run_main_loop, set_status, start_app_mode, start_audio};
+pub use linux::{advertise, ask_pairing, create_display, is_app_bundle, now_us, run_app, run_main_loop, start_app_mode, start_audio};
+#[cfg(target_os = "linux")]
+mod linux_menu;
+#[cfg(target_os = "linux")]
+pub use linux_menu::{set_status, start as start_menu};
+/// The menu of a host that is not an app bundle (Linux: in the desktop's top bar).
+#[cfg(not(target_os = "linux"))]
+pub fn start_menu() {}
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod unsupported;

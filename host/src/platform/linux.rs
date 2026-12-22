@@ -52,8 +52,6 @@ pub fn run_app() -> ! {
     run_main_loop()
 }
 
-pub fn set_status(_s: super::Status) {}
-
 /// Pairing is confirmed in the terminal (secure.rs) when there is no GUI.
 pub fn ask_pairing(_peer: &str, _code: &str) -> bool {
     false
@@ -139,20 +137,60 @@ fn get_prop(c: &Connection, dest: &str, path: &str, iface: &str, name: &str) -> 
     Ok(m.body().deserialize::<OwnedValue>()?)
 }
 
-struct LinuxDisplay {
+/// A Mutter remote-desktop session with one stream: a virtual monitor (it exists as long as this) or a
+/// monitor of the computer. Input goes through the same session.
+struct Cast {
     conn: Connection,
-    /// Mutter ended the session (screen locked, shell restarted): this display is gone for good
-    dead: Arc<AtomicBool>,
     rd: OwnedObjectPath,
     stream: OwnedObjectPath,
     node: u32,
+    /// we end it ourselves: its Closed signal means nothing
+    closing: Arc<AtomicBool>,
+}
+
+impl Drop for Cast {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::SeqCst);
+        let _ = self.conn.call_method(Some(RD_BUS), self.rd.as_str(), Some(RD_SESSION), "Stop", &());
+    }
+}
+
+/// What the iPad shows now.
+struct Shown {
+    cast: Arc<Cast>,
+    /// mirroring: the connector of the computer's monitor; None: the virtual monitor
+    mirror: Option<String>,
     /// size of the monitor in pixels (what PipeWire delivers)
     px: (u32, u32),
+    /// the virtual monitor of the last stream and the layout before it appeared: the monitor lives as
+    /// long as its cast, so a new stream on it (another stream size) finds it already there
+    monitor: Option<(String, Snapshot)>,
+}
+
+/// The screens of a pipeline, shared by the display and its stream: mirroring removes the virtual monitor
+/// and shows one of the computer's, its end makes a new virtual monitor.
+struct Screens {
+    conn: Connection,
+    /// Mutter ended the session (screen locked, shell restarted): this display is gone for good
+    dead: Arc<AtomicBool>,
+    /// the virtual monitor's size in pixels, and its scale
+    virt: (u32, u32),
     scale: u32,
     refresh: u32,
-    /// the virtual monitor of the last stream and the layout before it appeared: the monitor lives as
-    /// long as this display, so a new stream on it (another stream size) finds it already there
-    monitor: Mutex<Option<(String, Snapshot)>>,
+    shown: Mutex<Shown>,
+}
+
+impl Screens {
+    fn shown(&self) -> std::sync::MutexGuard<'_, Shown> {
+        self.shown.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn cast(&self) -> Arc<Cast> {
+        self.shown().cast.clone()
+    }
+}
+
+struct LinuxDisplay {
+    s: Arc<Screens>,
 }
 
 /// org.gnome.desktop.interface text-scaling-factor (1.0 when unknown)
@@ -179,13 +217,32 @@ pub fn create_display(o: &DisplayOptions) -> Result<Box<dyn Display>> {
         }
         _ => (o.width, o.height),
     };
+    let (virt, dead) = ((w * scale, h * scale), Arc::new(AtomicBool::new(false)));
+    // mirroring from the start: no virtual monitor at all, the computer's screens stay as they are
+    let shown = match crate::session::DISPLAY_SWITCH.get().then(|| open_mirror(&conn, &dead, None)) {
+        Some(Ok(m)) => m,
+        other => {
+            if let Some(Err(e)) = other {
+                eprintln!("mirroring: {e:#}");
+            }
+            Shown { cast: Arc::new(open_cast(&conn, &dead, None)?), mirror: None, px: virt, monitor: None }
+        }
+    };
+    Ok(Box::new(LinuxDisplay { s: Arc::new(Screens { conn, dead, virt, scale, refresh: o.refresh, shown: Mutex::new(shown) }) }))
+}
+
+/// Starts a session that streams a new virtual monitor, or the computer's monitor on this connector.
+fn open_cast(conn: &Connection, dead: &Arc<AtomicBool>, monitor: Option<&str>) -> Result<Cast> {
     // a remote-desktop session owns the input devices; the screencast session is tied to it
     let rd: OwnedObjectPath = conn
         .call_method(Some(RD_BUS), "/org/gnome/Mutter/RemoteDesktop", Some(RD_BUS), "CreateSession", &())
         .context("Mutter RemoteDesktop is not available (GNOME on Wayland is required)")?
         .body()
         .deserialize()?;
-    let id: String = get_prop(&conn, RD_BUS, rd.as_str(), RD_SESSION, "SessionId")?.try_into()?;
+    // from here on an error ends the session again (Drop)
+    let closing = Arc::new(AtomicBool::new(false));
+    let mut cast = Cast { conn: conn.clone(), rd: rd.clone(), stream: rd.clone(), node: 0, closing: closing.clone() };
+    let id: String = get_prop(conn, RD_BUS, rd.as_str(), RD_SESSION, "SessionId")?.try_into()?;
     let mut opts: HashMap<&str, Value> = HashMap::new();
     opts.insert("remote-desktop-session-id", Value::from(id.as_str()));
     let sc: OwnedObjectPath =
@@ -195,10 +252,16 @@ pub fn create_display(o: &DisplayOptions) -> Result<Box<dyn Display>> {
     // cursor moves (embedded mode sends nothing then, and the cursor crawls on a still screen)
     rec.insert("cursor-mode", Value::U32(2));
     rec.insert("is-platform", Value::Bool(true)); // a real monitor of the desktop, not a hidden one
-    let stream: OwnedObjectPath = conn
-        .call_method(Some(SC_BUS), sc.as_str(), Some("org.gnome.Mutter.ScreenCast.Session"), "RecordVirtual", &(rec,))?
-        .body()
-        .deserialize()?;
+    const SESSION: &str = "org.gnome.Mutter.ScreenCast.Session";
+    let stream: OwnedObjectPath = match monitor {
+        Some(c) => {
+            rec.remove("is-platform");
+            conn.call_method(Some(SC_BUS), sc.as_str(), Some(SESSION), "RecordMonitor", &(c, rec))?
+        }
+        None => conn.call_method(Some(SC_BUS), sc.as_str(), Some(SESSION), "RecordVirtual", &(rec,))?,
+    }
+    .body()
+    .deserialize()?;
 
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
@@ -206,9 +269,8 @@ pub fn create_display(o: &DisplayOptions) -> Result<Box<dyn Display>> {
         .member("PipeWireStreamAdded")?
         .path(stream.as_str())?
         .build();
-    let mut signals = zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(4))?;
+    let mut signals = zbus::blocking::MessageIterator::for_match_rule(rule, conn, Some(4))?;
     // GNOME closes remote-desktop sessions when the screen locks; the stream goes with it
-    let dead = Arc::new(AtomicBool::new(false));
     {
         let closed = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
@@ -216,12 +278,11 @@ pub fn create_display(o: &DisplayOptions) -> Result<Box<dyn Display>> {
             .member("Closed")?
             .path(rd.as_str())?
             .build();
-        let mut it = zbus::blocking::MessageIterator::for_match_rule(closed, &conn, Some(4))?;
+        let mut it = zbus::blocking::MessageIterator::for_match_rule(closed, conn, Some(4))?;
         let dead = dead.clone();
         std::thread::Builder::new().name("ipd-closed".into()).spawn(move || {
             if let Some(Ok(_)) = it.next() {
-                // (dead already set: we closed it ourselves)
-                if !dead.swap(true, Ordering::SeqCst) {
+                if !closing.load(Ordering::SeqCst) && !dead.swap(true, Ordering::SeqCst) {
                     eprintln!("Mutter closed the remote-desktop session (screen locked?)");
                     // the screen is locking: the iPad goes dark now, before its session ends (the
                     // power poll confirms it within 0.5 s); otherwise it flashes its picker first
@@ -237,18 +298,88 @@ pub fn create_display(o: &DisplayOptions) -> Result<Box<dyn Display>> {
             let _ = tx.send(m.body().deserialize::<u32>().ok());
         }
     });
-    let node = rx
+    cast.stream = stream;
+    cast.node = rx
         .recv_timeout(Duration::from_secs(5))
         .ok()
         .flatten()
-        .ok_or_else(|| anyhow!("Mutter did not start the virtual monitor's stream"))?;
-    Ok(Box::new(LinuxDisplay { conn, dead, rd, stream, node, px: (w * scale, h * scale), scale, refresh: o.refresh, monitor: Mutex::new(None) }))
+        .ok_or_else(|| anyhow!("Mutter did not start the monitor's stream"))?;
+    Ok(cast)
 }
 
 impl Drop for LinuxDisplay {
     fn drop(&mut self) {
-        self.dead.store(true, Ordering::SeqCst);
-        let _ = self.conn.call_method(Some(RD_BUS), self.rd.as_str(), Some(RD_SESSION), "Stop", &());
+        self.s.dead.store(true, Ordering::SeqCst); // (the cast ends with the last user of the screens)
+    }
+}
+
+/// The computer's monitors that can be mirrored, and their connectors: all in use but `except` (ours).
+fn mirror_screens(st: &State, except: Option<&str>) -> Vec<(super::MirrorScreen, String)> {
+    let on = st.2.iter().flat_map(|l| l.5.iter().map(move |m| (l.4, m)));
+    on.filter(|(_, m)| Some(m.0.as_str()) != except)
+        .enumerate()
+        .map(|(i, (main, m))| {
+            // vendor, product and serial stay the same on another port; without a serial the connector tells
+            let key = if m.3.is_empty() || m.3 == "0x00000000" { format!("{} {} {}", m.1, m.2, m.0) } else { format!("{} {} {}", m.1, m.2, m.3) };
+            (super::MirrorScreen { id: i as u32 + 1, key, main }, m.0.clone())
+        })
+        .collect()
+}
+
+/// The connector of the monitor to mirror: the chosen one while it is connected, otherwise the main one.
+fn mirror_target(st: &State, except: Option<&str>, chosen: &str) -> Option<String> {
+    let (screens, names): (Vec<_>, Vec<_>) = mirror_screens(st, except).into_iter().unzip();
+    names.get((super::pick_screen(&screens, chosen) as usize).checked_sub(1)?).cloned()
+}
+
+/// A monitor's size in pixels as it is turned, and in points (pointer coordinates).
+fn geometry(st: &State, connector: &str) -> Option<((u32, u32), (f64, f64))> {
+    let mode = st.1.iter().find(|m| m.0 .0 == connector)?.1.iter().find(|m| is_current(m))?;
+    let l = st.2.iter().find(|l| l.5.iter().any(|m| m.0 == connector))?;
+    let (w, h) = if l.3 % 2 == 1 { (mode.2, mode.1) } else { (mode.1, mode.2) };
+    Some(((w as u32, h as u32), ((w as f64 / l.2).round(), (h as f64 / l.2).round())))
+}
+
+/// The connector of our virtual monitor (the last one), for the menu.
+static OURS: Mutex<String> = Mutex::new(String::new());
+
+/// The computer's screens for the menu.
+pub fn menu_screens(conn: &Connection) -> Vec<super::linux_menu::Screen> {
+    let Ok(st) = display_state(conn) else { return Vec::new() };
+    let ours = OURS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let shown = mirror_target(&st, Some(&ours), &crate::session::DISPLAY_SWITCH.screen());
+    let name = |c: &str| {
+        let m = st.1.iter().find(|m| m.0 .0 == c)?;
+        m.2.get("display-name").and_then(|v| <&str>::try_from(v).ok()).map(str::to_string)
+    };
+    let screens: Vec<_> = mirror_screens(&st, Some(&ours)).into_iter().map(|(s, c)| (s.key, name(&c).unwrap_or_else(|| c.clone()), c)).collect();
+    screens
+        .iter()
+        .map(|(key, name, c)| {
+            let twins = screens.iter().filter(|s| s.1 == *name).count() > 1; // two of one model: the port tells
+            let name = if twins { format!("{name} ({c})") } else { name.clone() };
+            super::linux_menu::Screen { key: key.clone(), name, shown: shown.as_deref() == Some(c) }
+        })
+        .collect()
+}
+
+fn open_mirror(conn: &Connection, dead: &Arc<AtomicBool>, ours: Option<&str>) -> Result<Shown> {
+    let st = display_state(conn)?;
+    let c = mirror_target(&st, ours, &crate::session::DISPLAY_SWITCH.screen()).ok_or_else(|| anyhow!("no screen to mirror"))?;
+    let (px, _) = geometry(&st, &c).ok_or_else(|| anyhow!("{c} has no current mode"))?;
+    Ok(Shown { cast: Arc::new(open_cast(conn, dead, Some(&c))?), mirror: Some(c), px, monitor: None })
+}
+
+/// The picture that goes to the encoder: the smallest of the stream's shape around the monitor's w×h (the
+/// monitor in the middle, black bars on two sides when the shapes differ).
+fn canvas((w, h): (u32, u32), (sw, sh): (u32, u32)) -> (u32, u32) {
+    let (a, b) = (w as u64 * sh as u64, h as u64 * sw as u64);
+    let even = |x: u64| (x as u32 + 1) & !1;
+    match a.cmp(&b) {
+        _ if sw == 0 || sh == 0 => (w, h),
+        std::cmp::Ordering::Equal => (w, h),
+        std::cmp::Ordering::Greater => (w, even(a.div_ceil(sw as u64)).max(h)),
+        std::cmp::Ordering::Less => (even(b.div_ceil(sh as u64)).max(w), h),
     }
 }
 
@@ -293,95 +424,147 @@ fn encoder_chain(p: &StreamParams) -> String {
 
 impl Display for LinuxDisplay {
     fn start_stream(&self, p: &StreamParams, sink: Arc<Sink>) -> Result<Box<dyn Stream>> {
-        let (pw, ph) = self.px;
-        let (node, fps, params) = (self.node, self.refresh.max(p.fps), *p);
+        let (fps, params) = (self.s.refresh.max(p.fps), *p);
         // frames come from linux_pw.c at most fps a second (the framerate in the caps is what the
         // encoder spreads the bitrate over); a frame that finds the encoder busy replaces the queued one
-        let describe = move |kbps: u32, (width, height): (u32, u32)| {
+        let describe = move |kbps: u32, (width, height): (u32, u32), px: (u32, u32)| {
+            let (cw, ch) = canvas(px, (width, height));
             format!(
                 "appsrc name=src is-live=true format=time do-timestamp=true max-buffers=1 leaky-type=upstream \
-                 caps=video/x-raw,format=BGRx,width={pw},height={ph},framerate={fps}/1 ! {enc} ! \
+                 caps=video/x-raw,format=BGRx,width={cw},height={ch},framerate={fps}/1 ! {enc} ! \
                  h264parse ! video/x-h264,stream-format=avc,alignment=au ! \
                  appsink name=sink sync=false max-buffers=4",
                 enc = encoder_chain(&StreamParams { bitrate_kbps: kbps, width, height, ..params })
             )
         };
-        let kept = still_listed(self.monitor.lock().unwrap_or_else(|e| e.into_inner()).clone(), &connectors(&self.conn));
-        let before = kept.as_ref().map(|(_, b)| b.clone()).unwrap_or_else(|| snapshot(&self.conn));
-        let source = PwSource { node, w: pw, h: ph, fps };
-        let capture = Arc::new(Capture::start(Box::new(describe), source, p.bitrate_kbps, (p.width, p.height))?);
-        let (connector, scale) = match kept {
-            Some((c, _)) => {
-                let s = scale_of(&self.conn, &c).unwrap_or(1.0);
-                eprintln!("virtual monitor {c} kept at scale {s}");
-                (c, s)
-            }
-            None => {
-                let (c, s) = setup_monitor(&self.conn, &before, self.scale)?;
-                eprintln!("virtual monitor {c} at scale {s}");
-                (c, s)
-            }
+        let start = || {
+            let source = {
+                let n = self.s.shown();
+                PwSource { node: n.cast.node, w: n.px.0, h: n.px.1, fps, screen: n.mirror.is_some() }
+            };
+            Ok::<_, anyhow::Error>((Arc::new(Capture::start(Box::new(describe), source, p.bitrate_kbps, (p.width, p.height))?), source))
         };
-        *self.monitor.lock().unwrap_or_else(|e| e.into_inner()) = Some((connector.clone(), before.clone()));
-        // after a monitor reconfiguration Mutter hardly sends frames to a stream that was already
-        // connected; a fresh connection gets the full rate again
-        capture.restart();
+        let mut before = snapshot(&self.s.conn);
+        let (capture, source) = match start() {
+            Err(e) if self.s.shown().mirror.is_some() => {
+                // a second display is better than no session at all
+                eprintln!("mirroring: {e:#} — a second display instead");
+                before = snapshot(&self.s.conn);
+                let cast = Arc::new(open_cast(&self.s.conn, &self.s.dead, None)?);
+                let old = std::mem::replace(&mut *self.s.shown(), Shown { cast, mirror: None, px: self.s.virt, monitor: None });
+                drop(old);
+                start()?
+            }
+            r => r?,
+        };
+        let mirror = source.screen;
+        let logical = Arc::new(Mutex::new((source.w as f64, source.h as f64)));
+        if mirror {
+            follow_mirror(&self.s, &capture, &logical);
+        } else {
+            place_virtual(&self.s, before, &capture, &logical)?;
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let pull = {
-            let (capture, stop, dead) = (capture.clone(), stop.clone(), self.dead.clone());
+            let (capture, stop, dead) = (capture.clone(), stop.clone(), self.s.dead.clone());
             std::thread::Builder::new().name("ipd-video".into()).spawn(move || pull_video(&capture, &sink, &stop, &dead))?
         };
-        let input = Input { conn: self.conn.clone(), rd: self.rd.clone(), stream: self.stream.clone(), held: Mutex::new(Vec::new()) };
-        // pointer coordinates are in the monitor's logical size
-        let logical = Arc::new(Mutex::new((pw as f64 / scale, ph as f64 / scale)));
-        // Mutter may rebuild the layout (another monitor plugged in, the lid closed, settings changed):
-        // put the scale back, and reconnect the capture after every reconfiguration
+        let input = Input { s: self.s.clone(), held: Mutex::new(Vec::new()) };
         let watch = {
-            let (conn, stop, logical, want, before, capture) =
-                (self.conn.clone(), stop.clone(), logical.clone(), self.scale as f64, before.clone(), capture.clone());
-            let mut serial = display_state(&conn).map(|s| s.0).unwrap_or(0);
-            std::thread::Builder::new().name("ipd-scale".into()).spawn(move || {
-                let mut wrong_since: Option<Instant> = None;
-                while !stop.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(250));
-                    let Ok(state) = display_state(&conn) else { continue };
-                    if state.0 != serial {
-                        serial = state.0;
-                        eprintln!("monitor configuration changed — reconnecting the capture");
-                        capture.restart();
-                    }
-                    let Some(s) = state.2.iter().find(|l| l.5.iter().any(|m| m.0 == connector)).map(|l| l.2) else { continue };
-                    *logical.lock().unwrap_or_else(|e| e.into_inner()) = (pw as f64 / s, ph as f64 / s);
-                    if (s - want).abs() < 0.01 {
-                        wrong_since = None;
-                        continue;
-                    }
-                    // act only on a wrong scale that lasts (Mutter passes through intermediate states)
-                    let since = *wrong_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() > Duration::from_secs(1) {
-                        eprintln!("HiDPI: {connector} went to scale {s}, restoring {want}");
-                        if let Err(e) = apply_scale(&conn, &connector, want, &before) {
-                            eprintln!("HiDPI: {e:#}");
-                        }
-                        wrong_since = Some(Instant::now() + Duration::from_secs(4)); // at most every 5 s
-                    }
-                }
-            })?
+            let (s, stop, logical, capture) = (self.s.clone(), stop.clone(), logical.clone(), capture.clone());
+            std::thread::Builder::new().name("ipd-scale".into()).spawn(move || watch_monitors(&s, &capture, &logical, &stop))?
         };
-        Ok(Box::new(LinuxStream { capture, stop, dead: self.dead.clone(), threads: Mutex::new(vec![pull, watch]), input, scroll_away: AtomicBool::new(false), logical }))
+        Ok(Box::new(LinuxStream { s: self.s.clone(), capture, stop, threads: Mutex::new(vec![pull, watch]), input, scroll_away: AtomicBool::new(false), logical }))
     }
     fn describe(&self) -> String {
-        format!("Mutter virtual monitor {}x{} px (scale {}), PipeWire node {}", self.px.0, self.px.1, self.scale, self.node)
+        let n = self.s.shown();
+        match &n.mirror {
+            Some(c) => format!("none, mirroring {c} {}x{} px, PipeWire node {}", n.px.0, n.px.1, n.cast.node),
+            None => format!("Mutter virtual monitor {}x{} px (scale {}), PipeWire node {}", n.px.0, n.px.1, self.s.scale, n.cast.node),
+        }
     }
 }
 
-type Describe = Box<dyn Fn(u32, (u32, u32)) -> String + Send + Sync>;
+/// The virtual monitor is there once the capture runs: gives it its scale and place (or finds it as the
+/// last stream left it). `before`: the layout without it.
+fn place_virtual(s: &Screens, before: Snapshot, capture: &Capture, logical: &Mutex<(f64, f64)>) -> Result<()> {
+    let kept = still_listed(s.shown().monitor.clone(), &connectors(&s.conn));
+    let (connector, before, scale) = match kept {
+        Some((c, b)) => {
+            let k = scale_of(&s.conn, &c).unwrap_or(1.0);
+            eprintln!("virtual monitor {c} kept at scale {k}");
+            (c, b, k)
+        }
+        None => {
+            let (c, k) = setup_monitor(&s.conn, &before, s.scale)?;
+            eprintln!("virtual monitor {c} at scale {k}");
+            (c, before, k)
+        }
+    };
+    *OURS.lock().unwrap_or_else(|e| e.into_inner()) = connector.clone();
+    s.shown().monitor = Some((connector, before));
+    // pointer coordinates are in the monitor's logical size
+    *logical.lock().unwrap_or_else(|e| e.into_inner()) = (s.virt.0 as f64 / scale, s.virt.1 as f64 / scale);
+    // after a monitor reconfiguration Mutter hardly sends frames to a stream that was already
+    // connected; a fresh connection gets the full rate again
+    capture.restart();
+    Ok(())
+}
+
+/// The mirrored monitor's size and scale as they are now.
+fn follow_mirror(s: &Screens, capture: &Capture, logical: &Mutex<(f64, f64)>) {
+    let Some(c) = s.shown().mirror.clone() else { return };
+    let Some((px, pt)) = display_state(&s.conn).ok().and_then(|st| geometry(&st, &c)) else { return };
+    *logical.lock().unwrap_or_else(|e| e.into_inner()) = pt;
+    let mut n = s.shown();
+    if n.mirror.as_deref() == Some(&c) && n.px != px {
+        n.px = px;
+        capture.set_source(n.cast.node, px, true);
+    }
+}
+
+/// Mutter may rebuild the layout (another monitor plugged in, the lid closed, settings changed): put the
+/// virtual monitor's scale back, and reconnect the capture after every reconfiguration.
+fn watch_monitors(s: &Screens, capture: &Capture, logical: &Mutex<(f64, f64)>, stop: &AtomicBool) {
+    let want = s.scale as f64;
+    let mut serial = display_state(&s.conn).map(|s| s.0).unwrap_or(0);
+    let mut wrong_since: Option<Instant> = None;
+    while !stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(250));
+        let Ok(state) = display_state(&s.conn) else { continue };
+        if state.0 != serial {
+            serial = state.0;
+            eprintln!("monitor configuration changed — reconnecting the capture");
+            follow_mirror(s, capture, logical);
+            capture.restart();
+        }
+        let Some((connector, before)) = s.shown().monitor.clone() else { continue };
+        let Some(k) = state.2.iter().find(|l| l.5.iter().any(|m| m.0 == connector)).map(|l| l.2) else { continue };
+        *logical.lock().unwrap_or_else(|e| e.into_inner()) = (s.virt.0 as f64 / k, s.virt.1 as f64 / k);
+        if (k - want).abs() < 0.01 {
+            wrong_since = None;
+            continue;
+        }
+        // act only on a wrong scale that lasts (Mutter passes through intermediate states)
+        let since = *wrong_since.get_or_insert_with(Instant::now);
+        if since.elapsed() > Duration::from_secs(1) {
+            eprintln!("HiDPI: {connector} went to scale {k}, restoring {want}");
+            if let Err(e) = apply_scale(&s.conn, &connector, want, &before) {
+                eprintln!("HiDPI: {e:#}");
+            }
+            wrong_since = Some(Instant::now() + Duration::from_secs(4)); // at most every 5 s
+        }
+    }
+}
+
+type Describe = Box<dyn Fn(u32, (u32, u32), (u32, u32)) -> String + Send + Sync>;
 
 /// The capture + encoder pipeline, rebuilt on demand (see restart).
 struct Capture {
-    /// the pipeline for a bitrate (kbit/s) and a stream size
+    /// the pipeline for a bitrate (kbit/s), a stream size and the monitor's size
     describe: Describe,
-    source: PwSource,
+    /// the monitor's stream; a change is taken up by the next rebuild
+    source: Mutex<PwSource>,
     /// the stream's size; a change is taken up by the next rebuild
     size: Mutex<(u32, u32)>,
     kbps: std::sync::atomic::AtomicU32,
@@ -392,6 +575,8 @@ struct Capture {
     cur: Mutex<Running>,
     /// set by restart(), acted on by the pulling thread between frames
     rebuild: AtomicBool,
+    /// another monitor is being shown: a source that fails meanwhile is the switch's matter
+    switching: AtomicBool,
 }
 
 struct Running {
@@ -402,6 +587,8 @@ struct Running {
     sink: Arc<Element>,
     /// the encoder is NVENC
     nv: bool,
+    /// the PipeWire node it shows
+    node: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -410,6 +597,8 @@ struct PwSource {
     w: u32,
     h: u32,
     fps: u32,
+    /// a monitor of the computer: its frames may exist only in the graphics card (linux_gl.c)
+    screen: bool,
 }
 
 #[repr(C)]
@@ -418,23 +607,26 @@ struct IpdPw {
 }
 type EmitFn = extern "C" fn(ctx: *mut std::ffi::c_void, pw: *mut IpdPw, w: i32, h: i32);
 extern "C" {
-    fn ipd_pw_start(node: u32, w: i32, h: i32, fps: i32, emit: EmitFn, ctx: *mut std::ffi::c_void, timeout_ms: i32, err: *mut u8, errlen: usize) -> *mut IpdPw;
+    fn ipd_pw_start(node: u32, w: i32, h: i32, fps: i32, screen: i32, emit: EmitFn, ctx: *mut std::ffi::c_void, timeout_ms: i32, err: *mut u8, errlen: usize) -> *mut IpdPw;
     fn ipd_pw_stop(p: *mut IpdPw);
     fn ipd_pw_failed(p: *mut IpdPw) -> i32;
     fn ipd_pw_kick(p: *mut IpdPw);
     fn ipd_pw_cursor_left(p: *mut IpdPw) -> i32;
-    fn ipd_pw_compose(p: *mut IpdPw, dst: *mut u8, stride: i32);
+    fn ipd_pw_compose(p: *mut IpdPw, dst: *mut u8, stride: i32, w: i32, h: i32);
 }
 
 /// What the PipeWire thread pushes into: the pipeline's appsrc and the size its caps say.
 struct EmitCtx {
     appsrc: Arc<Element>,
-    size: Mutex<(i32, i32)>,
+    size: Mutex<(u32, u32)>,
     fps: u32,
+    /// the stream's size: its shape is the picture's
+    stream: (u32, u32),
 }
 
 extern "C" fn on_emit(ctx: *mut std::ffi::c_void, pw: *mut IpdPw, w: i32, h: i32) {
     let c = unsafe { &*(ctx as *const EmitCtx) };
+    let (w, h) = canvas((w as u32, h as u32), c.stream);
     {
         let mut s = c.size.lock().unwrap_or_else(|e| e.into_inner());
         if *s != (w, h) {
@@ -442,7 +634,7 @@ extern "C" fn on_emit(ctx: *mut std::ffi::c_void, pw: *mut IpdPw, w: i32, h: i32
             c.appsrc.set_caps(&format!("video/x-raw,format=BGRx,width={w},height={h},framerate={}/1", c.fps));
         }
     }
-    c.appsrc.push_with(w as usize * h as usize * 4, |dst| unsafe { ipd_pw_compose(pw, dst, w * 4) });
+    c.appsrc.push_with(w as usize * h as usize * 4, |dst| unsafe { ipd_pw_compose(pw, dst, w as i32 * 4, w as i32, h as i32) });
 }
 
 /// A PipeWire connection to the virtual monitor (linux_pw.c), stopped on drop.
@@ -454,13 +646,13 @@ unsafe impl Send for PwStream {}
 unsafe impl Sync for PwStream {}
 
 impl PwStream {
-    fn start(s: PwSource, appsrc: Arc<Element>) -> Result<PwStream> {
-        let ctx = Box::into_raw(Box::new(EmitCtx { appsrc, size: Mutex::new((s.w as i32, s.h as i32)), fps: s.fps }));
-        if cfg!(test) {
+    fn start(s: PwSource, appsrc: Arc<Element>, stream: (u32, u32)) -> Result<PwStream> {
+        let ctx = Box::into_raw(Box::new(EmitCtx { appsrc, size: Mutex::new(canvas((s.w, s.h), stream)), fps: s.fps, stream }));
+        if cfg!(test) && s.node == 0 {
             return Ok(PwStream { p: std::ptr::null_mut(), ctx }); // tests have no virtual monitor to connect to
         }
         let mut err = [0u8; 256];
-        let p = unsafe { ipd_pw_start(s.node, s.w as i32, s.h as i32, s.fps as i32, on_emit, ctx as *mut _, 5000, err.as_mut_ptr(), err.len()) };
+        let p = unsafe { ipd_pw_start(s.node, s.w as i32, s.h as i32, s.fps as i32, s.screen as i32, on_emit, ctx as *mut _, 5000, err.as_mut_ptr(), err.len()) };
         if p.is_null() {
             drop(unsafe { Box::from_raw(ctx) });
             let n = err.iter().position(|&b| b == 0).unwrap_or(err.len());
@@ -485,25 +677,31 @@ impl Drop for PwStream {
     }
 }
 
+/// The picture did not come (the encoder is not to blame).
+fn source_error(e: &anyhow::Error) -> bool {
+    e.to_string().starts_with("PipeWire: ")
+}
+
 impl Capture {
-    fn launch(desc: &str, source: PwSource) -> Result<Running> {
+    fn launch(desc: &str, source: PwSource, size: (u32, u32)) -> Result<Running> {
         let pipe = Arc::new(Pipeline::launch(desc)?);
         let enc = Arc::new(pipe.by_name("enc").ok_or_else(|| anyhow!("no encoder element"))?);
         let sink = Arc::new(pipe.by_name("sink").ok_or_else(|| anyhow!("no appsink"))?);
         let src = Arc::new(pipe.by_name("src").ok_or_else(|| anyhow!("no appsrc"))?);
         // no waiting for PLAYING: the sink prerolls only on the first frame, which comes from PipeWire next
         pipe.play(Duration::ZERO)?;
-        let pw = PwStream::start(source, src)?;
-        Ok(Running { pw, pipe, enc, sink, nv: desc.contains("nvh264enc") })
+        let pw = PwStream::start(source, src, size)?;
+        Ok(Running { pw, pipe, enc, sink, nv: desc.contains("nvh264enc"), node: source.node })
     }
     fn start(describe: Describe, source: PwSource, kbps: u32, size: (u32, u32)) -> Result<Capture> {
-        let mut desc = describe(kbps, size);
-        let r = match Self::launch(&desc, source) {
-            Err(e) if desc.contains("nvh264enc") => {
+        let px = (source.w, source.h);
+        let mut desc = describe(kbps, size, px);
+        let r = match Self::launch(&desc, source, size) {
+            Err(e) if desc.contains("nvh264enc") && !source_error(&e) => {
                 eprintln!("capture: NVENC unavailable ({e:#}) — using VA-API");
                 NV_FAILED.store(true, Ordering::SeqCst);
-                desc = describe(kbps, size);
-                Self::launch(&desc, source)?
+                desc = describe(kbps, size, px);
+                Self::launch(&desc, source, size)?
             }
             r => r?,
         };
@@ -511,19 +709,41 @@ impl Capture {
         let restarts_on_change = !desc.contains("x264enc");
         Ok(Capture {
             describe,
-            source,
+            source: Mutex::new(source),
             size: Mutex::new(size),
             kbps: kbps.into(),
             applied: Mutex::new((kbps, Instant::now())),
             restarts_on_change,
             cur: Mutex::new(r),
             rebuild: AtomicBool::new(false),
+            switching: AtomicBool::new(false),
         })
     }
     fn restart(&self) {
         self.rebuild.store(true, Ordering::SeqCst);
     }
-    /// The cursor has moved from the virtual monitor to another one (false while that is not known).
+    /// Shows another monitor's stream, or the same monitor at another size.
+    fn set_source(&self, node: u32, (w, h): (u32, u32), screen: bool) {
+        {
+            let mut s = self.source.lock().unwrap_or_else(|e| e.into_inner());
+            *s = PwSource { node, w, h, screen, ..*s };
+        }
+        self.restart();
+    }
+    /// Waits until the running pipeline shows this node.
+    fn shows(&self, node: u32, within: Duration) -> bool {
+        let t = Instant::now();
+        loop {
+            if self.cur.lock().unwrap_or_else(|e| e.into_inner()).node == node {
+                return true;
+            }
+            if t.elapsed() >= within {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20)); // the pulling thread rebuilds
+        }
+    }
+    /// The cursor has moved from the monitor shown to another one (false while that is not known).
     fn cursor_left(&self) -> bool {
         self.cur.try_lock().is_ok_and(|r| unsafe { ipd_pw_cursor_left(r.pw.p) != 0 })
     }
@@ -581,7 +801,8 @@ impl Capture {
         let _ = r.pipe.set_null();
         let kbps = self.kbps.load(Ordering::SeqCst);
         let size = *self.size.lock().unwrap_or_else(|e| e.into_inner());
-        match Self::launch(&(self.describe)(kbps, size), self.source) {
+        let source = *self.source.lock().unwrap_or_else(|e| e.into_inner());
+        match Self::launch(&(self.describe)(kbps, size, (source.w, source.h)), source, size) {
             Ok(n) => {
                 *r = n;
                 *self.applied.lock().unwrap_or_else(|e| e.into_inner()) = (kbps, Instant::now());
@@ -618,8 +839,10 @@ fn pull_video(capture: &Capture, sink: &Sink, stop: &AtomicBool, dead: &AtomicBo
             force_key = true; // a new encoder starts with a keyframe anyway; make sure the session sees it
             // the stream itself is gone when it cannot be reconnected for a while
             if capture.rebuild.load(Ordering::SeqCst) {
-                if failing_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(2) {
-                    eprintln!("capture: the virtual monitor's stream is gone");
+                if capture.switching.load(Ordering::SeqCst) {
+                    failing_since = None;
+                } else if failing_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(2) {
+                    eprintln!("capture: the monitor's stream is gone");
                     dead.store(true, Ordering::SeqCst);
                 }
                 continue;
@@ -671,9 +894,9 @@ fn pull_video(capture: &Capture, sink: &Sink, stop: &AtomicBool, dead: &AtomicBo
 }
 
 struct LinuxStream {
+    s: Arc<Screens>,
     capture: Arc<Capture>,
     stop: Arc<AtomicBool>,
-    dead: Arc<AtomicBool>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     input: Input,
     /// the last scroll of the fingers was on another screen (see axis)
@@ -699,6 +922,41 @@ impl LinuxStream {
     fn logical(&self) -> (f64, f64) {
         *self.logical.lock().unwrap_or_else(|e| e.into_inner())
     }
+    fn size(&self) -> (u32, u32) {
+        *self.capture.size.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// The whole picture's size in logical pixels, bars included.
+    fn picture(&self) -> (f64, f64) {
+        let ((lw, lh), (sw, sh)) = (self.logical(), self.size());
+        let shape = sw as f64 / sh.max(1) as f64;
+        (lw.max(lh * shape), lh.max(lw / shape))
+    }
+    /// Moves the capture and the input to `next` and ends what was shown before. The old session has to
+    /// end first: Mutter sends no frames of a monitor while a virtual one that was streamed is still open.
+    fn show(&self, next: Shown) -> Result<()> {
+        self.input.release_all(); // the button is held in the session that ends
+        let (node, px) = (next.cast.node, next.px);
+        self.capture.set_source(node, px, next.mirror.is_some()); // before the old one ends: the pulling thread reconnects to this
+        let old = std::mem::replace(&mut *self.s.shown(), next);
+        drop(old); // outside the lock: ending a session takes a while
+        if !self.capture.shows(node, Duration::from_secs(6)) {
+            bail!("the new stream did not start");
+        }
+        Ok(())
+    }
+    fn to_mirror(&self) -> Result<()> {
+        let ours = self.s.shown().monitor.as_ref().map(|m| m.0.clone());
+        self.show(open_mirror(&self.s.conn, &self.s.dead, ours.as_deref())?)?;
+        follow_mirror(&self.s, &self.capture, &self.logical);
+        self.capture.restart();
+        Ok(())
+    }
+    fn to_virtual(&self) -> Result<()> {
+        let before = snapshot(&self.s.conn);
+        let cast = Arc::new(open_cast(&self.s.conn, &self.s.dead, None)?);
+        self.show(Shown { cast, mirror: None, px: self.s.virt, monitor: None })?;
+        place_virtual(&self.s, before, &self.capture, &self.logical)
+    }
 }
 
 impl LinuxStream {
@@ -719,7 +977,7 @@ impl LinuxStream {
 
 impl Stream for LinuxStream {
     fn alive(&self) -> bool {
-        !self.dead.load(Ordering::SeqCst)
+        !self.s.dead.load(Ordering::SeqCst)
     }
     fn request_keyframe(&self) {
         // a keyframe is coming anyway: the moment to apply a deferred bitrate for free
@@ -736,9 +994,15 @@ impl Stream for LinuxStream {
         true
     }
     fn pointer(&self, action: PointerAction, button: MouseButton, x: f64, y: f64) {
-        let (lw, lh) = self.logical();
+        let ((lw, lh), (sw, sh)) = (self.logical(), self.size());
+        let (x, y) = super::letterbox(x, y, sw, sh, lw, lh);
+        // Mutter takes a position on a virtual monitor in points, on a real one in pixels
+        let (w, h) = {
+            let n = self.s.shown();
+            if n.mirror.is_some() { (n.px.0 as f64, n.px.1 as f64) } else { (lw, lh) }
+        };
         // just inside the edge: Mutter ignores a position exactly on the far border
-        let (x, y) = (x.clamp(0.0, 1.0) * (lw - 0.01), y.clamp(0.0, 1.0) * (lh - 0.01));
+        let (x, y) = (x.clamp(0.0, 1.0) * (w - 0.01), y.clamp(0.0, 1.0) * (h - 0.01));
         self.input.motion(x, y);
         self.press(action, button);
     }
@@ -748,7 +1012,7 @@ impl Stream for LinuxStream {
     fn pointer_rel(&self, action: PointerAction, button: MouseButton, dx: f64, dy: f64) {
         // Mutter moves the cursor on from where it is, across all screens, as the computer's own mouse does
         if dx != 0.0 || dy != 0.0 {
-            let (lw, lh) = self.logical();
+            let (lw, lh) = self.picture();
             self.input.call("NotifyPointerMotionRelative", &(dx * lw, dy * lh));
         }
         self.press(action, button);
@@ -757,9 +1021,37 @@ impl Stream for LinuxStream {
         self.scroll_phase(dx, dy, ScrollPhase::None);
     }
     fn scroll_phase(&self, dx: f64, dy: f64, phase: ScrollPhase) {
-        if let Some(a) = axis(dx, dy, phase, self.logical(), &self.scroll_away, || self.capture.cursor_left()) {
+        if let Some(a) = axis(dx, dy, phase, self.picture(), &self.scroll_away, || self.capture.cursor_left()) {
             self.input.call("NotifyPointerAxis", &a);
         }
+    }
+    fn can_mirror(&self) -> bool {
+        true
+    }
+    fn set_mirror(&self, on: bool) -> bool {
+        let mirrored = self.s.shown().mirror.is_some();
+        if on == mirrored && !(on && self.mirror_moved()) {
+            return on;
+        }
+        self.capture.switching.store(true, Ordering::SeqCst);
+        if let Err(e) = if on { self.to_mirror() } else { self.to_virtual() } {
+            eprintln!("{}: {e:#}", if on { "mirroring" } else { "second display" });
+            // the capture shows nothing now if the old session has ended: back to what worked
+            let node = self.s.cast().node;
+            if !self.capture.shows(node, Duration::ZERO) {
+                if let Err(e) = if mirrored { self.to_mirror() } else { self.to_virtual() } {
+                    eprintln!("going back: {e:#}");
+                    self.s.dead.store(true, Ordering::SeqCst); // the next session starts over
+                }
+            }
+        }
+        self.capture.switching.store(false, Ordering::SeqCst);
+        self.s.shown().mirror.is_some()
+    }
+    fn mirror_moved(&self) -> bool {
+        let Some(now) = self.s.shown().mirror.clone() else { return false };
+        let Ok(st) = display_state(&self.s.conn) else { return false };
+        mirror_target(&st, None, &crate::session::DISPLAY_SWITCH.screen()).is_some_and(|c| c != now)
     }
     fn key_text(&self, text: &str) {
         // the layout is checked once per piece of text and again whenever the kind of letter changes
@@ -968,16 +1260,15 @@ const KEY_SPACE: u32 = 57;
 const KEY_U: u32 = 22;
 
 struct Input {
-    conn: Connection,
-    rd: OwnedObjectPath,
-    stream: OwnedObjectPath,
+    s: Arc<Screens>,
     /// buttons currently pressed, released when the stream ends
     held: Mutex<Vec<i32>>,
 }
 
 impl Input {
     fn call<B: serde::Serialize + zbus::zvariant::DynamicType>(&self, method: &str, body: &B) {
-        if let Err(e) = self.conn.call_method(Some(RD_BUS), self.rd.as_str(), Some(RD_SESSION), method, body) {
+        let c = self.s.cast();
+        if let Err(e) = c.conn.call_method(Some(RD_BUS), c.rd.as_str(), Some(RD_SESSION), method, body) {
             static LAST: OnceLock<Mutex<Instant>> = OnceLock::new();
             let mut l = LAST.get_or_init(|| Mutex::new(Instant::now() - Duration::from_secs(60))).lock().unwrap();
             if l.elapsed() > Duration::from_secs(5) {
@@ -987,7 +1278,7 @@ impl Input {
         }
     }
     fn motion(&self, x: f64, y: f64) {
-        self.call("NotifyPointerMotionAbsolute", &(self.stream.as_str(), x, y));
+        self.call("NotifyPointerMotionAbsolute", &(self.s.cast().stream.as_str(), x, y));
     }
     fn button(&self, code: i32, down: bool) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -1350,13 +1641,13 @@ mod keysym_tests {
 
     #[test]
     fn a_bitrate_change_during_a_rebuild_does_not_hang() {
-        let describe = |kbps: u32, _: (u32, u32)| {
+        let describe = |kbps: u32, _: (u32, u32), _: (u32, u32)| {
             format!(
                 "appsrc name=src is-live=true format=time caps=video/x-raw,format=I420,width=64,height=64,framerate=60/1 ! \
                  x264enc name=enc tune=zerolatency bitrate={kbps} ! appsink name=sink sync=false"
             )
         };
-        let c = Arc::new(Capture::start(Box::new(describe), PwSource { node: 0, w: 64, h: 64, fps: 60 }, 8000, (64, 64)).unwrap());
+        let c = Arc::new(Capture::start(Box::new(describe), PwSource { node: 0, w: 64, h: 64, fps: 60, screen: false }, 8000, (64, 64)).unwrap());
         let (tx, rx) = std::sync::mpsc::channel();
         let (a, ta) = (c.clone(), tx.clone());
         std::thread::spawn(move || {
@@ -1384,12 +1675,12 @@ mod keysym_tests {
         let made = Arc::new(Mutex::new(Vec::new()));
         let describe = {
             let made = made.clone();
-            move |kbps: u32, size: (u32, u32)| {
+            move |kbps: u32, size: (u32, u32), _: (u32, u32)| {
                 made.lock().unwrap().push((kbps, size));
                 format!("appsrc name=src ! x264enc name=enc bitrate={kbps} ! appsink name=sink sync=false")
             }
         };
-        let c = Capture::start(Box::new(describe), PwSource { node: 0, w: 64, h: 64, fps: 60 }, 8000, (1408, 1056)).unwrap();
+        let c = Capture::start(Box::new(describe), PwSource { node: 0, w: 64, h: 64, fps: 60, screen: false }, 8000, (1408, 1056)).unwrap();
         c.kbps.store(14000, Ordering::SeqCst);
         // quick taps: only the last size is built
         c.resize(1280, 960);
@@ -1444,6 +1735,122 @@ mod keysym_tests {
         assert_eq!(check_sink(&[84], 91, false), SinkCheck::New); // headphones plugged in: not the user's switch
         assert_eq!(check_sink(&[84, 91], 91, false), SinkCheck::TurnedOn);
         assert_eq!(check_sink(&[84], 91, true), SinkCheck::Silent);
+    }
+
+    fn state(screens: &[(&str, &str, (i32, i32), f64, u32, bool)]) -> State {
+        let spec = |c: &str, serial: &str| (c.to_string(), "BOE".to_string(), "Panel".to_string(), serial.to_string());
+        let current = || HashMap::from([("is-current".to_string(), OwnedValue::from(true))]);
+        let monitors = screens.iter().map(|&(c, serial, (w, h), ..)| (spec(c, serial), vec![("m".into(), w, h, 60.0, 1.0, vec![], current())], HashMap::new()));
+        let logical = screens.iter().map(|&(c, serial, _, scale, turn, main)| (0, 0, scale, turn, main, vec![spec(c, serial)], HashMap::new()));
+        (1, monitors.collect(), logical.collect(), HashMap::new())
+    }
+
+    #[test]
+    fn mirroring_picks_the_chosen_screen_or_the_main_one() {
+        let laptop = ("eDP-1", "0x00000000", (2560, 1600), 1.0, 0, true);
+        let desk = ("DP-2", "A1", (3840, 2160), 2.0, 0, false);
+        let ours = ("Meta-0", "0x000001", (2560, 1920), 2.0, 0, false);
+        let st = state(&[ours, desk, laptop]);
+        assert_eq!(mirror_target(&st, Some("Meta-0"), ""), Some("eDP-1".into()));
+        assert_eq!(mirror_target(&st, Some("Meta-0"), "BOE Panel A1"), Some("DP-2".into()));
+        assert_eq!(mirror_target(&state(&[laptop]), None, "BOE Panel A1"), Some("eDP-1".into())); // unplugged
+        assert_eq!(mirror_target(&state(&[ours]), Some("Meta-0"), ""), None);
+    }
+
+    #[test]
+    fn a_missing_picture_is_not_the_encoders_fault() {
+        assert!(source_error(&anyhow!("PipeWire: no frame from the monitor")));
+        assert!(!source_error(&anyhow!("no element nvh264enc")));
+    }
+
+    #[test]
+    fn a_monitor_is_measured_as_it_is_turned_and_scaled() {
+        let st = state(&[("eDP-1", "", (2560, 1600), 1.25, 0, true), ("DP-2", "", (3840, 2160), 2.0, 1, false)]);
+        assert_eq!(geometry(&st, "eDP-1"), Some(((2560, 1600), (2048.0, 1280.0))));
+        assert_eq!(geometry(&st, "DP-2"), Some(((2160, 3840), (1080.0, 1920.0))));
+        assert_eq!(geometry(&st, "HDMI-1"), None);
+    }
+
+    #[test]
+    fn the_picture_keeps_the_monitors_shape_with_bars_around_it() {
+        assert_eq!(canvas((2560, 1920), (1664, 1248)), (2560, 1920)); // the virtual monitor: no bars
+        assert_eq!(canvas((2560, 1600), (1664, 1248)), (2560, 1920)); // 16:10: above and below
+        assert_eq!(canvas((1080, 1920), (1664, 1248)), (2560, 1920)); // upright: on the sides
+        let (w, h) = canvas((1366, 768), (1408, 1056));
+        assert!(w == 1366 && h >= 1024 && h % 2 == 0);
+    }
+
+    /// Needs GNOME (a separate headless one): the second display → the computer's screen → back. Writes the
+    /// video to IPD_TEST_OUT-1..3.h264 to look at.
+    #[test]
+    #[ignore]
+    fn mirroring_live() {
+        let conn = bus().unwrap();
+        let names = || connectors(&conn);
+        let start = names();
+        let p = StreamParams { width: 1664, height: 1248, fps: 60, bitrate_kbps: 20000 };
+        let d = create_display(&DisplayOptions { width: 1024, height: 768, hidpi: true, refresh: 60 }).unwrap();
+        println!("{}", d.describe());
+        let sink = Arc::new(Sink::new());
+        let (tx, rx) = std::sync::mpsc::sync_channel(600);
+        sink.attach(tx);
+        let st = d.start_stream(&p, sink.clone()).unwrap();
+        let out = std::env::var("IPD_TEST_OUT").unwrap();
+        let watch = |part: u32| {
+            let (mut file, mut n, mut keys, t) = (Vec::new(), 0, 0, Instant::now());
+            while t.elapsed() < Duration::from_secs(3) {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Event::Config { sps, pps }) => [sps, pps].iter().for_each(|x| { file.extend([0, 0, 0, 1]); file.extend(x) }),
+                    Ok(Event::Frame { data, keyframe, .. }) => {
+                        (n, keys) = (n + 1, keys + keyframe as u32);
+                        let mut at = 0;
+                        while at + 4 <= data.len() {
+                            let len = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+                            file.extend([0, 0, 0, 1]);
+                            file.extend(&data[at + 4..at + 4 + len]);
+                            at += 4 + len;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            std::fs::write(format!("{out}-{part}.h264"), file).unwrap();
+            println!("part {part}: {n} frames, {keys} keyframes, monitors {:?}", names());
+            assert!(n > 0 && keys > 0);
+        };
+        std::thread::sleep(Duration::from_secs(1));
+        st.pointer(PointerAction::Move, MouseButton::Left, 0.5, 0.5);
+        watch(1);
+        assert_eq!(names().len(), start.len() + 1);
+        for (part, on) in [(2, true), (3, false)] {
+            let t = Instant::now();
+            assert_eq!(st.set_mirror(on), on);
+            println!("mirror {on}: {} ms", t.elapsed().as_millis());
+            while rx.try_recv().is_ok() {}
+            st.request_keyframe();
+            std::thread::sleep(Duration::from_millis(1500)); // (the capture reconnects once more)
+            st.pointer(PointerAction::Move, MouseButton::Left, 0.5, 0.5);
+            st.pointer(PointerAction::Down, MouseButton::Left, 0.25, 0.25);
+            st.pointer(PointerAction::Up, MouseButton::Left, 0.25, 0.25);
+            watch(part);
+            assert_eq!(names().len(), start.len() + !on as usize);
+            assert!(st.alive());
+        }
+        drop((st, d));
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(names(), start);
+
+        // mirroring from the start makes no virtual monitor
+        crate::session::DISPLAY_SWITCH.set(true);
+        let d = create_display(&DisplayOptions { width: 1024, height: 768, hidpi: true, refresh: 60 }).unwrap();
+        println!("{}", d.describe());
+        let st = d.start_stream(&p, sink.clone()).unwrap();
+        st.pointer(PointerAction::Move, MouseButton::Left, 0.75, 0.75);
+        watch(4);
+        assert_eq!(names(), start);
+        assert!(!st.set_mirror(false));
+        watch(5);
+        assert_eq!(names().len(), start.len() + 1);
     }
 
     #[test]

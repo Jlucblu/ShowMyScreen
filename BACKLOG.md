@@ -26,8 +26,9 @@ On the other machines:
   at a session's end, float audio → 16-bit, Bonjour through mdns-sd, Windows socket error codes. Not
   built on Windows yet.
 - **Linux after the 2026-12-20 common-code changes**: the live session is done but for a drop mid-drag and a
-  dead cable handing over to Wi-Fi. Level with the macOS host: mirroring the computer's own screen; a menu
-  (status, "Block Input from iPad"); recovery frames instead of keyframes (the next item, 3). Then the review's
+  dead cable handing over to Wi-Fi. Level with the macOS host: the log and
+  opening at login in the menu, pairing confirmed in a window (now in the terminal);
+  recovery frames instead of keyframes (the next item, 3). Then the review's
   findings in the Linux adapter: appsrc `leaky-type=upstream` drops the new frame; fps not capped by the
   client's max_fps; `failed` not atomic and no bounds on cursor/frame metadata in linux_pw.c; `then_some`
   unref of NULL in gst.rs; no recovery after a VA-API/x264 error; the RemoteDesktop session left running after
