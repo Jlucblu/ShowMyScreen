@@ -1,6 +1,6 @@
 use crate::conn::Conn;
 use crate::platform::{
-    now_us, start_audio, AudioCapture, AudioPacket, Display, Event, MouseButton, PointerAction, Sink, Stream, StreamParams,
+    now_us, start_audio, AudioCapture, AudioPacket, Event, MouseButton, PointerAction, Sink, Stream, StreamParams,
 };
 use crate::protocol::{c2h, h2c, read_msg, AudioMode, Hello, VERSION};
 use crate::hub::{Hub, Link};
@@ -470,19 +470,57 @@ pub static AUDIO_SWITCH: AudioSwitch = AudioSwitch::new(AudioMode::Computer);
 /// across sessions; the client (DISPLAY_MODE) and the computer's menu both switch it, the last switch wins.
 pub struct DisplaySwitch {
     mirror: AtomicBool,
+    /// the screen to mirror as the platform names it for good ("": the main one); chosen in the computer's menu
+    screen: Mutex<String>,
+    /// where the choice is kept for the host's next start (None: it is not)
+    file: Mutex<Option<std::path::PathBuf>>,
     generation: std::sync::atomic::AtomicU64,
 }
 
 impl DisplaySwitch {
     pub const fn new() -> Self {
-        DisplaySwitch { mirror: AtomicBool::new(false), generation: std::sync::atomic::AtomicU64::new(0) }
+        DisplaySwitch {
+            mirror: AtomicBool::new(false),
+            screen: Mutex::new(String::new()),
+            file: Mutex::new(None),
+            generation: std::sync::atomic::AtomicU64::new(0),
+        }
     }
     pub fn set(&self, mirror: bool) {
         self.mirror.store(mirror, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.save();
+    }
+    /// Mirror this screen from now on.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn set_screen(&self, screen: &str) {
+        *self.screen.lock().unwrap() = screen.to_string();
+        self.set(true);
     }
     pub fn get(&self) -> bool {
         self.mirror.load(Ordering::SeqCst)
+    }
+    pub fn screen(&self) -> String {
+        self.screen.lock().unwrap().clone()
+    }
+    /// Takes the choice kept in this file, if any, and keeps every later one there.
+    /// Two lines: "mirror" or "second", then the screen.
+    pub fn remember(&self, file: std::path::PathBuf) {
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            let mut lines = text.lines();
+            self.mirror.store(lines.next() == Some("mirror"), Ordering::SeqCst);
+            *self.screen.lock().unwrap() = lines.next().unwrap_or("").to_string();
+        }
+        *self.file.lock().unwrap() = Some(file);
+    }
+    fn save(&self) {
+        let file = self.file.lock().unwrap(); // held while writing: the menu and a session may both switch
+        let Some(path) = file.as_ref() else { return };
+        let text = format!("{}\n{}\n", if self.get() { "mirror" } else { "second" }, self.screen());
+        let tmp = path.with_extension("tmp");
+        if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)) {
+            eprintln!("cannot keep the display mode in {}: {e}", path.display());
+        }
     }
     /// True once per switch since `seen` (u64::MAX: not applied yet; a switch to the same mode counts).
     fn changed(&self, seen: &mut u64) -> bool {
@@ -650,8 +688,8 @@ fn send(w: &Mutex<Tx>, ty: u8, parts: &[&[u8]]) -> std::io::Result<()> {
 
 pub fn run(
     conn: Box<dyn Conn>,
-    make_display: &dyn Fn() -> Result<Box<dyn Display>>,
-    base: &StreamParams,
+    make_display: crate::hub::Make,
+    options: &crate::fit::Options,
     sec: &Security,
     require_secure: bool,
     link: Link,
@@ -721,10 +759,12 @@ pub fn run(
     let mut hello = Hello::parse(&payload)?;
     hello.wants_audio &= !crate::platform::testing(); // the test picture has no sound, and must not mute this computer
     eprintln!(
-        "client: protocol v{}, screen {}x{}, up to {} fps, language {}, audio {}",
+        "client: protocol v{}, screen {}x{}{}, H.264 level {}, up to {} fps, language {}, audio {}",
         hello.version,
         hello.width,
         hello.height,
+        hello.scale.map(|s| format!(" @{s}x")).unwrap_or_default(),
+        hello.level,
         hello.max_fps,
         if hello.russian { "ru" } else { "en" },
         if hello.wants_audio { "yes" } else { "no" }
@@ -732,7 +772,7 @@ pub fn run(
     if hello.version != VERSION {
         bail!("incompatible protocol version {} (need {VERSION})", hello.version);
     }
-    let mut params = StreamParams { fps: base.fps.min(hello.max_fps.max(1) as u32), ..*base };
+    let (shape, mut params) = options.for_client(&hello);
     let full = (params.width, params.height);
     (params.width, params.height) = mode_size(full, if hello.balanced { 1 } else if hello.low_latency { 2 } else { 0 });
 
@@ -759,7 +799,7 @@ pub fn run(
     // dark (SLEEP) and try again every second until the screen is unlocked or the iPad goes away
     let mut waiting = false;
     let mut pipe = hub.lend(loop {
-        match hub.take_pipeline(&params, make_display) {
+        match hub.take_pipeline(&params, &shape, make_display) {
             Ok(p) => break p,
             Err(e) if crate::platform::display_retry_later(&e) => {
                 if !waiting {
@@ -781,7 +821,10 @@ pub fn run(
     pipe.stream.request_keyframe(); // a reused pipeline re-sends its last image as a keyframe
     let (sink, stream): (&Sink, &dyn Stream) = (&pipe.sink, &*pipe.stream);
     eprintln!(
-        "stream: {}x{} @ {} fps, {} kbit/s{}",
+        "display: {}x{}{}, stream: {}x{} @ {} fps, {} kbit/s{}",
+        shape.width,
+        shape.height,
+        if shape.hidpi { " HiDPI" } else { "" },
         params.width,
         params.height,
         params.fps,
@@ -1097,6 +1140,8 @@ fn writer_loop(
     let mut asleep: Option<bool> = None; // what the client was last told
     let mut next_power = 0u64;
     let mut display_seen = u64::MAX; // the display mode is applied on the first pass
+    let mut next_mirror = 0u64;
+    let mut moved = false; // the last look found another screen to mirror
     let mut lock_seen = u64::MAX; // the input lock is reported on the first pass
     while alive.load(Ordering::SeqCst) {
         let now = now_us();
@@ -1123,6 +1168,17 @@ fn writer_loop(
             eprintln!("{} display: {}{}", wall_clock(), if m { "mirroring the computer's screen" } else { "second display" },
                 if m != want { " (the switch failed)" } else { "" });
             send(w, h2c::DISPLAY_MODE, &[&[m as u8]])?;
+        }
+        if now >= next_mirror && asleep == Some(false) {
+            // the mirrored screen was unplugged (the main one takes its place) or the chosen one is back;
+            // seen twice in a row, so a layout in the middle of a change moves nothing
+            next_mirror = now + 1_000_000;
+            let m = stream.mirror_moved();
+            if m && moved {
+                eprintln!("{} display: the screens changed, mirroring another one", wall_clock());
+                stream.set_mirror(true);
+            }
+            moved = m && !moved;
         }
         if rate_ask.changed.swap(false, Ordering::SeqCst) {
             let want = rate_ask.want.load(Ordering::SeqCst);
@@ -1292,7 +1348,13 @@ fn writer_loop(
                             Some(u.prepare_frame(frame_id, keyframe, recovery, cfg, &data))
                         }
                         None => {
-                            udp_sock = None;
+                            if udp_sock.take().is_some() && !keyframe {
+                                // UDP was given up a moment ago: this frame refers to ones lost with it. The
+                                // keyframe asked for then starts the picture over TCP.
+                                waiting_key = true;
+                                resized = true; // the frames skipped until it are not losses
+                                continue;
+                            }
                             None
                         }
                     }
@@ -1927,6 +1989,29 @@ mod tests {
         l.set_host(true);
         l.end_session(usb);
         assert_eq!(l.flags(), 2, "the computer's lock outlives sessions");
+    }
+
+    #[test]
+    fn the_display_mode_and_its_screen_outlive_the_host() {
+        let dir = std::env::temp_dir().join(format!("ipd-display-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("display");
+        let restarted = || {
+            let s = DisplaySwitch::new();
+            s.remember(file.clone());
+            (s.get(), s.screen(), s)
+        };
+        let (mirror, screen, s) = restarted();
+        assert_eq!((mirror, screen.as_str()), (false, "")); // nothing kept yet
+        s.set_screen("ABC-1");
+        let (mirror, screen, s) = restarted();
+        assert_eq!((mirror, screen.as_str()), (true, "ABC-1"));
+        s.set(false); // the second display again: the chosen screen stays for the next mirroring
+        let (mirror, screen, _) = restarted();
+        assert_eq!((mirror, screen.as_str()), (false, "ABC-1"));
+        std::fs::write(&file, "\u{fffd}garbage").unwrap();
+        assert!(!restarted().0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

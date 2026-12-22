@@ -3,6 +3,29 @@
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
 ### 2026-12-22
+- **Logs:** while the Mac's screens sleep, "the display is gone" is written once, not every second; the power
+  line comes in every session. Checked with 0.2.21 on the iPad 4: half an hour over the cable (6.3 ms, no
+  rate cuts), and the picture returns after the Mac's screens slept.
+- **The bolt in the overlay only when the iPad really charges.** iOS reports "charging" to apps on a port too weak
+  for the iPad (0.5 A, the Linux machine), while its own status bar says "Not Charging". The app now asks the
+  power driver whether the source can charge the iPad; where iOS does not let it, the level falling on the cable
+  tells. Then the battery shows its level instead of the bolt. The driver's answer goes to the host log.
+  Checked on the iPad 4: the level at once on the Linux machine's port, the bolt back on a real charger.
+- **iOS 9.3 and the iPad 2, mini and 3: support added, not tried on a real device.** One app for both processors
+  (armv7 for these, armv7s for the iPad 4) and for iOS 9.3 and later. The eight calls that iOS 9 does not have
+  (timers and threads with blocks, a clock) are replaced; the build fails if a newer one appears, and the
+  finished package is checked for both processors and the oldest system.
+- **The iPad says what it can show, and the host fits the display to it.** HELLO carries the screen's scale and
+  the decoder's highest H.264 level (iPad 4: 4.2, as measured; iPad 2, mini and 3: 4.1, as Apple states, not
+  measured). iPad 4: as before, 1024×768 HiDPI and 1664×1248. iPad 3: the same display, 1152×864. iPad 2: a
+  plain 1024×768 display, sent pixel for pixel. An iPad that needs another display than the kept one gets a
+  new one after the usual 3 s. Not tried on the devices yet.
+- **Mirroring: pick the screen, and it is remembered.** With several screens the Mac's menu lists them
+  (Mirror Screen ▸); the choice and the mode are kept across restarts of the host. If the mirrored screen is
+  unplugged, the main one takes its place, and the chosen one returns when it is back. A host that starts in
+  mirroring no longer makes the virtual display only to remove it at once. Not tried on the devices yet.
+- **UDP given up in mid-session:** one frame that referred to lost ones could still go out over TCP; the
+  picture now starts over TCP with the keyframe (found by the test bench).
 - **Version 0.2.21** for the host and the iPad app (they said 0.1.0 and 0.1).
 - **A test bench without a screen or an iPad:** `cargo test` starts the real host with a made-up picture
   (`--test-picture`), a link that delays, loses and goes silent, and ipd-probe, which checks that a decoder

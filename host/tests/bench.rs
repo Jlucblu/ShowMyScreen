@@ -150,6 +150,19 @@ impl Bench {
         b
     }
 
+    /// The host stopped (killed, as at a crash) and started again with the same files.
+    fn restart(&mut self, name: &str) {
+        let _ = self.host.kill();
+        let _ = self.host.wait();
+        let mut b = Bench::start(name); // the same directory
+        for (mine, new) in [(&mut self.port, &mut b.port), (&mut self.cable, &mut b.cable)] {
+            *mine = *new;
+        }
+        std::mem::swap(&mut self.host, &mut b.host);
+        std::mem::swap(&mut self.log, &mut b.log);
+        b.dir = std::path::PathBuf::new(); // still in use: only the last one removes it
+    }
+
     fn log(&self) -> String {
         self.log.lock().unwrap().join("\n")
     }
@@ -332,4 +345,34 @@ fn a_pairing_nobody_confirms_shows_nothing() {
     let (ok, all) = b.end(b.probe(b.port, &["--seconds", "4"]));
     assert!(!ok && all.contains("the host declined pairing"), "{all}");
     assert!(!all.contains("capture started"), "{all}");
+}
+
+#[test]
+fn mirroring_is_kept_across_a_restart_of_the_host() {
+    let mut b = Bench::start("mirror");
+    let v = b.verdict(b.probe(b.port, &["--seconds", "5", "--display-mode", "1"]));
+    v.good(60);
+    assert!(v.all.contains("DISPLAY_MODE mirroring"), "{}", v.all);
+    b.restart("mirror");
+    let v = b.verdict(b.probe(b.port, &["--seconds", "5"]));
+    v.good(60);
+    assert!(v.all.contains("DISPLAY_MODE mirroring") && !v.all.contains("DISPLAY_MODE second"), "{}", v.all);
+    b.verdict(b.probe(b.port, &["--seconds", "3", "--display-mode", "0"]));
+    b.restart("mirror");
+    let v = b.verdict(b.probe(b.port, &["--seconds", "5"]));
+    assert!(v.all.contains("DISPLAY_MODE second display") && !v.all.contains("DISPLAY_MODE mirroring"), "{}", v.all);
+}
+
+#[test]
+fn each_ipad_gets_a_display_and_a_stream_of_its_own() {
+    let b = Bench::start("shapes");
+    let ipad3 = ["--seconds", "5", "--scale", "2", "--level", "41"];
+    let v = b.verdict(b.probe(b.port, &ipad3));
+    v.good(60);
+    assert!(v.all.contains("display: 1024x768 HiDPI, stream: 1152x864"), "{}", v.all);
+    // an iPad 2 right after it: its display is not a retina one
+    let v = b.verdict(b.probe(b.port, &["--seconds", "6", "--screen", "1024x768", "--scale", "1", "--level", "41"]));
+    v.good(60);
+    assert!(v.all.contains("display: 1024x768, stream: 1024x768"), "{}", v.all);
+    assert!(v.all.contains("this iPad needs another") && !v.all.contains("reusing"), "{}", v.all);
 }

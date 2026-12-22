@@ -1,6 +1,7 @@
 #import "IPDFloatingPanel.h"
 #import "IPDIcons.h"
 #import "IPDPanel.h"
+#import "IPDCompat.h"
 
 static const CGFloat kIcon = 31; // pt, as in the sketch
 
@@ -133,7 +134,7 @@ static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
 - (void)armIdle {
     [_idle invalidate];
     __weak IPDFloatingPanel *weakSelf = self;
-    _idle = [NSTimer scheduledTimerWithTimeInterval:kIdle repeats:NO block:^(NSTimer *t) { [weakSelf fadeAway]; }];
+    _idle = ipdTimer(kIdle, NO, ^{ [weakSelf fadeAway]; });
 }
 
 - (void)fadeAway {

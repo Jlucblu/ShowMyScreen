@@ -51,6 +51,8 @@ typedef NS_ENUM(uint8_t, IPDMouseButton) { IPDMouseLeft = 0, IPDMouseRight = 1, 
 @property (nonatomic) uint16_t screenWidth;
 @property (nonatomic) uint16_t screenHeight;
 @property (nonatomic) uint8_t maxFps;
+// Pixels per point of the screen: the host makes a display of the same size in points (default 2).
+@property (nonatomic) uint8_t screenScale;
 // Ask the host for system audio and play it (set before -start).
 @property (nonatomic) BOOL audioEnabled;
 // The stream size asked for (HELLO flags, read at each HELLO): full sharpness; balance, a medium stream (bits

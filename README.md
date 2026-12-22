@@ -3,8 +3,19 @@
 Use an old iPad as a low-latency USB second monitor.
 
 **Stack:** Rust host with per-OS adapters (macOS: `CGVirtualDisplay` + ScreenCaptureKit + VideoToolbox H.264 + CGEvent + Core Audio tap),
-transport over usbmuxd, Objective-C client for iOS 10 (`AVSampleBufferDisplayLayer`, RemoteIO).
+transport over usbmuxd, Objective-C client for iOS 9.3 and 10 (`AVSampleBufferDisplayLayer`, RemoteIO).
 Host status: macOS ✅ · Linux (GNOME on Wayland) ✅ · Windows — planned.
+
+## Supported iPads
+
+| iPad | System | Stream |
+|---|---|---|
+| **iPad 4** (A6X) | iOS 10.3.x | 1664×1248 @ 60 fps |
+| **iPad 3** (A5X) \* | iOS 9.3.x | 1152×864 @ 60 fps |
+| **iPad 2**, **iPad mini** (A5) \* | iOS 9.3.x | 1024×768 @ 60 fps |
+
+\* Support is added, but it has not been tried on a real device: the app is built for these iPads and iOS 9.3,
+and the stream size follows the decoder limit Apple states. If you have one, reports are welcome.
 
 ## Tested on
 
@@ -16,7 +27,7 @@ Measured latency (capture → display): ~3–9 ms at 1664×1248 @ 60 fps.
 ## iPad setup (iOS 10.3.x)
 
 1. Install the [socket](https://github.com/staturnzz/socket) jailbreak IPA with [Sideloadly](https://sideloadly.io), trust the profile, run **Jailbreak**
-   (re-run after every reboot).
+   (re-run after every reboot). It is for iOS 10; an iPad on iOS 9.3.x needs a jailbreak made for that system.
 2. In Zebra add `https://cydia.akemi.ai/` and install [AppSync Unified](https://github.com/akemin-dayo/AppSync).
 
 ## Build
@@ -80,13 +91,14 @@ latency (right); a tap moves it on, the session and its sound go on · bitrate c
 (over Wi-Fi 8, 14 or 20; each link keeps its own) · statistics · trackpad (the finger
 moves the cursor from where it is, as on a Mac trackpad) · input lock (view only; the computer's menu has
 **Block Input from iPad** too, which the iPad cannot lift) · disconnect.
-**Mirroring** (menu → Mirroring, or the computer's menu): the iPad shows the computer's main screen instead of a second display.
+**Mirroring** (menu → Mirroring, or the computer's menu): the iPad shows the computer's own screen instead of a second display:
+the main one, or on a Mac with several screens the one picked in its menu. Kept across restarts of the host.
 
 **Keyboard:** menu → Keyboard. Text is typed as characters; the bar adds Esc, Tab, arrows and one-shot
 modifiers by position, the same on every computer: **ctrl**, **⊞ (⌥)** — Win/Super on Windows and Linux,
 Option on a Mac — and **alt (⌘)** — Alt on Windows and Linux, Command on a Mac.
 
-**Limitations:** the A6X decoder handles H.264 up to level 4.2, so the default stream is 1664×1248
+**Limitations:** the iPad 4's A6X decoder handles H.264 up to level 4.2, so the default stream is 1664×1248
 (native 2048×1536 goes black). `CGVirtualDisplay` is a private macOS API. System audio capture needs macOS 14.2+.
 
 ## Linux host (GNOME on Wayland)

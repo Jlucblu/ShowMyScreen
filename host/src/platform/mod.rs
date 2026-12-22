@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplayOptions {
     /// size in points
     pub width: u32,
@@ -226,6 +227,28 @@ pub trait Stream: Send + Sync + crate::keys::Keys {
     fn set_mirror(&self, _on: bool) -> bool {
         false
     }
+    /// Whether mirroring should show another screen than it does: the one it shows was unplugged, or the
+    /// chosen one is back. set_mirror(true) then moves to it.
+    fn mirror_moved(&self) -> bool {
+        false
+    }
+}
+
+/// A screen of the computer that can be mirrored.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MirrorScreen {
+    pub id: u32,
+    /// the same after a restart and on another port
+    pub key: String,
+    pub main: bool,
+}
+
+/// The screen to mirror: the chosen one while it is connected, otherwise the main one. 0: none.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn pick_screen(screens: &[MirrorScreen], chosen: &str) -> u32 {
+    let by = |f: &dyn Fn(&MirrorScreen) -> bool| screens.iter().find(|s| f(s));
+    by(&|s| !chosen.is_empty() && s.key == chosen).or_else(|| by(&|s| s.main)).or(screens.first()).map_or(0, |s| s.id)
 }
 
 /// What the menu-bar item shows (app mode only).
@@ -363,7 +386,19 @@ pub use unsupported::{advertise, ask_pairing, create_display, is_app_bundle, now
 
 #[cfg(test)]
 mod tests {
-    use super::{move_across, ScreenRect};
+    use super::{move_across, pick_screen, MirrorScreen, ScreenRect};
+
+    #[test]
+    fn the_chosen_screen_is_mirrored_while_connected_and_the_main_one_otherwise() {
+        let s = |id, key: &str, main| MirrorScreen { id, key: key.into(), main };
+        let both = [s(5, "ext", false), s(1, "built-in", true)];
+        assert_eq!(pick_screen(&both, ""), 1); // nothing chosen
+        assert_eq!(pick_screen(&both, "ext"), 5);
+        assert_eq!(pick_screen(&both[1..], "ext"), 1); // unplugged
+        assert_eq!(pick_screen(&both[..1], "built-in"), 5); // no main one: the virtual display was it
+        assert_eq!(pick_screen(&[s(7, "", false), s(1, "", true)], ""), 1); // screens without a key
+        assert_eq!(pick_screen(&[], "ext"), 0);
+    }
 
     // two screens side by side: the Mac's 1440×900 and the iPad's 1024×768 to its right
     const MAC: ScreenRect = (0.0, 0.0, 1440.0, 900.0);

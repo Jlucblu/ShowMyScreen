@@ -8,12 +8,15 @@ On the Mac, in this order (decided 2026-12-22); the Windows and Linux hosts are 
 
 1. **Test bench without the iPad**, next parts (host/tests/bench.rs has nine scenarios, .github/workflows runs them): the delays and losses seen in the host logs replayed; the iPad's own client code (the Mac viewer) with a
    picture its decoder really shows.
-2. **Mirroring:** pick which screen to mirror (today the main one, with the menu bar); keep the mode across a
-   restart of the host app (today it starts as the second display again).
-3. **Device capabilities in HELLO** (screen scale, decoder limit, codecs; optional fields), and the host
-   fitting the display to them (aspect ratio, size in points, stream size within the decoder's limit) on every
-   platform.
-4. **iOS 9.3.x with iPad 2 and iPad 3** alongside iOS 10 in one codebase.
+2. **Mirroring:** the choice of a screen and the memory are done; to check on the devices with the release build
+   (start in mirroring, two screens, unplugging the mirrored one). Then perhaps the list of screens on the iPad.
+3. **Device capabilities:** the screen's scale and the decoder's level are in HELLO, and the host makes the
+   display and the stream for them. To check on the devices with the release build (the iPad 4 as before);
+   codecs when there is one besides H.264. Screens that are not 4:3 and have no exact multiple-of-16 size get
+   half their pixels (fit.rs): better sizes when such a device is supported.
+4. **iOS 9.3.x with iPad 2, mini and iPad 3:** built into the same app, not tried on a device (there is none).
+   With one: decode-bench first (is 60 fps steady, does the iPad 3 take more than 1152×864), then the cable,
+   Wi-Fi, sound, gestures, the keyboard, sleep and reconnecting.
 
 On the other machines:
 

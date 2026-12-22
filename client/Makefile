@@ -5,10 +5,10 @@ OPUS    := ../third_party/opus
 CFLAGS  := -fobjc-arc -O2 -g -Wall -Wno-unused-parameter -Icommon -I../third_party/monocypher -I$(OPUS)/include -Werror=unguarded-availability
 MONO    := ../third_party/monocypher
 COMMON_SRC := common/IPDClient.m common/IPDAudioPlayer.m common/IPDSecure.m common/IPDReassembly.c \
-              common/IPDInput.c common/IPDAudioDecode.c common/IPDJitter.c common/IPDDial.c common/IPDUdpWatch.c common/IPDLayerWatch.c common/IPDStallWatch.c $(MONO)/monocypher.c
+              common/IPDInput.c common/IPDAudioDecode.c common/IPDJitter.c common/IPDDial.c common/IPDUdpWatch.c common/IPDLayerWatch.c common/IPDStallWatch.c common/IPDDevice.c common/IPDCompat.m $(MONO)/monocypher.c
 DEPS       := $(COMMON_SRC) $(wildcard common/*.h) $(MONO)/monocypher.h
 IOS_SRC    := ios/main.m ios/IPDTouchMouse.m ios/IPDHostPicker.m ios/IPDKeyboard.m \
-              ios/IPDIcons.c ios/IPDSleepTimer.c ios/IPDCharKeys.c ios/IPDZoom.c ios/IPDPanel.c ios/IPDFloatingPanel.m
+              ios/IPDIcons.c ios/IPDSleepTimer.c ios/IPDCharKeys.c ios/IPDZoom.c ios/IPDPanel.c ios/IPDPower.c ios/IPDPowerRead.c ios/IPDFloatingPanel.m
 APP     := $(BUILD)/ios/Payload/IPadDisplay.app
 
 all: ios viewer
@@ -16,10 +16,11 @@ all: ios viewer
 # --- libopus (vendored, third_party/opus): system audio from the host; built once per target ---
 OPUS_SRC := $(wildcard $(OPUS)/src/*.c $(OPUS)/celt/*.c $(OPUS)/silk/*.c $(OPUS)/silk/float/*.c)
 OPUS_DEF := -O2 -w -DOPUS_BUILD -DUSE_ALLOCA -DHAVE_LRINTF -DHAVE_LRINT -I$(OPUS)/include -I$(OPUS)/celt -I$(OPUS)/silk -I$(OPUS)/silk/float -I$(OPUS)/src
-IOS_T    := -target armv7s-apple-ios10.0 -isysroot $(SDK_IOS)
+# one app for iOS 9.3 and later: armv7 runs on the iPad 2, mini and 3 (A5), armv7s on the iPad 4 (A6X)
+IOS_T    := -arch armv7 -arch armv7s -miphoneos-version-min=9.3 -isysroot $(SDK_IOS)
 MAC_T    := -target $(shell uname -m)-apple-macos12.0
 
-$(BUILD)/ios/opus/%.o: $(OPUS)/%.c
+$(BUILD)/ios/opus/%.o: $(OPUS)/%.c Makefile
 	@mkdir -p $(dir $@)
 	@$(CC) $(IOS_T) $(OPUS_DEF) -c $< -o $@
 $(BUILD)/mac/opus/%.o: $(OPUS)/%.c
@@ -30,7 +31,7 @@ $(BUILD)/ios/libopus.a: $(OPUS_SRC:$(OPUS)/%.c=$(BUILD)/ios/opus/%.o)
 $(BUILD)/mac/libopus.a: $(OPUS_SRC:$(OPUS)/%.c=$(BUILD)/mac/opus/%.o)
 	xcrun libtool -static -o $@ $^
 
-# --- iPad (armv7s, iOS 10) ---
+# --- iPad (32-bit, iOS 9.3 and later) ---
 ios: $(BUILD)/IPadDisplay.ipa
 
 ICON_STAMP := $(BUILD)/ios/.icons
@@ -41,7 +42,7 @@ $(ICON_STAMP): ios/icon/make_icon.swift
 	xcrun swift ios/icon/make_icon.swift $(APP)
 	@touch $@
 
-$(APP)/IPadDisplay: $(IOS_SRC) $(wildcard ios/*.h) $(DEPS) $(BUILD)/ios/libopus.a
+$(APP)/IPadDisplay: Makefile $(IOS_SRC) $(wildcard ios/*.h) $(DEPS) $(BUILD)/ios/libopus.a
 	@mkdir -p $(APP)
 	$(CC) $(IOS_T) $(CFLAGS) -Iios $(IOS_SRC) $(COMMON_SRC) $(BUILD)/ios/libopus.a -o $@ \
 		-framework UIKit -framework Foundation -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework CoreGraphics -framework CoreText -framework AudioToolbox
@@ -60,6 +61,7 @@ $(BUILD)/IPadDisplay.ipa: $(APP)/IPadDisplay $(APP)/Info.plist $(ICON_STAMP) $(S
 	@if command -v ldid >/dev/null; then ldid -S $(APP)/IPadDisplay; else echo "warning: ldid not found, binary is not fake-signed"; fi
 	rm -rf $(APP)/IPadDisplay.dSYM
 	cd $(BUILD)/ios && rm -f ../IPadDisplay.ipa && zip -qr ../IPadDisplay.ipa Payload
+	sh tests/check_ipa.sh $@
 
 # --- install over SSH (jailbroken iPad with OpenSSH + appinst) ---
 # Point IPAD_SSH at your device: make install-ssh IPAD_SSH=root@<ipad-ip>
@@ -75,7 +77,7 @@ install-ssh: $(BUILD)/IPadDisplay.ipa
 
 # --- decode time of the iPad (backlog 10.1): a command-line tool to run over SSH, see tools/decode_bench.m ---
 decode-bench: $(BUILD)/decode-bench
-$(BUILD)/decode-bench: tools/decode_bench.m tools/decode_stats.c tools/decode_stats.h
+$(BUILD)/decode-bench: Makefile tools/decode_bench.m tools/decode_stats.c tools/decode_stats.h
 	@mkdir -p $(BUILD)
 	$(CC) $(IOS_T) -fobjc-arc -O2 -Wall -Itools tools/decode_bench.m tools/decode_stats.c -o $@ -framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo
 	@if command -v ldid >/dev/null; then ldid -S $@; fi
@@ -97,14 +99,17 @@ $(BUILD)/ipd-viewer: macos-viewer/main.m $(DEPS) $(BUILD)/mac/libopus.a
 # --- tests (on the Mac, under AddressSanitizer + UBSan; ASan reports exit with 86) ---
 TEST_FLAGS := -std=c11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Icommon -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 
-test: $(BUILD)/test_decodestats $(BUILD)/test_layerwatch $(BUILD)/test_stallwatch $(BUILD)/test_udpwatch $(BUILD)/test_charkeys $(BUILD)/test_reassembly $(BUILD)/test_input $(BUILD)/test_seal $(BUILD)/test_audio $(BUILD)/test_jitter $(BUILD)/test_icons $(BUILD)/test_dial $(BUILD)/test_sleep $(BUILD)/test_zoom $(BUILD)/test_panel
+test: $(BUILD)/test_power $(BUILD)/test_compat $(BUILD)/test_device $(BUILD)/test_decodestats $(BUILD)/test_layerwatch $(BUILD)/test_stallwatch $(BUILD)/test_udpwatch $(BUILD)/test_charkeys $(BUILD)/test_reassembly $(BUILD)/test_input $(BUILD)/test_seal $(BUILD)/test_audio $(BUILD)/test_jitter $(BUILD)/test_icons $(BUILD)/test_dial $(BUILD)/test_sleep $(BUILD)/test_zoom $(BUILD)/test_panel
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_reassembly $(T)
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_input
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_audio
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_jitter
 	$(BUILD)/test_seal
+	$(BUILD)/test_compat
 	$(BUILD)/test_icons
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_dial
+	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_power
+	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_device
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_sleep
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_charkeys
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_udpwatch
@@ -121,6 +126,18 @@ $(BUILD)/test_seal: tests/test_seal.m common/IPDSecure.m common/IPDSecure.h
 $(BUILD)/test_audio: tests/test_audio.c common/IPDAudioDecode.c common/IPDAudioDecode.h $(BUILD)/mac/libopus.a
 	@mkdir -p $(BUILD)
 	$(CC) $(TEST_FLAGS) -I$(OPUS)/include tests/test_audio.c common/IPDAudioDecode.c $(BUILD)/mac/libopus.a -o $@
+
+$(BUILD)/test_power: tests/test_power.c ios/IPDPower.c ios/IPDPower.h
+	@mkdir -p $(BUILD)
+	$(CC) $(TEST_FLAGS) -Iios tests/test_power.c ios/IPDPower.c -o $@
+
+$(BUILD)/test_compat: tests/test_compat.m common/IPDCompat.m common/IPDCompat.h
+	@mkdir -p $(BUILD)
+	$(CC) -fobjc-arc -O1 -g -Wall -Icommon -fsanitize=address,undefined tests/test_compat.m common/IPDCompat.m -framework Foundation -o $@
+
+$(BUILD)/test_device: tests/test_device.c common/IPDDevice.c common/IPDDevice.h
+	@mkdir -p $(BUILD)
+	$(CC) $(TEST_FLAGS) tests/test_device.c common/IPDDevice.c -o $@
 
 $(BUILD)/test_dial: tests/test_dial.c common/IPDDial.c common/IPDDial.h
 	@mkdir -p $(BUILD)

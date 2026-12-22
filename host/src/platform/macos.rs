@@ -31,7 +31,8 @@ extern "C" {
     fn ipd_mac_display_create(w: u32, h: u32, hidpi: i32, refresh: u32, info: *mut c_char, info_len: usize) -> u32;
     fn ipd_mac_display_destroy();
     fn ipd_mac_display_recreate(info: *mut c_char, info_len: usize) -> u32;
-    fn ipd_mac_mirror_target(exclude: u32) -> u32;
+    fn ipd_mac_display_params(w: u32, h: u32, hidpi: i32, refresh: u32);
+    fn ipd_mac_mirror_screens(out: *mut ScreenC, max: i32) -> i32;
     fn ipd_mac_display_size(display: u32, w: *mut f64, h: *mut f64);
     fn ipd_mac_stream_retarget(h: *mut c_void, display: u32);
     fn ipd_mac_bonjour_register(name: *const c_char, ty: *const c_char, port: u16, txt: *const u8, txt_len: u16) -> i32;
@@ -224,6 +225,27 @@ fn from_c(p: *const c_char) -> String {
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
 
+/// ipd_screen in macos_shim.m
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ScreenC {
+    id: u32,
+    main: i32,
+    key: [c_char; 40],
+}
+
+/// The computer's own screens (without the virtual display).
+fn mirror_screens() -> Vec<super::MirrorScreen> {
+    let mut out = [ScreenC { id: 0, main: 0, key: [0; 40] }; 16];
+    let n = unsafe { ipd_mac_mirror_screens(out.as_mut_ptr(), 16) }.clamp(0, 16) as usize;
+    out[..n].iter().map(|s| super::MirrorScreen { id: s.id, key: from_c(s.key.as_ptr()), main: s.main != 0 }).collect()
+}
+
+/// The screen mirroring should show now, 0: none.
+fn mirror_target() -> u32 {
+    super::pick_screen(&mirror_screens(), &crate::session::DISPLAY_SWITCH.screen())
+}
+
 /// Which screens a pipeline uses, shared by the display and its stream: mirroring removes the virtual
 /// display (virt 0) and captures the computer's screen (mirror), its end makes a new virtual display.
 #[derive(Default)]
@@ -241,6 +263,17 @@ struct MacDisplay {
 
 pub fn create_display(o: &DisplayOptions) -> Result<Box<dyn Display>> {
     unsafe { ipd_mac_reset_modifiers() }; // no modifier left held from an earlier session
+    if crate::session::DISPLAY_SWITCH.get() {
+        // mirroring: no virtual display to make and take away again at once, which moves the windows about and
+        // has crashed WindowServer (hub::DISPLAY_COOLDOWN)
+        let t = mirror_target();
+        if t != 0 {
+            unsafe { ipd_mac_display_params(o.width, o.height, o.hidpi as i32, o.refresh) };
+            let screens = Arc::new(Screens::default());
+            screens.mirror.store(t, Ordering::SeqCst);
+            return Ok(Box::new(MacDisplay { screens, info: format!("not made, mirroring screen {t}") }));
+        }
+    }
     let mut info = [0 as c_char; 512];
     let id = unsafe { ipd_mac_display_create(o.width, o.height, o.hidpi as i32, o.refresh, info.as_mut_ptr(), info.len()) };
     if id == 0 {
@@ -408,11 +441,20 @@ impl Stream for MacStream {
     fn set_mirror(&self, on: bool) -> bool {
         let s = &self.screens;
         let mirrored = s.mirror.load(Ordering::SeqCst) != 0;
-        if on == mirrored {
-            return mirrored;
+        if on && mirrored {
+            // another screen was chosen, or the one shown is gone
+            let t = mirror_target();
+            if t != 0 && t != s.mirror.load(Ordering::SeqCst) {
+                unsafe { ipd_mac_stream_retarget(self.handle, t) };
+                s.mirror.store(t, Ordering::SeqCst);
+            }
+            return true;
+        }
+        if !on && !mirrored {
+            return false;
         }
         if on {
-            let t = unsafe { ipd_mac_mirror_target(s.virt.load(Ordering::SeqCst)) };
+            let t = mirror_target();
             if t == 0 {
                 eprintln!("mirroring: no screen to mirror");
                 return false;
@@ -437,6 +479,14 @@ impl Stream for MacStream {
             s.mirror.store(0, Ordering::SeqCst);
             false
         }
+    }
+    fn mirror_moved(&self) -> bool {
+        let m = self.screens.mirror.load(Ordering::SeqCst);
+        if m == 0 {
+            return false;
+        }
+        let t = mirror_target();
+        t != 0 && t != m
     }
 }
 
@@ -620,6 +670,18 @@ pub extern "C" fn ipd_rust_set_display_mode(mode: u8) {
     crate::session::DISPLAY_SWITCH.set(mode == 1);
 }
 
+/// The menu picked a screen to mirror (its key from ipd_mac_screen_key).
+#[no_mangle]
+pub extern "C" fn ipd_rust_mirror_screen(key: *const c_char) {
+    crate::session::DISPLAY_SWITCH.set_screen(&from_c(key));
+}
+
+/// The screen mirroring shows (or would show), for the menu's check marks. 0: none.
+#[no_mangle]
+pub extern "C" fn ipd_rust_mirror_target() -> u32 {
+    mirror_target()
+}
+
 /// The input lock's flags (bit 0 the iPad's, bit 1 this computer's), for the menu's check mark.
 #[no_mangle]
 pub extern "C" fn ipd_rust_input_lock() -> u8 {
@@ -668,4 +730,15 @@ pub fn find_services(service_type: &str, wait: std::time::Duration) -> Vec<super
                 .collect(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    /// Reads the real screens, changes nothing.
+    #[test]
+    fn every_screen_has_a_lasting_key_and_one_is_the_main() {
+        let s = super::mirror_screens();
+        assert_eq!(s.iter().filter(|s| s.main).count(), usize::from(!s.is_empty()), "{s:?}");
+        assert!(s.iter().all(|s| s.key.len() == 36), "{s:?}");
+    }
 }

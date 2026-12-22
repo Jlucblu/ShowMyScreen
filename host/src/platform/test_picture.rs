@@ -20,6 +20,7 @@ struct State {
     last_key: AtomicU32,
     kbps: AtomicU32,
     size: Mutex<(u32, u32)>,
+    mirror: AtomicBool,
 }
 
 struct TestStream {
@@ -37,6 +38,7 @@ impl Display for TestDisplay {
             last_key: AtomicU32::new(0),
             kbps: AtomicU32::new(p.bitrate_kbps),
             size: Mutex::new((p.width, p.height)),
+            mirror: AtomicBool::new(false),
         });
         let (st, fps) = (s.clone(), p.fps.max(1));
         let thread = std::thread::spawn(move || produce(&st, &sink, fps));
@@ -138,6 +140,14 @@ impl Stream for TestStream {
     }
     fn scroll(&self, dx: f64, dy: f64) {
         eprintln!("test input: scroll {dx:.3}, {dy:.3}");
+    }
+    fn can_mirror(&self) -> bool {
+        true
+    }
+    fn set_mirror(&self, on: bool) -> bool {
+        self.s.mirror.store(on, Ordering::SeqCst);
+        self.request_keyframe();
+        on
     }
     fn key_text(&self, text: &str) {
         eprintln!("test input: text {text}");

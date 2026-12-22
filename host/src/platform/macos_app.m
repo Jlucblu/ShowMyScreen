@@ -27,6 +27,10 @@ extern uint8_t ipd_rust_audio_mode(void);
 extern void ipd_rust_set_audio_mode(uint8_t mode);
 extern uint8_t ipd_rust_display_mode(void);
 extern void ipd_rust_set_display_mode(uint8_t mode);
+extern void ipd_rust_mirror_screen(const char *key);
+extern uint32_t ipd_rust_mirror_target(void);
+extern uint32_t ipd_mac_virtual_id(void);
+extern void ipd_mac_screen_key(uint32_t display, char *out, size_t outLen);
 extern uint8_t ipd_rust_input_lock(void);
 extern void ipd_rust_set_view_only(uint8_t on);
 
@@ -249,6 +253,7 @@ static NSString *ipv4(NSNetService *s) {
     BOOL mirror = ipd_rust_display_mode() == 1;
     self.screenSecond.state = mirror ? NSControlStateValueOff : NSControlStateValueOn;
     self.screenMirror.state = mirror ? NSControlStateValueOn : NSControlStateValueOff;
+    [self fillMirror:mirror];
     uint8_t lock = ipd_rust_input_lock(); // a dash: locked on the iPad only
     self.viewOnly.state = lock & 2 ? NSControlStateValueOn : lock & 1 ? NSControlStateValueMixed : NSControlStateValueOff;
     if (@available(macOS 13.0, *)) {
@@ -262,6 +267,27 @@ static NSString *ipv4(NSNetService *s) {
 - (void)soundToComputer { ipd_rust_set_audio_mode(0); }
 - (void)screenToSecond { ipd_rust_set_display_mode(0); }
 - (void)screenToMirror { ipd_rust_set_display_mode(1); }
+- (void)screenPicked:(NSMenuItem *)i { ipd_rust_mirror_screen([i.representedObject UTF8String]); }
+
+// With several screens the mirror item opens a list of them (the iPad's own virtual display is not one).
+- (void)fillMirror:(BOOL)mirror {
+    NSMenu *list = [NSMenu new];
+    list.autoenablesItems = NO;
+    uint32_t virt = ipd_mac_virtual_id(), shown = ipd_rust_mirror_target();
+    for (NSScreen *s in NSScreen.screens) {
+        uint32_t did = [s.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        char key[40];
+        ipd_mac_screen_key(did, key, sizeof key);
+        if (did == virt || !key[0]) continue;
+        NSMenuItem *i = [list addItemWithTitle:s.localizedName action:@selector(screenPicked:) keyEquivalent:@""];
+        i.target = self;
+        i.representedObject = @(key);
+        i.state = mirror && did == shown ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    BOOL several = list.numberOfItems > 1;
+    self.screenMirror.title = several ? T(@"Mirror Screen", @"Дублировать экран") : T(@"Mirror This Screen", @"Дублировать этот экран");
+    self.screenMirror.submenu = several ? list : nil;
+}
 - (void)toggleViewOnly { ipd_rust_set_view_only(ipd_rust_input_lock() ? 0 : 1); }
 
 - (void)openPermissions {

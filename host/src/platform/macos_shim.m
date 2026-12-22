@@ -66,6 +66,7 @@ void ipd_mac_run_main_loop(void) { CFRunLoopRun(); }
 static id gVirtualDisplay; // keep a reference, otherwise the display disappears
 static uint32_t gMadeW, gMadeH, gMadeRefresh; // the last display's parameters: mirroring removes it, its end recreates it
 static int gMadeHidpi;
+static atomic_uint gVirtualId; // its id, 0 while there is none (the menu reads it on the main thread)
 
 static BOOL selectMode(uint32_t did, uint32_t w, uint32_t h, BOOL hidpi, NSMutableString *log) {
     NSDictionary *opts = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
@@ -149,7 +150,9 @@ uint32_t ipd_mac_display_create(uint32_t w, uint32_t h, int hidpi, uint32_t refr
         desc.sizeInMillimeters = CGSizeMake(197, 148); // 9.7" 4:3
         desc.vendorID = 0x1D9A;
         desc.productID = 0x1A04;
-        desc.serialNum = 0x0001;
+        // macOS remembers a display's mode and place by this: one number per shape, so iPads that need different
+        // displays do not undo each other's (1: the iPad 4's, as always)
+        desc.serialNum = w == 1024 && h == 768 && hidpi ? 1 : w << 16 | h << 1 | (hidpi ? 1 : 0);
 
         uint64_t t0 = ipd_mac_now_us();
         CGVirtualDisplay *disp = [[DispC alloc] initWithDescriptor:desc];
@@ -165,6 +168,7 @@ uint32_t ipd_mac_display_create(uint32_t w, uint32_t h, int hidpi, uint32_t refr
         if (![disp applySettings:s]) { snprintf(info, infoLen, "applySettings failed"); return 0; }
         gVirtualDisplay = disp;
         uint32_t did = disp.displayID;
+        atomic_store(&gVirtualId, did);
         uint64_t t2 = ipd_mac_now_us();
 
         // The display appears asynchronously. macOS usually restores the HiDPI mode it remembers for this
@@ -222,6 +226,7 @@ void ipd_mac_display_destroy(void) {
         if (gModeTimer) { dispatch_source_cancel(gModeTimer); gModeTimer = nil; }
         gWatchDid = 0;
         gVirtualDisplay = nil;
+        atomic_store(&gVirtualId, 0);
     };
     if ([NSThread isMainThread]) work();
     else dispatch_sync(dispatch_get_main_queue(), work);
@@ -233,16 +238,43 @@ uint32_t ipd_mac_display_recreate(char *info, size_t infoLen) {
     return ipd_mac_display_create(gMadeW, gMadeH, gMadeHidpi, gMadeRefresh, info, infoLen);
 }
 
-// The screen to mirror: the main one (with the menu bar), or the first other active screen if the main one
-// is `exclude` (the virtual display). 0 if there is none.
-uint32_t ipd_mac_mirror_target(uint32_t exclude) {
-    CGDirectDisplayID main = CGMainDisplayID();
-    if (main && main != exclude) return main;
+// What the display would be made with: a host that starts mirroring makes it only when mirroring ends.
+void ipd_mac_display_params(uint32_t w, uint32_t h, int hidpi, uint32_t refresh) {
+    gMadeW = w; gMadeH = h; gMadeHidpi = hidpi; gMadeRefresh = refresh;
+}
+
+// The virtual display's id, 0 while there is none.
+uint32_t ipd_mac_virtual_id(void) { return atomic_load(&gVirtualId); }
+
+// A name for a screen that stays the same after a restart or on another port ("" if the system has none).
+void ipd_mac_screen_key(uint32_t display, char *out, size_t outLen) {
+    if (outLen) out[0] = 0;
+    CFUUIDRef u = CGDisplayCreateUUIDFromDisplayID(display);
+    if (!u) return;
+    CFStringRef s = CFUUIDCreateString(NULL, u);
+    CFRelease(u);
+    if (!s) return;
+    if (!CFStringGetCString(s, out, (CFIndex)outLen, kCFStringEncodingUTF8) && outLen) out[0] = 0;
+    CFRelease(s);
+}
+
+typedef struct { uint32_t id; int32_t main; char key[40]; } ipd_screen; // macos.rs has the same
+
+// The computer's own screens that can be mirrored. Returns how many.
+int ipd_mac_mirror_screens(ipd_screen *out, int max) {
     CGDirectDisplayID ids[16];
     uint32_t n = 0;
     if (CGGetActiveDisplayList(16, ids, &n) != kCGErrorSuccess) return 0;
-    for (uint32_t i = 0; i < n; i++) if (ids[i] != exclude) return ids[i];
-    return 0;
+    uint32_t virt = ipd_mac_virtual_id();
+    int k = 0;
+    for (uint32_t i = 0; i < n && k < max; i++) {
+        if (ids[i] == virt || CGDisplayMirrorsDisplay(ids[i]) != kCGNullDirectDisplay) continue;
+        out[k].id = ids[i];
+        out[k].main = CGDisplayIsMain(ids[i]) ? 1 : 0;
+        ipd_mac_screen_key(ids[i], out[k].key, sizeof out[k].key);
+        k++;
+    }
+    return k;
 }
 
 // ---------- capture + encoding ----------
@@ -495,10 +527,10 @@ static const int kRestartFailures = 30;
         dispatch_async(self->_q, ^{
             if (atomic_load(&self->_stopped) || gen != self->_restartGen) return;
             if (!target) {
-                if (attempts == 1) fprintf(stderr, "capture: the virtual display is gone (screens asleep?) — waiting for it\n");
+                if (attempts == 1) fprintf(stderr, "capture: the display is gone (screens asleep?) — waiting for it\n"); // once, then 0 and quiet
                 int64_t delay = attempts > 1 ? 300 : 1000;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_MSEC), self->_q, ^{
-                    [self restartCapture:attempts > 1 ? attempts - 1 : 1 failures:failures gen:gen];
+                    [self restartCapture:attempts > 0 ? attempts - 1 : 0 failures:failures gen:gen];
                 });
                 return;
             }

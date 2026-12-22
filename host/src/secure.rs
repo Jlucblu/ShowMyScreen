@@ -90,7 +90,7 @@ fn restrict_permissions(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn config_dir() -> PathBuf {
+pub fn config_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     if cfg!(target_os = "macos") {
         home.join("Library/Application Support/ipad-display")

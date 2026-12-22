@@ -1,7 +1,7 @@
 //! One session at a time (there is one virtual display): USB takes over from Wi-Fi,
 //! anything else that arrives while a session runs is told the computer is busy.
 use crate::conn::Conn;
-use crate::platform::{Display, Sink, Stream, StreamParams};
+use crate::platform::{Display, DisplayOptions, Sink, Stream, StreamParams};
 use std::sync::Arc;
 use anyhow::{bail, Result};
 use std::sync::{Mutex, MutexGuard};
@@ -38,7 +38,12 @@ pub struct Pipeline {
     pub sink: Arc<Sink>,
     pub display: Box<dyn Display>,
     pub params: StreamParams,
+    /// what the display was made as: another iPad may need another
+    pub shape: DisplayOptions,
 }
+
+/// Makes a display.
+pub type Make<'a> = &'a dyn Fn(&DisplayOptions) -> Result<Box<dyn Display>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Link {
@@ -146,13 +151,20 @@ impl Hub {
     }
 
     /// The kept pipeline if its parameters match, otherwise a new one (reusing the display if any).
-    pub fn take_pipeline(&self, params: &StreamParams, make: &dyn Fn() -> Result<Box<dyn Display>>) -> Result<Pipeline> {
+    pub fn take_pipeline(&self, params: &StreamParams, shape: &DisplayOptions, make: Make) -> Result<Pipeline> {
         let mut spare = self.spare.lock().unwrap_or_else(|e| e.into_inner()).take();
         if spare.as_ref().is_some_and(|(p, _)| !p.stream.alive()) {
             spare = None; // its display is gone too (e.g. the screen was locked): start over
             self.mark_removed();
             eprintln!("the kept capture pipeline is dead: creating a new display");
         }
+        // with the lid closed it may be the computer's only screen, and stays (see expire_display)
+        if spare.as_ref().is_some_and(|(p, _)| p.shape != *shape) && !crate::platform::lid_closed() {
+            spare = None;
+            self.mark_removed();
+            eprintln!("virtual display removed: this iPad needs another");
+        }
+        let mut made = *shape;
         let display = match spare {
             Some((p, _)) if p.params == *params => {
                 eprintln!("reusing the capture pipeline");
@@ -160,8 +172,9 @@ impl Hub {
                 return Ok(p);
             }
             Some((p, _)) => {
-                let Pipeline { stream, display, .. } = p;
+                let Pipeline { stream, display, shape, .. } = p;
                 drop(stream);
+                made = shape;
                 display
             }
             None => {
@@ -171,7 +184,7 @@ impl Hub {
                     std::thread::sleep(wait);
                 }
                 let t = Instant::now();
-                let d = make()?;
+                let d = make(shape)?;
                 eprintln!("virtual display: {} ({} ms)", d.describe(), t.elapsed().as_millis());
                 d
             }
@@ -187,7 +200,7 @@ impl Hub {
             }
         };
         eprintln!("capture started ({} ms)", t.elapsed().as_millis());
-        Ok(Pipeline { stream, sink, display, params: *params })
+        Ok(Pipeline { stream, sink, display, params: *params, shape: made })
     }
 
     /// Keeps a session's pipeline for DISPLAY_LINGER.
@@ -329,6 +342,7 @@ mod tests {
         }
     }
 
+    const D: DisplayOptions = DisplayOptions { width: 1024, height: 768, hidpi: true, refresh: 60 };
     const P: StreamParams = StreamParams { width: 1280, height: 960, fps: 60, bitrate_kbps: 8000 };
 
     fn removed(hub: &Hub) -> bool {
@@ -351,7 +365,7 @@ mod tests {
     #[test]
     fn a_display_dropped_after_a_failed_capture_start_counts_as_removed() {
         let hub = Hub::new();
-        assert!(hub.take_pipeline(&P, &|| Ok(Box::new(FakeDisplay { fails: true }))).is_err());
+        assert!(hub.take_pipeline(&P, &D, &|_| Ok(Box::new(FakeDisplay { fails: true }))).is_err());
         assert!(removed(&hub));
     }
 
@@ -359,10 +373,25 @@ mod tests {
     #[test]
     fn a_lent_pipeline_comes_back_when_the_lease_drops() {
         let hub = Hub::new();
-        let p = hub.take_pipeline(&P, &|| Ok(Box::new(FakeDisplay { fails: false }))).unwrap();
+        let p = hub.take_pipeline(&P, &D, &|_| Ok(Box::new(FakeDisplay { fails: false }))).unwrap();
         drop(hub.lend(p));
         assert!(hub.spare.lock().unwrap().is_some());
         assert!(!removed(&hub));
+    }
+
+    #[test]
+    fn another_ipads_display_is_made_anew_and_waits_as_after_any_removal() {
+        let hub = Hub::new();
+        let make: Make = &|_| Ok(Box::new(FakeDisplay { fails: false }));
+        drop(hub.lend(hub.take_pipeline(&P, &D, make).unwrap()));
+        let again = hub.take_pipeline(&P, &D, make).unwrap(); // the same iPad: kept
+        assert!(!removed(&hub));
+        drop(hub.lend(again));
+        let other = DisplayOptions { hidpi: false, ..D };
+        let t = Instant::now();
+        let p = hub.take_pipeline(&P, &other, make).unwrap();
+        assert_eq!(p.shape, other);
+        assert!(removed(&hub) && t.elapsed() > DISPLAY_COOLDOWN - Duration::from_millis(100));
     }
 
     /// a claimer that cannot get the display soon (the session it replaced does not end, or another

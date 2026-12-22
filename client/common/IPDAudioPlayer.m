@@ -4,7 +4,7 @@
 #import <AVFoundation/AVFoundation.h>
 #endif
 #include <stdlib.h>
-#include <time.h>
+#import <QuartzCore/QuartzCore.h>
 #include "IPDAudioDecode.h"
 #include "IPDJitter.h"
 
@@ -126,7 +126,7 @@ static OSStatus renderCallback(void *ref, AudioUnitRenderActionFlags *flags, con
 - (void)push:(const void *)packet length:(size_t)bytes {
     [_lock lock];
     if (_ring && _dec) {
-        ipd_jitter_arrival(_ring, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9);
+        ipd_jitter_arrival(_ring, CACurrentMediaTime());
         int frames = ipd_adec_packet(_dec, packet, bytes, _pcm, _pcmCap);
         _packets++;
         if (frames <= 0) _bad++;

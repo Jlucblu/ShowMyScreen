@@ -116,6 +116,10 @@ pub struct Hello {
     pub low_latency: bool,
     /// flags bit 4: between the two — a stream of at most 1440×1080 (sent with bit 3, see PROTOCOL.md)
     pub balanced: bool,
+    /// optional byte after the flags: pixels per point of the screen (1, 2 or 3; None: not said)
+    pub scale: Option<u8>,
+    /// optional byte after that: the highest H.264 level the client decodes at max_fps, × 10 (42 if not said)
+    pub level: u8,
 }
 
 impl Hello {
@@ -134,6 +138,8 @@ impl Hello {
             recovery: p.get(8).is_some_and(|f| f & 4 != 0),
             low_latency: p.get(8).is_some_and(|f| f & 8 != 0),
             balanced: p.get(8).is_some_and(|f| f & 16 != 0),
+            scale: p.get(9).copied().filter(|s| (1..=3).contains(s)),
+            level: p.get(10).copied().filter(|l| *l != 0).unwrap_or(42),
         })
     }
 }

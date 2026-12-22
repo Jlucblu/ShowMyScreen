@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import "IPDClient.h"
+#import "IPDCompat.h"
 #import "IPDTouchMouse.h"
 #import "IPDHostPicker.h"
 #import "IPDZoom.h"
@@ -10,6 +11,7 @@
 #import "IPDSecure.h"
 #import "IPDIcons.h"
 #import "IPDSleepTimer.h"
+#import "IPDPower.h"
 
 static NSString *const kStatsHiddenKey = @"statsHidden";
 static NSString *const kLowLatencyKey = @"lowLatency"; // before the stream modes: YES = low latency
@@ -78,6 +80,10 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     UIAlertController *_promptAlert; // a question from the client (switch, knock, pairing): closed when it times out
     NSTimer *_cornerTick;   // once a second while the timer runs: the time left in the corner
     UILabel *_corner;       // top right: the timer and the battery
+    IPDPowerWatch _power;   // whether the cable really charges the iPad
+    NSString *_powerLogged; // the last power line in the host log
+    int _chargeCapable;     // the system's word on the cable, read at most every 5 s
+    double _capableAt;
     IPDVideoView *_video;   // the picture: under everything else, the only thing a pinch zooms
     IPDZoom _zoom;
     IPDPinch _pinch;
@@ -115,8 +121,7 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     _corner.userInteractionEnabled = NO;
     _corner.hidden = _statsHidden;
     [self.view addSubview:_corner];
-    // the charging icon in the overlay follows the iPad's own battery state, not the cable: a computer's
-    // port does not always charge it
+    // the charging icon in the overlay: a computer's port does not always charge the iPad (see -charges)
     UIDevice.currentDevice.batteryMonitoringEnabled = YES;
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(showStats) name:UIDeviceBatteryStateDidChangeNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(showStats) name:UIDeviceBatteryLevelDidChangeNotification object:nil];
@@ -127,6 +132,7 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     _client.screenWidth = (uint16_t)MAX(px.width, px.height);
     _client.screenHeight = (uint16_t)MIN(px.width, px.height);
     _client.maxFps = 60;
+    _client.screenScale = (uint8_t)UIScreen.mainScreen.nativeScale;
     _client.audioEnabled = YES;
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     if ([ud objectForKey:kStreamModeKey]) _client.streamMode = (IPDStreamMode)[ud integerForKey:kStreamModeKey];
@@ -456,7 +462,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     _retry = nil;
     if (!on) return;
     __weak IPDViewController *weakSelf = self;
-    _retry = [NSTimer scheduledTimerWithTimeInterval:3 repeats:YES block:^(NSTimer *t) { [weakSelf tryAutoReturn]; }];
+    _retry = ipdTimer(3, YES, ^{ [weakSelf tryAutoReturn]; });
     _retry.tolerance = 0.5; // lets iOS group the wake-up with others
 }
 
@@ -486,6 +492,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     _lockAwait = NO;
     if (_lockMine) [self sendLock]; // the host starts each session open
     [self updateAdvert];
+    _powerLogged = nil; // each session's log says what charges the iPad
 }
 
 #pragma mark - sleeping with the computer
@@ -828,15 +835,14 @@ static const NSTimeInterval kBackgroundGrace = 30;
         [_cornerTick invalidate];
         _cornerTick = nil;
         __weak IPDViewController *weakSelf = self;
-        if (tick) _cornerTick = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) { [weakSelf showCorner]; }];
+        if (tick) _cornerTick = ipdTimer(1, YES, ^{ [weakSelf showCorner]; });
     }
     [self showCorner];
     if (phase == IPD_SLEEP_OFF) return;
     if (phase == IPD_SLEEP_EXPIRED) { [self sleepTimerDisconnect]; return; }
     if (phase == IPD_SLEEP_WARNING) [self showSleepAlert:left];
     __weak IPDViewController *weakSelf = self;
-    _sleepTimer = [NSTimer scheduledTimerWithTimeInterval:phase == IPD_SLEEP_WARNING ? 1 : left repeats:NO
-                                                    block:^(NSTimer *t) { [weakSelf armSleepTimer]; }];
+    _sleepTimer = ipdTimer(phase == IPD_SLEEP_WARNING ? 1 : left, NO, ^{ [weakSelf armSleepTimer]; });
     if (phase == IPD_SLEEP_WAITING) _sleepTimer.tolerance = 5; // lets iOS group the wake-up with others
 }
 
@@ -924,6 +930,26 @@ static const NSTimeInterval kBackgroundGrace = 30;
     [self showCorner];
 }
 
+// Whether the cable really charges the iPad: a port too weak for it is not charging, as in the status bar.
+// What the system says goes to the host log when it changes.
+- (BOOL)charges {
+    UIDevice *d = UIDevice.currentDevice;
+    UIDeviceBatteryState st = d.batteryState;
+    BOOL plugged = st == UIDeviceBatteryStateCharging || st == UIDeviceBatteryStateFull;
+    double now = CACurrentMediaTime();
+    if (!_capableAt || now - _capableAt >= 5 || plugged != _power.plugged) {
+        _capableAt = now;
+        char raw[96];
+        _chargeCapable = ipd_power_capable(raw, sizeof raw);
+        NSString *line = [NSString stringWithFormat:@"power: iOS state %d (1 battery, 2 charging, 3 full), driver: %s", (int)st, raw];
+        if (_client.connected && ![line isEqualToString:_powerLogged]) {
+            _powerLogged = line;
+            [_client log:line];
+        }
+    }
+    return ipd_power_charges(&_power, (IPDPowerNow){plugged, st == UIDeviceBatteryStateCharging, _chargeCapable, d.batteryLevel});
+}
+
 - (void)showCorner {
     if (!_statsText) {
         _corner.attributedText = nil;
@@ -943,7 +969,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
         [s appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@" %s   ", t] attributes:a]];
     }
     UIDevice *d = UIDevice.currentDevice;
-    BOOL charging = d.batteryState == UIDeviceBatteryStateCharging;
+    BOOL charging = [self charges];
     double level = d.batteryState == UIDeviceBatteryStateUnknown ? -1 : d.batteryLevel;
     [s appendAttributedString:[self overlayIcon:^(CGContextRef c, CGFloat w, CGFloat h) { ipd_icon_battery(c, w, h, color, level, charging); } w:22 h:11]];
     _corner.attributedText = s;

@@ -2,6 +2,8 @@
 #include "IPDLayerWatch.h"
 #include "IPDStallWatch.h"
 #include "IPDUdpWatch.h"
+#include "IPDDevice.h"
+#import "IPDCompat.h"
 #import "IPDAudioPlayer.h"
 #import "IPDSecure.h"
 #import "IPDReassembly.h"
@@ -10,6 +12,7 @@
 #import "IPDAudioDecode.h"
 #import "IPDDial.h"
 #import <CoreMedia/CoreMedia.h>
+#include <sys/sysctl.h>
 #import <QuartzCore/QuartzCore.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -142,6 +145,7 @@ static uint16_t socketPort(const struct sockaddr_storage *addr) {
         _fd = -1;
         _listenFd = -1;
         _maxFps = 60;
+        _screenScale = 2;
         pthread_mutex_init(&_lock, NULL);
         pthread_mutex_init(&_keyLock, NULL);
         pthread_mutex_init(&_upLock, NULL);
@@ -557,7 +561,7 @@ static void tuneSocket(int fd) {
             if ([self isSuspended]) { close(fd); break; }
             tuneSocket(fd);
             [self logLater:@"connection accepted (cable or knock)"];
-            [NSThread detachNewThreadWithBlock:^{ [self handleConnection:fd outgoing:NO byUser:NO]; }];
+            [ipdThread(^{ [self handleConnection:fd outgoing:NO byUser:NO]; }) start];
         }
 
         pthread_mutex_lock(&_lock);
@@ -578,7 +582,7 @@ static void tuneSocket(int fd) {
         }
         _dialsInFlight++;
     }
-    [NSThread detachNewThreadWithBlock:^{
+    [ipdThread(^{
         int err = 0;
         int fd = ipd_dial(host.UTF8String, port, 4000, &err); // a few seconds, not the system's SYN retries
         @synchronized (self) { self->_dialsInFlight--; }
@@ -593,7 +597,7 @@ static void tuneSocket(int fd) {
         uint16_t lport = getsockname(fd, (struct sockaddr *)&me, &ml) == 0 ? socketPort(&me) : 0;
         [self logLater:[NSString stringWithFormat:@"dialed %@:%u from port %u (%@)", host, port, lport, byUser ? @"picked" : @"automatic"]];
         [self handleConnection:fd outgoing:YES byUser:byUser];
-    }];
+    }) start];
 }
 
 - (void)failed:(NSString *)reason {
@@ -766,7 +770,7 @@ static BOOL isLoopbackPeer(int fd) {
     _ready = YES;
     // HELLO first, in the same hold of the lock that made the session ready: a touch or a log line sent
     // from another thread in between used to reach the host before it ("expected HELLO", session over)
-    uint8_t hello[9];
+    uint8_t hello[11];
     [self helloPayload:hello];
     [self sendLocked:C2H_HELLO payload:hello length:sizeof hello];
     pthread_mutex_unlock(&_lock);
@@ -910,7 +914,7 @@ static BOOL isLoopbackPeer(int fd) {
 }
 
 // The session loop: HELLO, then video, audio and control until the connection ends.
-- (void)helloPayload:(uint8_t[9])hello {
+- (void)helloPayload:(uint8_t[11])hello {
     wr16(hello, IPD_PROTOCOL_VERSION);
     wr16(hello + 2, _screenWidth);
     wr16(hello + 4, _screenHeight);
@@ -920,6 +924,12 @@ static BOOL isLoopbackPeer(int fd) {
     // flags: bit 0 — play system audio, bit 1 — Opus decoded here, bit 2 — recovery frames understood,
     // bit 3 — low latency preferred (a smaller stream), bits 3 and 4 — balance (a medium stream)
     hello[8] = (_audioEnabled ? 1 : 0) | 2 | 4 | (_streamMode == IPDStreamLowLatency ? 8 : _streamMode == IPDStreamBalanced ? 8 | 16 : 0);
+    hello[9] = _screenScale;
+    char machine[32] = ""; // "iPad3,4"
+    size_t len = sizeof machine;
+    if (sysctlbyname("hw.machine", machine, &len, NULL, 0) != 0) machine[0] = 0;
+    machine[sizeof machine - 1] = 0;
+    hello[10] = ipd_decoder_level(machine);
 }
 
 - (void)serve:(int)fd {
@@ -1163,7 +1173,7 @@ static void udpLog(void *ctx, const char *message) {
     // video stays on TCP until the host's first datagram: a host that could not set UDP up (no UDP_READY)
     // or a socket that fails must not leave the screen black
     _udpMedia = NO;
-    NSThread *t = [[NSThread alloc] initWithBlock:^{ [self udpLoop:fd run:run]; }];
+    NSThread *t = ipdThread(^{ [self udpLoop:fd run:run]; });
     t.qualityOfService = NSQualityOfServiceUserInteractive;
     t.name = @"ipd.udp";
     [t start];

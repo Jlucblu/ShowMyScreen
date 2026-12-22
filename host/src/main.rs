@@ -1,5 +1,6 @@
 mod audio_codec;
 mod conn;
+mod fit;
 mod hub;
 mod input;
 mod input_meter;
@@ -37,14 +38,14 @@ struct Args {
     /// Client port on the device
     #[arg(long, default_value_t = protocol::DEFAULT_PORT)]
     port: u16,
-    /// Virtual display size in points
-    #[arg(long, default_value = "1024x768", value_parser = parse_size)]
-    display: (u32, u32),
+    /// Virtual display size in points (default: the client's own; 1024x768 if it does not say)
+    #[arg(long, value_parser = parse_size)]
+    display: Option<(u32, u32)>,
     /// Disable HiDPI (by default the display renders at 2x)
     #[arg(long)]
     no_hidpi: bool,
-    /// Encoded video size in pixels. Default: the largest size with the display's aspect ratio
-    /// that an H.264 level 4.2 hardware decoder handles (iPad 4 / A6X): 1664x1248 at 60 fps.
+    /// Encoded video size in pixels. Default: the largest size with the display's aspect ratio that the
+    /// client's decoder handles (iPad 4, H.264 level 4.2: 1664x1248 at 60 fps).
     #[arg(long, value_parser = parse_size)]
     encode: Option<(u32, u32)>,
     /// Frames per second
@@ -143,41 +144,21 @@ fn run(args: Args) -> Result<()> {
         Some(single_instance()?)
     };
     // The virtual display exists only while a client is connected and accepted.
-    let display_opts = platform::DisplayOptions {
-        width: args.display.0,
-        height: args.display.1,
-        hidpi: !args.no_hidpi,
-        refresh: args.fps,
-    };
-    let make_display = || match args.test_picture {
+    let make_display = |o: &platform::DisplayOptions| match args.test_picture {
         true => Ok(Box::new(platform::test_picture::TestDisplay) as Box<dyn platform::Display>),
-        false => platform::create_display(&display_opts),
+        false => platform::create_display(o),
     };
-
-    let scale = if args.no_hidpi { 1 } else { 2 };
-    let (pw, ph) = (args.display.0 * scale, args.display.1 * scale);
-    let (ew, eh) = match args.encode {
-        Some((w, h)) => {
-            if !fits_level42(w, h, args.fps) {
-                eprintln!(
-                    "warning: {w}x{h} @ {} fps exceeds H.264 level 4.2 — the iPad 4 decoder will silently show a black screen",
-                    args.fps
-                );
-            }
-            (w, h)
-        }
-        None => fit_level42(pw, ph, args.fps),
-    };
-    let params = platform::StreamParams { width: ew & !1, height: eh & !1, fps: args.fps, bitrate_kbps: args.bitrate };
+    let options = fit::Options { display: args.display, no_hidpi: args.no_hidpi, encode: args.encode, fps: args.fps, bitrate_kbps: args.bitrate };
 
     session::AUDIO_SWITCH.set(args.audio);
+    session::DISPLAY_SWITCH.remember(secure::config_dir().join("display"));
     // lives as long as the process; the menu asks it whether a device is paired
     let sec: &'static secure::Security = Box::leak(Box::new(secure::Security::load(args.name.clone(), args.pair)?));
     knock::set_security(sec);
     let hub = hub::Hub::new();
     let run_session = |c: Box<dyn Conn>, link: hub::Link| {
         let secure = link == hub::Link::Net;
-        session::run(c, &make_display, &params, sec, secure, link, &hub, args.wifi_bitrate)
+        session::run(c, &make_display, &options, sec, secure, link, &hub, args.wifi_bitrate)
     };
 
     if args.test_picture {
@@ -360,63 +341,5 @@ fn advertise(sec: &secure::Security, port: u16) {
     let id = sec.id();
     if let Err(e) = platform::advertise(&sec.name, "_ipd-host._tcp", port, &[("id", &id), ("v", "2")]) {
         eprintln!("Bonjour unavailable: {e:#}");
-    }
-}
-
-/// H.264 level 4.2 limits: at most 8704 macroblocks (16×16) per frame and 522,240 per second.
-/// The A6X hardware decoder (iPad 4) does not go beyond that: at 2048x1536 the screen just turns black.
-const L42_FRAME_MBS: u64 = 8704;
-const L42_MBS_PER_SEC: u64 = 522_240;
-
-fn macroblocks(w: u32, h: u32) -> u64 {
-    (w as u64).div_ceil(16) * (h as u64).div_ceil(16)
-}
-
-fn fits_level42(w: u32, h: u32, fps: u32) -> bool {
-    let mbs = macroblocks(w, h);
-    mbs <= L42_FRAME_MBS && mbs * fps as u64 <= L42_MBS_PER_SEC
-}
-
-/// The largest size not above w×h with the same aspect ratio, a multiple of 16 on both sides
-/// (no partial macroblocks, no aspect distortion), that fits level 4.2.
-fn fit_level42(w: u32, h: u32, fps: u32) -> (u32, u32) {
-    if fits_level42(w, h, fps) {
-        return (w, h);
-    }
-    let mut ew = w / 16 * 16;
-    while ew >= 16 {
-        if (ew as u64 * h as u64) % w as u64 == 0 {
-            let eh = (ew as u64 * h as u64 / w as u64) as u32;
-            if eh % 16 == 0 && fits_level42(ew, eh, fps) {
-                return (ew, eh);
-            }
-        }
-        ew -= 16;
-    }
-    // no multiple-of-16 size for this aspect ratio: halve it (keeping it even) until it fits
-    let (mut w, mut h) = (w, h);
-    while !fits_level42(w, h, fps) && w > 16 && h > 16 {
-        (w, h) = ((w / 2) & !1, (h / 2) & !1);
-    }
-    (w, h)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_fallback_size_fits_level42_too() {
-        // no multiple-of-16 size has this aspect ratio, and half of it is still too big for level 4.2
-        let (w, h) = fit_level42(4099, 3001, 60);
-        assert!(fits_level42(w, h, 60), "{w}x{h}");
-        assert!(w > 0 && h > 0);
-    }
-
-    #[test]
-    fn ipad4_retina_fits_level42() {
-        assert_eq!(fit_level42(2048, 1536, 60), (1664, 1248));
-        assert_eq!(fit_level42(1024, 768, 60), (1024, 768));
-        assert!(!fits_level42(2048, 1536, 30)); // the frame alone exceeds 8704 macroblocks
     }
 }

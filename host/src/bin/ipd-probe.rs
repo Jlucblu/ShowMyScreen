@@ -67,6 +67,15 @@ struct Args {
     /// The host shows its test picture (--test-picture): check that every frame could be decoded
     #[arg(long)]
     check: bool,
+    /// HELLO pixels per point of the screen (with --level; without them as an older client)
+    #[arg(long, requires = "level")]
+    scale: Option<u8>,
+    /// HELLO highest H.264 level, × 10
+    #[arg(long, requires = "scale")]
+    level: Option<u8>,
+    /// Ask the host for the second display (0) or mirroring (1)
+    #[arg(long)]
+    display_mode: Option<u8>,
     /// HELLO screen size
     #[arg(long, default_value = "2048x1536")]
     screen: String,
@@ -643,7 +652,13 @@ fn main() -> Result<()> {
     hello.push(60);
     hello.push(0); // English stats
     hello.push(args.audio as u8 | (args.check as u8) << 2); // bit 2: takes recovery frames
+    if let (Some(s), Some(l)) = (args.scale, args.level) {
+        hello.extend_from_slice(&[s, l]);
+    }
     link.send(0x01, &hello)?;
+    if let Some(m) = args.display_mode {
+        link.send(0x1C, &[m])?;
+    }
 
     let udp = if args.udp {
         let u = UdpSocket::bind(("0.0.0.0", args.udp_port))?;
@@ -717,6 +732,7 @@ fn main() -> Result<()> {
                     0x87 => println!("AUDIO_STATE {}", if p.first() == Some(&1) { "iPad" } else { "computer" }),
                     0x88 => bail!("host busy: {}", String::from_utf8_lossy(&p)),
                     0x89 => println!("UDP_READY"),
+                    0x8D => println!("DISPLAY_MODE {}", if p.first() == Some(&1) { "mirroring" } else { "second display" }),
                     other => println!("message {other:#x} ({} B)", p.len()),
                 }
             }
