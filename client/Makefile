@@ -5,7 +5,7 @@ OPUS    := ../third_party/opus
 CFLAGS  := -fobjc-arc -O2 -g -Wall -Wno-unused-parameter -Icommon -I../third_party/monocypher -I$(OPUS)/include -Werror=unguarded-availability
 MONO    := ../third_party/monocypher
 COMMON_SRC := common/IPDClient.m common/IPDAudioPlayer.m common/IPDSecure.m common/IPDReassembly.c \
-              common/IPDInput.c common/IPDAudioDecode.c common/IPDJitter.c common/IPDDial.c common/IPDUdpWatch.c $(MONO)/monocypher.c
+              common/IPDInput.c common/IPDAudioDecode.c common/IPDJitter.c common/IPDDial.c common/IPDUdpWatch.c common/IPDLayerWatch.c $(MONO)/monocypher.c
 DEPS       := $(COMMON_SRC) $(wildcard common/*.h) $(MONO)/monocypher.h
 IOS_SRC    := ios/main.m ios/IPDTouchMouse.m ios/IPDHostPicker.m ios/IPDKeyboard.m \
               ios/IPDIcons.c ios/IPDSleepTimer.c ios/IPDCharKeys.c ios/IPDZoom.c ios/IPDPanel.c ios/IPDFloatingPanel.m
@@ -44,7 +44,7 @@ $(ICON_STAMP): ios/icon/make_icon.swift
 $(APP)/IPadDisplay: $(IOS_SRC) $(wildcard ios/*.h) $(DEPS) $(BUILD)/ios/libopus.a
 	@mkdir -p $(APP)
 	$(CC) $(IOS_T) $(CFLAGS) -Iios $(IOS_SRC) $(COMMON_SRC) $(BUILD)/ios/libopus.a -o $@ \
-		-framework UIKit -framework Foundation -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework CoreGraphics -framework AudioToolbox
+		-framework UIKit -framework Foundation -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework CoreGraphics -framework CoreText -framework AudioToolbox
 
 $(APP)/Info.plist: ios/Info.plist
 	@mkdir -p $(APP)
@@ -83,7 +83,7 @@ $(BUILD)/decode-bench: tools/decode_bench.m tools/decode_stats.c tools/decode_st
 # --- the client's icons rendered on the Mac, to look at them: build/icons.png ---
 icons-preview: ios/IPDIcons.c ios/IPDIcons.h tests/icons_preview.c
 	@mkdir -p $(BUILD)
-	xcrun clang -std=c11 -Wall -Wextra -Iios tests/icons_preview.c ios/IPDIcons.c -framework CoreGraphics -framework ImageIO -framework CoreFoundation -o $(BUILD)/icons_preview
+	xcrun clang -std=c11 -Wall -Wextra -Iios tests/icons_preview.c ios/IPDIcons.c -framework CoreGraphics -framework CoreText -framework ImageIO -framework CoreFoundation -o $(BUILD)/icons_preview
 	$(BUILD)/icons_preview $(BUILD)/icons.png
 
 # --- test receiver for the Mac ---
@@ -97,7 +97,7 @@ $(BUILD)/ipd-viewer: macos-viewer/main.m $(DEPS) $(BUILD)/mac/libopus.a
 # --- tests (on the Mac, under AddressSanitizer + UBSan; ASan reports exit with 86) ---
 TEST_FLAGS := -std=c11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Icommon -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 
-test: $(BUILD)/test_decodestats $(BUILD)/test_udpwatch $(BUILD)/test_charkeys $(BUILD)/test_reassembly $(BUILD)/test_input $(BUILD)/test_seal $(BUILD)/test_audio $(BUILD)/test_jitter $(BUILD)/test_icons $(BUILD)/test_dial $(BUILD)/test_sleep $(BUILD)/test_zoom $(BUILD)/test_panel
+test: $(BUILD)/test_decodestats $(BUILD)/test_layerwatch $(BUILD)/test_udpwatch $(BUILD)/test_charkeys $(BUILD)/test_reassembly $(BUILD)/test_input $(BUILD)/test_seal $(BUILD)/test_audio $(BUILD)/test_jitter $(BUILD)/test_icons $(BUILD)/test_dial $(BUILD)/test_sleep $(BUILD)/test_zoom $(BUILD)/test_panel
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_reassembly $(T)
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_input
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_audio
@@ -108,6 +108,7 @@ test: $(BUILD)/test_decodestats $(BUILD)/test_udpwatch $(BUILD)/test_charkeys $(
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_sleep
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_charkeys
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_udpwatch
+	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_layerwatch
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_decodestats
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_zoom
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_panel
@@ -127,6 +128,10 @@ $(BUILD)/test_dial: tests/test_dial.c common/IPDDial.c common/IPDDial.h
 $(BUILD)/test_decodestats: tests/test_decodestats.c tools/decode_stats.c tools/decode_stats.h
 	@mkdir -p $(BUILD)
 	$(CC) $(TEST_FLAGS) -Itools tests/test_decodestats.c tools/decode_stats.c -o $@
+
+$(BUILD)/test_layerwatch: tests/test_layerwatch.c common/IPDLayerWatch.c common/IPDLayerWatch.h
+	@mkdir -p $(BUILD)
+	$(CC) $(TEST_FLAGS) tests/test_layerwatch.c common/IPDLayerWatch.c -o $@
 
 $(BUILD)/test_udpwatch: tests/test_udpwatch.c common/IPDUdpWatch.c common/IPDUdpWatch.h
 	@mkdir -p $(BUILD)
@@ -150,7 +155,7 @@ $(BUILD)/test_sleep: tests/test_sleep.c ios/IPDSleepTimer.c ios/IPDSleepTimer.h
 
 $(BUILD)/test_icons: tests/test_icons.c ios/IPDIcons.c ios/IPDIcons.h
 	@mkdir -p $(BUILD)
-	$(CC) -std=c11 -O1 -g -Wall -Iios tests/test_icons.c ios/IPDIcons.c -framework CoreGraphics -o $@
+	$(CC) -std=c11 -O1 -g -Wall -Iios tests/test_icons.c ios/IPDIcons.c -framework CoreGraphics -framework CoreText -framework CoreFoundation -o $@
 
 $(BUILD)/test_jitter: tests/test_jitter.c common/IPDJitter.c common/IPDJitter.h
 	@mkdir -p $(BUILD)

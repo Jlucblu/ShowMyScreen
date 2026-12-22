@@ -230,6 +230,8 @@ fn from_c(p: *const c_char) -> String {
 struct Screens {
     virt: AtomicU32,
     mirror: AtomicU32,
+    /// when mirroring removed the virtual display
+    removed: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 struct MacDisplay {
@@ -398,6 +400,11 @@ impl Stream for MacStream {
     fn can_mirror(&self) -> bool {
         true
     }
+    fn mirror_ready(&self) -> bool {
+        // back from mirroring makes a new display: not right after the old one went
+        self.screens.mirror.load(Ordering::SeqCst) == 0
+            || self.screens.removed.lock().unwrap().is_none_or(|t| t.elapsed() >= crate::hub::DISPLAY_COOLDOWN)
+    }
     fn set_mirror(&self, on: bool) -> bool {
         let s = &self.screens;
         let mirrored = s.mirror.load(Ordering::SeqCst) != 0;
@@ -414,6 +421,7 @@ impl Stream for MacStream {
             unsafe { ipd_mac_stream_retarget(self.handle, t) };
             s.mirror.store(t, Ordering::SeqCst);
             unsafe { ipd_mac_display_destroy() };
+            *s.removed.lock().unwrap() = Some(std::time::Instant::now());
             s.virt.store(0, Ordering::SeqCst);
             true
         } else {

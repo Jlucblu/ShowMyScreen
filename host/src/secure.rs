@@ -234,7 +234,7 @@ impl Tx {
             None => write_msg(&mut *self.conn, ty, parts),
             Some(c) => {
                 let frame = c.seal(ty, parts);
-                self.conn.write_all(&frame)
+                self.conn.send_all(&frame)
             }
         }
     }

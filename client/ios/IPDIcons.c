@@ -1,4 +1,5 @@
 #include "IPDIcons.h"
+#include <CoreText/CoreText.h>
 #include <math.h>
 
 // iOS aborts on a corner larger than half the rectangle (a nearly empty battery is a thin sliver)
@@ -58,12 +59,33 @@ void ipd_icon_speed(CGContextRef c, CGFloat s, CGColorRef color, int position) {
     CGContextStrokePath(c);
     // ticks at the left, the top and the right
     for (int i = 0; i < 3; i++) {
+        if (position == IPD_SPEED_AUTO && i != 1) continue; // the word takes the side ticks' room
         double a = M_PI + 0.35 + i * (M_PI - 0.7) / 2;
         CGContextMoveToPoint(c, cx + cos(a) * r * 0.78, cy + sin(a) * r * 0.78);
         CGContextAddLineToPoint(c, cx + cos(a) * r * 0.62, cy + sin(a) * r * 0.62);
     }
     CGContextSetLineWidth(c, lw * 0.7);
     CGContextStrokePath(c);
+    if (position == IPD_SPEED_AUTO) {
+        // the automatic mode: "auto" in place of the needle
+        CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontEmphasizedSystem, 0.23 * s, NULL);
+        CFStringRef keys[] = {kCTFontAttributeName, kCTForegroundColorFromContextAttributeName};
+        CFTypeRef vals[] = {font, kCFBooleanTrue};
+        CFDictionaryRef attr = CFDictionaryCreate(NULL, (const void **)keys, (const void **)vals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFAttributedStringRef as = CFAttributedStringCreate(NULL, CFSTR("auto"), attr);
+        CTLineRef line = CTLineCreateWithAttributedString(as);
+        double width = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+        CGContextSaveGState(c);
+        CGContextSetTextMatrix(c, CGAffineTransformMakeScale(1, -1)); // the context is y-down
+        CGContextSetTextPosition(c, cx - width / 2, cy - 0.02 * s);
+        CTLineDraw(line, c);
+        CGContextRestoreGState(c);
+        CFRelease(line);
+        CFRelease(as);
+        CFRelease(attr);
+        CFRelease(font);
+        return;
+    }
     // the needle, on the tick of the position (out of range: clamped)
     int p = position < 0 ? 0 : position > 2 ? 2 : position;
     double a = M_PI + 0.35 + p * (M_PI - 0.7) / 2;

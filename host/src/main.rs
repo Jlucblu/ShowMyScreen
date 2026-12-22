@@ -79,7 +79,14 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
 fn main() -> Result<()> {
     // Started from "ShowMyScreen Host.app": a menu-bar app with default settings, logging to a file.
     let app = platform::is_app_bundle();
-    let args = if app { Args::parse_from(["ipd-host"]) } else { Args::parse() };
+    // the app takes options too (`open -a "ShowMyScreen Host" --args --encode 2048x1536`, for tests); ones it
+    // cannot read give the defaults rather than an app that quits without a word
+    let args = if app {
+        let argv = std::env::args().filter(|a| !a.starts_with("-psn_")); // older macOS adds a process serial number
+        Args::try_parse_from(argv).unwrap_or_else(|_| Args::parse_from(["ipd-host"]))
+    } else {
+        Args::parse()
+    };
     if args.list {
         for d in usbmux::list_devices()? {
             println!("{}  id={}  {}", d.serial, d.id, d.connection_type);

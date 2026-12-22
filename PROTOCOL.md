@@ -26,6 +26,8 @@ Every message is `u32 BE length (type + payload)` · `u8 type` · payload. All i
 | 0x1D | POINTER_REL | trackpad: i16 dx · i16 dy (fractions of the screen shown × 32767) · u8 action (0 move, 1 down, 2 up) · u8 button — the host moves its own cursor from where it is (also after the computer's mouse moved it) and presses there; a host that cannot works out positions from the last one. TCP only |
 | 0x1E | INPUT_LOCK | u8 1 = view only from the iPad's side, 0 = lift it — sets only the iPad's own lock (the computer's stays); the host answers INPUT_LOCK. The host starts every session with the iPad's lock off: the client sends it again after connecting |
 | 0x19 | WAKE | — wake the computer's sleeping screens (a touch on the dark iPad) |
+| 0x13 | IDENTITY | USB only, before HELLO: 32 B the iPad's public key · UTF-8 device name (see USB introduction) |
+| 0x14 | BUSY | — the iPad declines this computer (it stays with the one it has, or its user said no) |
 | 0x09 | KEY | u16 USB HID usage (page 7: letters, Enter, Esc, arrows, F-keys…) · u8 modifiers (bit 0 Ctrl, 1 Shift, 2 Alt/Option, 3 Cmd/Win; by position, mapped by the host to its own keys: bit 4 the key next to Ctrl — Win/Super on a PC, ⌥ on a Mac; bit 5 the one after — Alt on a PC, ⌘ on a Mac) — a press (down + up) |
 
 ## Host → client
@@ -43,7 +45,16 @@ Every message is `u32 BE length (type + payload)` · `u8 type` · payload. All i
 | 0x8D | DISPLAY_MODE | u8 what the iPad shows now (0 second display, 1 mirroring) — after HELLO, only from a host that can mirror (the client offers the switch only then), and on every change. Mirroring: the virtual display is removed and the main screen is captured into the same stream, fitted whole with bars; POINTER coordinates stay fractions of the stream and the host maps them past the bars |
 | 0x8E | NOT_ALLOWED | u8 reason (1 = the computer has no Screen Recording permission) — sent instead of a session: the host makes no virtual display and closes the link; the client says what to do on the computer and does not return there on its own for 30 s (over the cable the host dials again once it is allowed) |
 | 0x8F | INPUT_LOCK | u8 flags: bit 0 = locked on the iPad, bit 1 = locked on the computer (its menu's "Block Input from iPad") — after HELLO and on every change. While either is set the host drops pointer moves and presses (from TCP and UDP), scrolls and keys, and releases any button held when the lock began; a release still passes. Lifting the computer's lock lifts the iPad's too; the iPad cannot lift the computer's |
+| 0x93 | IDENTITY | USB only: 32 B the computer's public key · UTF-8 computer name — answer to IDENTITY |
+| 0x88 | BUSY | UTF-8 "busy" — the host has a session it will not give up (USB takes over from Wi-Fi, not the other way); the link closes |
 | 0x8A | SLEEP | u8 1 = the computer's screens are asleep (or the computer is going to sleep), 0 = awake. Sent after HELLO and on every change; the client goes dark and lets the iPad lock itself, and its next touch sends WAKE instead of a click |
+
+## USB introduction
+
+Over USB the link is not encrypted, but the iPad still learns which computer is on the cable: it sends
+IDENTITY first, the host answers with its own, and the iPad either goes on with HELLO or answers BUSY (it
+is in a session with another computer and its user did not switch; it may ask first, the host waits up to
+60 s).
 
 ## Secure channel (network connections)
 

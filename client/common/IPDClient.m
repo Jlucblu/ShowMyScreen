@@ -1,4 +1,5 @@
 #import "IPDClient.h"
+#include "IPDLayerWatch.h"
 #include "IPDUdpWatch.h"
 #import "IPDAudioPlayer.h"
 #import "IPDSecure.h"
@@ -107,6 +108,7 @@ static uint16_t socketPort(const struct sockaddr_storage *addr) {
     volatile double _udpRetryAt; // fell back to TCP: offer UDP again at this time (0 = no retry pending)
     volatile double _lastTcpAt;  // when the last message came over TCP (the UDP thread tells a dead UDP path by it)
     volatile BOOL _modeAnswered; // the host answered the last STREAM_MODE (in place or not)
+    unsigned _modeAsk;           // main thread: the latest STREAM_MODE asked; only its own timer may restart
     volatile double _tcpSince;   // when TCP's current unbroken run of messages began (see ipd_udp_gone)
     IPDGapMeter _txUdpGap;       // under _upLock: gaps between datagrams sent (the "link 10 s" log line)
     IPDGapMeter _txTcpGap;       // under _lock: gaps between messages sent over TCP
@@ -116,6 +118,7 @@ static uint16_t socketPort(const struct sockaddr_storage *addr) {
     // hold up all of them behind it for a retransmission).
     pthread_mutex_t _upLock;
     pthread_mutex_t _decodeLock;      // one frame into the decoder at a time (TCP and UDP hand over)
+    IPDLayerWatch _layerWatch;        // under _decodeLock: is the display layer keeping up (host log)
     int _udpFd;                       // under _upLock: the media socket, -1 without one
     struct sockaddr_storage _udpHost; // set before _udpHostKnown
     volatile BOOL _udpHostKnown;
@@ -430,15 +433,18 @@ static uint32_t clientMs(void) { return (uint32_t)(uint64_t)(nowSec() * 1000.0);
     // decided 2026-12-21: the session, its sound and input go on, only the host's stream changes size. An
     // older host does not answer (it skips the message): then the session starts over, as it used to.
     _modeAnswered = NO;
+    unsigned ask = ++_modeAsk; // a quick second tap: the first one's timer must not see the second unanswered
     uint8_t m = mode;
     [self send:C2H_STREAM_MODE payload:&m length:1];
     [self log:[NSString stringWithFormat:@"stream mode %u asked in place", m]];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (ask != self->_modeAsk) return; // a later request has its own timer
         if (!self->_modeAnswered) { [self log:@"stream mode: no answer from the host — a new session"]; [self restartSession]; }
     });
 }
 
 - (void)restartSession {
+    _modeAsk++; // main thread: the new HELLO carries the mode, no request is pending any more
     pthread_mutex_lock(&_lock);
     int fd = _fd;
     BOOL usb = _sessionUSB;
@@ -916,6 +922,9 @@ static BOOL isLoopbackPeer(int fd) {
     _keyWait.needKeyframe = YES; // a new decoder: no references yet
     pthread_mutex_unlock(&_keyLock);
     _firstShown = NO;
+    pthread_mutex_lock(&_decodeLock);
+    ipd_layer_reset(&_layerWatch);
+    pthread_mutex_unlock(&_decodeLock);
     if (_fmt) { CFRelease(_fmt); _fmt = NULL; }
     pthread_mutex_lock(&_lock);
     BOOL secure = _secure;
@@ -1363,6 +1372,9 @@ static void udpLog(void *ctx, const char *message) {
     CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, true);
     CFMutableDictionaryRef d = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(atts, 0);
     CFDictionarySetValue(d, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+    // R4 033, observing first: frames piling up in the layer (its decoder falling behind) show here
+    char watchLine[160];
+    if (ipd_layer_note(&_layerWatch, nowSec(), _layer.readyForMoreMediaData, watchLine, sizeof watchLine)) [self remoteLog:@"%s", watchLine];
     [_layer enqueueSampleBuffer:sb];
     CFRelease(sb);
 

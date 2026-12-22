@@ -50,7 +50,8 @@ This builds **ShowMyScreen Host.app**, copies it to `/Applications` and opens it
 (status, log, open at login, quit) and asks for Screen Recording and Accessibility on first launch;
 System Audio Recording is asked on the first connection. Pairing codes are confirmed in a dialog.
 Log: `~/Library/Logs/ShowMyScreen/host.log` (today's; one file a day, `host-YYYY-MM-DD.log`, kept for 30 days). Sign with a certificate from your keychain (a self-signed
-"Code Signing" certificate is enough): without `SIGN_ID` the app is signed ad hoc and macOS asks for the
+"Code Signing" certificate is enough). Without `SIGN_ID` the script uses a certificate named
+"iPad Display Host Signing" if the keychain has one, otherwise it signs ad hoc and macOS asks for the
 permissions again after every rebuild.
 
 Or run the host in a terminal (the terminal then needs those permissions):
@@ -63,7 +64,7 @@ Open **ShowMyScreen** on the iPad. The host reconnects automatically.
 
 **Sound** plays on the iPad (the Mac is muted while it is connected); `--audio computer` keeps it on the Mac.
 
-**Wi-Fi:** use a 5 GHz network if you can (on 2.4 GHz the iPad's Bluetooth and Wi-Fi share the radio). Video and audio travel over encrypted UDP with FEC (capped at 12 Mbit/s, `--wifi-bitrate`). The host listens on port 47801 and announces itself over Bonjour; pick the computer in the menu on
+**Wi-Fi:** use a 5 GHz network if you can (on 2.4 GHz the iPad's Bluetooth and Wi-Fi share the radio). Video and audio travel over encrypted UDP with FEC (capped at 8 Mbit/s, `--wifi-bitrate`). The host listens on port 47801 and announces itself over Bonjour; pick the computer in the menu on
 the iPad (it opens on its own when not connected, or with a three-finger hold). The cable always wins when
 plugged in. The first time, both sides show a six-digit code: if it
 matches, tap **Allow** on the iPad and **Pair** on the Mac (in a terminal: answer `y`, or start the host with `--pair`).
@@ -71,7 +72,14 @@ After that the pair reconnects without asking. Network traffic is encrypted (X25
 [Monocypher](https://monocypher.org)); USB stays in the clear.
 
 **Gestures:** tap — click (double tap — double click) · drag — drag · long press — hold the left button · two-finger tap — right click ·
-two-finger pan — scroll · three-finger tap — switch sound between iPad and computer · three-finger hold — menu (computers, keyboard, disconnect) · three-finger swipe — like the trackpad: ←/→ desktops, ↑ Mission Control, ↓ App Exposé.
+two-finger pan — scroll · three-finger tap — switch sound between iPad and computer · three-finger hold — the floating panel (or the list of computers when not connected) · three-finger swipe — like the trackpad: ←/→ desktops, ↑ Mission Control, ↓ App Exposé · pinch — zoom the iPad's own picture (the computer's screen does not change).
+
+**Floating panel** (it fades after 6 s untouched): menu (computers, panel position, pointer speed, mirroring,
+disconnect) · keyboard · stream mode — the speedometer: full sharpness (needle left), balance (top), low
+latency (right); a tap moves it on, the session and its sound go on · statistics · trackpad (the finger
+moves the cursor from where it is, as on a Mac trackpad) · input lock (view only; the computer's menu has
+**Block Input from iPad** too, which the iPad cannot lift) · disconnect.
+**Mirroring** (menu → Mirroring, or the computer's menu): the iPad shows the computer's main screen instead of a second display.
 
 **Keyboard:** menu → Keyboard. Text is typed as characters; the bar adds Esc, Tab, arrows and one-shot
 modifiers by position, the same on every computer: **ctrl**, **⊞ (⌥)** — Win/Super on Windows and Linux,

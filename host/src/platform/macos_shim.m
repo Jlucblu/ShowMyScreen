@@ -11,6 +11,7 @@
 #import <CoreAudio/CATapDescription.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include "../../macos/ipd_encoder.h"
+#include "../../macos/ipd_ltr.h"
 #include <mach/mach_time.h>
 #include <stdatomic.h>
 #include <pthread.h>
@@ -32,6 +33,7 @@ uint64_t ipd_mac_now_us(void) { return machToUs(mach_absolute_time()); }
 
 // Frame pacing, in the host's Rust code (pace.rs): whether a frame captured at t_us goes out.
 int ipd_pace_accept(uint64_t *next_us, uint64_t t_us, uint64_t period_us);
+int ipd_rest_refresh_more(uint32_t done, uint64_t last_bytes);
 
 void ipd_mac_run_main_loop(void) { CFRunLoopRun(); }
 
@@ -262,12 +264,15 @@ static CGRect gFrame; // defined below with the input code: pointer events since
     void *_ctx;
     atomic_bool _forceKey;
     atomic_bool _forceRefresh;     // a frame was lost: next frame refers to an acknowledged LTR
+    BOOL _keyFloor;                // the last frame was a forced keyframe with its QP floor (ipdKeyFloor), still on
     BOOL _ltr;                     // the encoder makes long-term references
     NSMutableArray *_ltrAcks;      // @synchronized: tokens of LTR frames the client showed
+    atomic_uint _ltrGen;           // the encoder's generation (a resize makes a new one): tags its LTR tokens
     atomic_bool _stopped;
     CVPixelBufferRef _lastPb;
     uint64_t _lastFrameUs;
     int _refreshes;
+    atomic_size_t _lastOutBytes;   // the size of the last frame out of the encoder (for the still-screen refreshes)
     // pacing (pace.rs): capture asks for frames twice as often as fps, frames go out at most at fps; a frame
     // held back is sent by tick if no newer one comes within a period (_q only)
     uint64_t _paceNext, _periodUs;
@@ -308,6 +313,7 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
         CFNumberRef tok = CFDictionaryGetValue(d, kVTSampleAttachmentKey_RequireLTRAcknowledgementToken);
         if (tok) CFNumberGetValue(tok, kCFNumberSInt64Type, &ltr);
     }
+    ltr = ipd_ltr_tag(atomic_load(&s->_ltrGen), ltr); // a late acknowledgement must not reach the next encoder
     int recovery = (ref & IPD_REFRESH_BIT) && !key; // without an acknowledged LTR the encoder makes an IDR
     if (key) {
         CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sb);
@@ -323,6 +329,7 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
 
     CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sb);
     size_t total = CMBlockBufferGetDataLength(bb);
+    atomic_store(&s->_lastOutBytes, total);
     char *ptr = NULL;
     size_t atOffset = 0;
     if (CMBlockBufferGetDataPointer(bb, 0, &atOffset, NULL, &ptr) == noErr && atOffset == total) {
@@ -339,7 +346,15 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
 - (void)encode:(CVPixelBufferRef)pb captureUs:(uint64_t)cap {
     NSMutableDictionary *props = [NSMutableDictionary dictionary];
     uint64_t ref = cap;
-    if (atomic_exchange(&_forceKey, false)) {
+    BOOL key = atomic_exchange(&_forceKey, false);
+    if (key != _keyFloor) {
+        // R4 028: a coarser keyframe, decoded ~11 ms faster on the iPad 4; the next frame without the floor. The
+        // frames in flight finish first, so the floor lands on the keyframe alone (keyframes are rare)
+        VTCompressionSessionCompleteFrames(_enc, kCMTimeInvalid);
+        ipdKeyFloor(_enc, key);
+        _keyFloor = key;
+    }
+    if (key) {
         props[(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame] = @YES;
         atomic_store(&_forceRefresh, false); // a keyframe repairs everything
     } else if (atomic_exchange(&_forceRefresh, false) && _ltr) {
@@ -440,7 +455,7 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
         return;
     }
     BOOL force = (atomic_load(&_forceKey) || atomic_load(&_forceRefresh)) && idle > 50000; // a static screen sends no frame that would carry it
-    if (force || (idle > 120000 && _refreshes < 2)) {
+    if (force || (idle > 120000 && ipd_rest_refresh_more((uint32_t)_refreshes, atomic_load(&_lastOutBytes)))) {
         _refreshes++;
         _lastFrameUs = now;
         [self encode:_lastPb captureUs:now];
@@ -649,6 +664,7 @@ int ipd_mac_stream_resize(void *h, uint32_t w, uint32_t hh) {
         VTCompressionSessionPrepareToEncodeFrames(e);
         VTCompressionSessionRef old = s->_enc;
         VTCompressionSessionCompleteFrames(old, kCMTimeInvalid); // the old size's last frames go out first
+        atomic_fetch_add(&s->_ltrGen, 1); // the old encoder's tokens no longer count (ipd_ltr.h)
         s->_enc = e;
         s->_ltr = ltr;
         @synchronized (s->_ltrAcks) { [s->_ltrAcks removeAllObjects]; } // tokens of the old encoder
@@ -700,8 +716,10 @@ int ipd_mac_stream_request_recovery(void *h) {
 void ipd_mac_stream_ack_ltr(void *h, int64_t token) {
     IPDStream *s = (__bridge IPDStream *)h;
     if (!s->_ltr) return;
+    int64_t tok;
+    if (!ipd_ltr_untag(token, atomic_load(&s->_ltrGen), &tok)) return; // a frame of an encoder before a resize
     @synchronized (s->_ltrAcks) {
-        if (s->_ltrAcks.count < 16) [s->_ltrAcks addObject:@(token)];
+        if (s->_ltrAcks.count < 16) [s->_ltrAcks addObject:@(tok)];
     }
 }
 

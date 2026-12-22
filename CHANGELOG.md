@@ -2,6 +2,37 @@
 
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
+### 2026-12-22
+- **WindowServer crash on a host restart (macOS host).** Restarting the host with an iPad connected removed
+  the virtual display and made it again a second later; WindowServer hit the same menu-bar assert as on
+  2026-12-12 and 12-15 and took the whole login session down (12:41). The 3 s pause between displays was
+  only kept within one process: it now counts from the host's start too, and leaving mirroring right after
+  entering it waits it out as well (without blocking the stream). It lowers the risk; the bug is macOS's.
+- **Quick stream mode taps (host and client).** Many taps in a row restarted the session over and over
+  (each request's 1.5 s timer saw the next request unanswered), left a green picture with stripes (the
+  writer, told of the new size after the new encoder had started, forgot its SPS/PPS and the keyframe was
+  decoded with the old ones) or a frozen one (it passed the new keyframe, then waited for another), and a
+  later loss could break the picture into stripes (acknowledgements of the old encoder's long-term
+  references reached the new one, whose tokens start over: they are tagged with the encoder's generation
+  now, ipd_ltr.h, tested). Checked on the device: dozens of taps, the picture comes back every time.
+- **The display layer is watched (client, R4 033 step 1):** a host log line when it was not ready for more
+  frames ("display 10 s / 60 s"). So far 0 of ~1500 frames a minute, also at 1664×1248 with video.
+- **Coarser keyframes, decoded 11 ms faster (macOS host, R4 028).** A keyframe the host forces (after a
+  loss, on a request) has its lowest QP raised to 30; the frames after it refine the picture. decode-bench
+  on the iPad 4 (1664×1248): 276 → 156 KB, 30.5 → 19.5 ms; P-frames unchanged (14.5 ms). The plan's
+  shorter rate window changed nothing: VideoToolbox's low-latency rate control does not apply
+  DataRateLimits to keyframes, and the bitrate hardly moves their size.
+- **A still screen sharpens until it is done (macOS host, R4 029).** The last picture of a still screen was
+  encoded again twice; now on (up to 10, 120 ms apart) while the encoder still adds much (a frame of
+  4 KB or more). rest_check.m: a busy picture at 8 Mbit/s stopped at 32 dB, now reaches ~40 dB in 0.7 s,
+  no frame larger than a moving one; text was sharp already. One frame made sharp at once was a
+  keyframe's size and the next one was dropped: not taken. On the device: text builds up in a quick
+  mosaic that does not bother; pictures look as before.
+- **"Host is down" on a TCP write no longer ends the session (macOS host).** macOS queues the bytes and
+  only then reports it (the iPad's Wi-Fi gone for a moment); the session ended (2026-12-20 04:56, the
+  virtual display made anew). Writes now take no more than the send buffer has room for, and one that
+  reports it counts as written.
+
 ### 2026-12-21
 - **Input lock, "view only", from either side (host and client).** A padlock in the floating panel locks
   input from the iPad; on the computer, "Block Input from iPad" / "Блокировать ввод с iPad" in the host's
@@ -32,6 +63,18 @@ What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
   speedometer reads as speed: full sharpness on the left, balance on top, low latency on the right, with a
   comet's-tail trail behind the needle that grows to the right; the buttons step it right. A toast that
   would cover the panel at the bottom goes above it. Geometry in C with tests (IPDPanel.c).
+- **A third stream mode, balance (host and client).** The decoder bench (10 min each, 60 fps) found
+  1664×1248 without headroom (P-frame p95 15.3 ms of 16.7), 1440×1080 steady (13.2 ms, keyframes 19 ms
+  instead of 34) and 1280×960 steady (11.7 ms). Balance is a stream of at most 1440×1080 with the screen's
+  exact aspect ratio and whole macroblocks (1408×1056 for the iPad 4; HELLO bit 4, sent with bit 3 so an
+  older host gives its low-latency stream).
+- **A stream mode changes the stream's size in place (host and client).** Changing full sharpness,
+  balance or low latency restarted the session; now only the host's stream changes (STREAM_MODE, c2h 0x1B /
+  h2c 0x8C): a new VideoToolbox session of the new size, capture reconfigured in place, a keyframe next; the
+  display, the sound and input go on. A host that cannot (Linux today, or an older one: no answer in 1.5 s)
+  gets a new session as before.
+- **A cable session no longer freezes on its first CONFIG (host).** Two locks taken in one expression
+  waited for each other and the writer stopped before the first frame.
 - **Host app signing (macOS).** make-app.sh without SIGN_ID signs with the project certificate when the
   keychain has it (an ad hoc build lost Screen Recording on every rebuild) and keeps one copy of the app.
 - **Trackpad: a smooth acceleration curve and a pointer speed slider (client).** One finger moves the
@@ -62,6 +105,28 @@ What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
   Checked on the device.
 
 ### 2026-12-20
+- **Capture at twice the frame rate, our own pacing (macOS host, R4 027).** Asking ScreenCaptureKit for
+  exactly 1/fps dropped frames that came a little early: the busy seconds over Wi-Fi peaked at 58 fps. It
+  now asks for 2 × fps and pace.rs lets a frame through when it is due (a quarter period early counts); a
+  frame held back is sent by the 50 ms tick if nothing newer comes, so a burst's last change is never lost.
+  The logs peak at 60–61 fps since (tested).
+- **decode-bench: a long paced run with a verdict (R4 026).** `decode-bench sample.ipds MINUTES` decodes
+  at 60 fps for that long and prints per minute the P-frame median and p95, keyframes and the backlog;
+  "steady" when every minute's p95 is within 80 % of the period and the backlog does not grow (pure C, tested).
+- **UDP that stops mid-session falls back to TCP (host and client).** The host sends a probe once a
+  second when nothing else went over UDP; the client gives up on UDP after 3 s without a datagram while TCP
+  has flowed without a gap for 2 s (both silent is a Wi-Fi blackout: wait, and TCP's held-up messages after
+  one are no sign of a dead path), sends UDP_OFF and tries again in 15 s (tested).
+- **UDP uplink from the start, not from the first touch.** The host confirmed INPUT_UDP only on an input
+  datagram, so in a session nobody touched everything from the iPad stayed on TCP, and a burst of loss once
+  held it back 13 s and ended the session. The client probes (0x25) once a second until INPUT_UDP comes.
+- **A pause of the iPad's radio holds video after 2 s and resumes with a recovery frame (host).** 107 of
+  112 holds in four hours were the radio pausing for about a second; each resumed with a ~260 KB keyframe.
+  Now a frame from a long-term reference the iPad showed (a keyframe only where there is none).
+- **A "link 10 s" line from the iPad:** the longest wait for a datagram and the longest time it sent
+  nothing over UDP and TCP, to tell a dozing radio from a stalled sender.
+- **The host log is one file a day, kept for 30 days (macOS).** The 5 MB rotation into one host.log.1 had
+  thrown away 2026-12-17 to 19; host.log points at today's file (logfiles.rs, tested).
 - **Rework after the review (branch mac/rework, merged into main).** The review fixes 007–024 made Wi-Fi
   3–5 times worse on the device (silences, lost frames, slow pings) and the iPad drained instead of
   charging, so the client and host went back to the code before them (77c2ed2) and the review's findings

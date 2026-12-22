@@ -14,6 +14,23 @@ pub fn accept(next_us: &mut u64, t_us: u64, period_us: u64) -> bool {
     true
 }
 
+/// A still screen (capture sends nothing) gets its last picture encoded again, 120 ms apart: the low-latency
+/// rate control left it soft while it moved and sharpens it a step per frame. Twice always; then on while the
+/// last one was still large (the encoder had much to add), up to REST_REFRESHES_MAX (R4 029, rest_check.m:
+/// a busy picture at 8 Mbit/s went 27.7 -> 32.3 dB in two steps and on to 40.2 dB in six, each frame no larger
+/// than a moving one; one frame made sharp at once was 150-220 KB, a keyframe's size, and the next was dropped).
+pub const REST_REFRESHES_MAX: u32 = 10;
+const SETTLED_BYTES: usize = 4096;
+
+pub fn refresh_more(done: u32, last_bytes: usize) -> bool {
+    done < 2 || (done < REST_REFRESHES_MAX && last_bytes >= SETTLED_BYTES)
+}
+
+#[no_mangle]
+pub extern "C" fn ipd_rest_refresh_more(done: u32, last_bytes: u64) -> i32 {
+    refresh_more(done, last_bytes as usize) as i32
+}
+
 /// For the macOS capture (macos_shim.m).
 #[no_mangle]
 pub extern "C" fn ipd_pace_accept(next_us: *mut u64, t_us: u64, period_us: u64) -> i32 {
@@ -63,6 +80,16 @@ mod tests {
         assert!(accept(&mut next, 3_000_000, P60)); // 2 s of a still screen
         assert!(!accept(&mut next, 3_004_000, P60)); // 4 ms later: too early
         assert!(accept(&mut next, 3_016_700, P60));
+    }
+
+    #[test]
+    fn a_still_screen_is_refined_while_the_encoder_has_more_to_say() {
+        assert!(refresh_more(0, 0) && refresh_more(1, 0), "two refreshes, as always");
+        assert!(!refresh_more(2, 900), "text is sharp already: its refreshes are tiny, stop");
+        // a busy picture over Wi-Fi (rest_check: 20, 43, 43, 54, 67, 72 KB, 27.7 -> 40.2 dB in 0.7 s)
+        assert!(refresh_more(2, 43_585) && refresh_more(5, 66_924));
+        assert!(!refresh_more(4, 3_897), "settled: a small frame means little is left to sharpen");
+        assert!(!refresh_more(REST_REFRESHES_MAX, 70_000), "at most this many");
     }
 
     #[test]

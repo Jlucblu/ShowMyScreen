@@ -18,19 +18,19 @@ const KIND_PROBE: u8 = 4;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 const ENOBUFS: i32 = 55;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-const EHOSTDOWN: i32 = 64;
+pub(crate) const EHOSTDOWN: i32 = 64;
 #[cfg(target_os = "linux")]
 const ENOBUFS: i32 = 105;
 #[cfg(target_os = "linux")]
-const EHOSTDOWN: i32 = 112;
+pub(crate) const EHOSTDOWN: i32 = 112;
 #[cfg(windows)]
 const ENOBUFS: i32 = 10055; // WSAENOBUFS
 #[cfg(windows)]
-const EHOSTDOWN: i32 = 10064; // WSAEHOSTDOWN
+pub(crate) const EHOSTDOWN: i32 = 10064; // WSAEHOSTDOWN
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux", windows)))]
 const ENOBUFS: i32 = -1; // (no such number: only the ErrorKinds count)
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux", windows)))]
-const EHOSTDOWN: i32 = -1;
+pub(crate) const EHOSTDOWN: i32 = -1;
 
 /// A send error that loses one datagram but not the session: a full socket buffer, a refused port (on
 /// Windows reported as a reset), or the iPad's Wi-Fi gone for a moment (no route, host or network down).

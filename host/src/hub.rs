@@ -18,7 +18,15 @@ const DISPLAY_LINGER: Duration = Duration::from_secs(10);
 /// display and creating one at once crashed WindowServer on macOS 26 (2026-12-15 03:15, the iPad
 /// returning right as its kept display expired): an assert creating a menu-bar surface while the
 /// display configuration was still being restored. 2026-12-12 16:48 looks like the same crash.
-const DISPLAY_COOLDOWN: Duration = Duration::from_secs(3);
+/// Counted from the host's start too: a host restarted with a session running took its display away a
+/// second ago, and the new process cannot know (the same crash, 2026-12-22 12:41).
+pub const DISPLAY_COOLDOWN: Duration = Duration::from_secs(3);
+
+/// What is left of DISPLAY_COOLDOWN (None: a display may be created now).
+fn cooldown_left(started: Instant, removed: Option<Instant>, now: Instant) -> Option<Duration> {
+    let since = removed.map_or(started, |r| r.max(started));
+    DISPLAY_COOLDOWN.checked_sub(now.saturating_duration_since(since)).filter(|d| !d.is_zero())
+}
 
 /// How long a claim waits for the session it replaces to clean up; longer means that session is not
 /// ending (or another claimer got the display first), and this one is told busy instead of hanging.
@@ -65,6 +73,8 @@ pub struct Hub {
     pub cable_recheck: AtomicBool,
     /// when the last virtual display was removed
     removed_at: Mutex<Option<Instant>>,
+    /// when this host started (see DISPLAY_COOLDOWN)
+    started: Instant,
     claim_wait: Duration,
 }
 
@@ -121,6 +131,7 @@ impl Hub {
             spare: Mutex::new(None),
             cable_recheck: AtomicBool::new(false),
             removed_at: Mutex::new(None),
+            started: Instant::now(),
             claim_wait: CLAIM_WAIT,
         }
     }
@@ -154,8 +165,8 @@ impl Hub {
                 display
             }
             None => {
-                let since = self.removed_at.lock().unwrap_or_else(|e| e.into_inner()).map(|t| t.elapsed());
-                if let Some(wait) = since.and_then(|s| DISPLAY_COOLDOWN.checked_sub(s)) {
+                let removed = *self.removed_at.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(wait) = cooldown_left(self.started, removed, Instant::now()) {
                     eprintln!("waiting {} ms for the display configuration to settle", wait.as_millis());
                     std::thread::sleep(wait);
                 }
@@ -322,6 +333,18 @@ mod tests {
 
     fn removed(hub: &Hub) -> bool {
         hub.removed_at.lock().unwrap().is_some()
+    }
+
+    /// a restarted host waits too: the one before it may have taken its display away a second ago
+    #[test]
+    fn a_display_waits_after_the_start_and_after_a_removal() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        assert_eq!(cooldown_left(t, None, t), Some(DISPLAY_COOLDOWN), "just started");
+        assert_eq!(cooldown_left(t, None, t + s(1)), Some(s(2)));
+        assert_eq!(cooldown_left(t, None, t + s(3)), None, "long enough after the start");
+        assert_eq!(cooldown_left(t, Some(t + s(60)), t + s(61)), Some(s(2)), "a removal starts it over");
+        assert_eq!(cooldown_left(t, Some(t + s(60)), t + s(64)), None);
     }
 
     /// the display a failed capture start drops counts as removed: the next one waits DISPLAY_COOLDOWN

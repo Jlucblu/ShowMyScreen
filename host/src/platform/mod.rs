@@ -216,6 +216,11 @@ pub trait Stream: Send + Sync + crate::keys::Keys {
     fn can_mirror(&self) -> bool {
         false
     }
+    /// Whether set_mirror may be called now. False for a few seconds after mirroring removed the second
+    /// display (hub::DISPLAY_COOLDOWN): the caller keeps the switch and asks again, without blocking.
+    fn mirror_ready(&self) -> bool {
+        true
+    }
     /// Shows the computer's own screen (true) or the second display (false) in the running stream; returns
     /// what is in effect afterwards.
     fn set_mirror(&self, _on: bool) -> bool {

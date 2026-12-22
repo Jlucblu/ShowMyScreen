@@ -1,7 +1,9 @@
 // Writes a sample of the host's video for decode-bench (client/tools/decode_bench.m): 10 s of a synthetic
 // desktop (scrolling text, a moving window, a full-screen change every 2.5 s) encoded the way the host
 // encodes (VideoToolbox, low-latency rate control, Constrained High, no reordering, LTR).
-// Run: host/macos/stream-sample.sh [kbit/s] [out] [WxH]
+// Run: host/macos/stream-sample.sh [kbit/s] [out] [WxH] [window s]
+// window: the rate limit's window in seconds instead of the host's (R4 028: it turned out to change nothing)
+// A fifth argument: the keyframes' lowest QP instead of the host's IPD_KEY_MIN_QP (0: none, as before R4 028)
 // File: "IPDS" · u16 width · u16 height · u16 len · SPS · u16 len · PPS · then per frame u32 len · u8 key · AVCC
 #import <Foundation/Foundation.h>
 #include "ipd_encoder.h"
@@ -19,6 +21,9 @@ static BOOL put16(uint16_t v) {
     return fwrite(b, 1, sizeof(b), out) == sizeof(b);
 }
 
+static size_t keySizes[N], pSizes[N];
+static int nKey, nP;
+
 static BOOL writeFrame(CMSampleBufferRef sb) {
     CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, false);
     CFDictionaryRef a = atts && CFArrayGetCount(atts) ? CFArrayGetValueAtIndex(atts, 0) : NULL;
@@ -35,6 +40,7 @@ static BOOL writeFrame(CMSampleBufferRef sb) {
     CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sb);
     size_t len = bb ? CMBlockBufferGetDataLength(bb) : 0;
     if (!len || len > UINT32_MAX) return NO;
+    if (key) keySizes[nKey++] = len; else pSizes[nP++] = len;
     uint8_t *data = malloc(len);
     uint8_t header[5] = {len >> 24, len >> 16, len >> 8, len, key};
     BOOL ok = data && CMBlockBufferCopyDataBytes(bb, 0, len, data) == noErr &&
@@ -102,6 +108,10 @@ int main(int argc, char **argv) {
         out = fopen(argc > 2 ? argv[2] : "sample.ipds", "wb");
         if (!out) { perror("open"); return 1; }
         ipdConfigureEncoder(e, FPS, kbps, YES);
+        if (argc > 4) { // try another rate window: the same 1.5x headroom over a shorter time
+            double w = atof(argv[4]);
+            ipdSetProp(e, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFTypeRef)@[@((long)(kbps * 1000 / 8 * 1.5 * w)), @(w)]);
+        }
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
         for (int i = 0; i < N; i++) {
             CVPixelBufferRef pb;
@@ -115,6 +125,13 @@ int main(int argc, char **argv) {
             draw(c, i);
             CGContextRelease(c);
             CVPixelBufferUnlockBaseAddress(pb, 0);
+            // as the host: a forced keyframe with its floor (ipdKeyFloor), the frame after it without; a fifth
+            // argument tries another QP for the floor (0: none)
+            if (i % 150 == 0 || i % 150 == 1) {
+                BOOL key = i % 150 == 0;
+                if (argc > 5) ipdSetProp(e, kVTCompressionPropertyKey_MinAllowedFrameQP, (__bridge CFTypeRef)@(key ? atoi(argv[5]) : 0));
+                else ipdKeyFloor(e, key);
+            }
             NSDictionary *props = i % 150 == 0 ? @{(id)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil; // as after a loss / a request
             st = VTCompressionSessionEncodeFrame(e, pb, CMTimeMake(i, FPS), CMTimeMake(1, FPS), (__bridge CFDictionaryRef)props, NULL, NULL);
             CVPixelBufferRelease(pb);
@@ -130,6 +147,10 @@ int main(int argc, char **argv) {
         if (fclose(out)) { perror("close"); failed = YES; }
         double mbps = written ? size * 8.0 * FPS / written / 1e6 : 0;
         printf("%d frames, %.1f Mbit/s average\n", written, mbps);
+        size_t kmax = 0, ksum = 0, pmax = 0;
+        for (int k = 0; k < nKey; k++) { ksum += keySizes[k]; if (keySizes[k] > kmax) kmax = keySizes[k]; }
+        for (int k = 0; k < nP; k++) if (pSizes[k] > pmax) pmax = pSizes[k];
+        if (nKey) printf("keyframes: %d, mean %zu KB, max %zu KB; P-frames max %zu KB\n", nKey, ksum / nKey / 1024, kmax / 1024, pmax / 1024);
         return st || failed || written != N ? 1 : 0;
     }
 }

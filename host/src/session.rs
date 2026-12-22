@@ -1019,6 +1019,7 @@ fn writer_loop(
 
     let mut silence = SilenceGate::default(); // Wi-Fi: no video while the client does not answer
     let mut resuming = false; // waiting for the keyframe after a silence: skipped frames are not losses
+    let mut resized = false; // waiting for the keyframe of a new stream size: the same, but no recovery frame
     let mut asleep: Option<bool> = None; // what the client was last told
     let mut next_power = 0u64;
     let mut display_seen = u64::MAX; // the display mode is applied on the first pass
@@ -1041,7 +1042,7 @@ fn writer_loop(
         for token in acks {
             stream.ack_ltr(token); // the client showed it: the encoder may refer recovery frames to it
         }
-        if stream.can_mirror() && DISPLAY_SWITCH.changed(&mut display_seen) {
+        if stream.can_mirror() && stream.mirror_ready() && DISPLAY_SWITCH.changed(&mut display_seen) {
             // at the start and when switched on the iPad or in the computer's menu: apply, tell the iPad
             let want = DISPLAY_SWITCH.get();
             let m = stream.set_mirror(want);
@@ -1079,8 +1080,9 @@ fn writer_loop(
             // STREAM_MODE changed the size: frames of the old size still in flight are dropped, the encoder's
             // next frame is a keyframe of the new size with its SPS/PPS
             waiting_key = true;
-            resuming = true;
-            config = None;
+            resuming = false; // only a keyframe of the new size: a recovery frame of the old encoder must not pass
+            resized = true;
+            // config stays: the new encoder's SPS/PPS come just before its keyframe and may be here already
             stats.lock().unwrap().size = *size.cur.lock().unwrap();
         }
         if wifi {
@@ -1166,13 +1168,14 @@ fn writer_loop(
                     s.overflow += 1;
                 }
                 if !pass_frame(waiting_key, resuming, keyframe, recovery) {
-                    if !resuming {
+                    if !resuming && !resized {
                         stats.lock().unwrap().dropped += 1; // shown in the overlay; rate control counted the overflow
                     }
                     continue;
                 }
                 waiting_key = false;
                 resuming = false;
+                resized = false;
                 if first_frame {
                     first_frame = false;
                     eprintln!("first frame sent {} ms after capture setup", t_start.elapsed().as_millis());
@@ -1361,11 +1364,20 @@ fn reader_loop(
                 // the session, its sound and input go on: only the stream changes size (decided 2026-12-21)
                 let want = mode_size(media.size.full, p[0]);
                 let cur = *media.size.cur.lock().unwrap();
-                let applied = want == cur || stream.resize(want.0, want.1);
-                if applied && want != cur {
+                // the writer learns of the change before the new encoder makes its keyframe: told after, it
+                // could pass that keyframe and then wait for another that never comes (a frozen picture), or
+                // forget the new SPS/PPS that came just before (a keyframe decoded with the old ones: green
+                // garbage until the next change; both seen 2026-12-22 with quick taps)
+                let applied = want == cur || {
                     *media.size.cur.lock().unwrap() = want;
                     media.size.changed.store(true, Ordering::SeqCst);
-                }
+                    let ok = stream.resize(want.0, want.1);
+                    if !ok {
+                        *media.size.cur.lock().unwrap() = cur;
+                        stream.request_keyframe(); // the writer waits for one: the old size's then
+                    }
+                    ok
+                };
                 eprintln!("stream mode {}: {}x{} {}", p[0], want.0, want.1, if applied { "in place" } else { "needs a new session" });
                 send(w, h2c::STREAM_MODE, &[&[p[0], applied as u8]])?;
             }

@@ -48,14 +48,12 @@ Open work. What was done, with the measurements behind it: [CHANGELOG.md](CHANGE
 - **What first:** the Windows host or X11?
 - **KDE Plasma:** the portal back end (xdg-desktop-portal ScreenCast + RemoteDesktop, one path for KDE and
   GNOME) or KWin's own `zkde_screencast`?
-- **Latency and smoothness** (to measure first, one change at a time): the A6X decoder's steady limit per
-  stream size, cold and after 10 minutes (criterion proposed: P-frame p95 ≤ 80 % of the frame time, no
-  growing backlog); capture asking for 1/120 with our own 60 fps pacing (the logs peak at 58 fps);
-  a shorter rate window so keyframes are smaller (they take 30–35 ms to decode); one sharp frame after
-  ~180 ms of stillness; stream size and fps adapting to the decoder, the user's choice first (a decoder
-  falling behind shows as frames waiting on the iPad with a clean network; the network as a rising RTT,
-  losses and NACKs; FRAME_SHOWN is only the hand-over to the layer, so a new signal is needed, e.g.
-  readyForMoreMediaData; down after 3 s of overload, up after 60 s of calm, at most once a minute).
+- **Automatic stream mode** (R4 033, in progress): the stream size follows the decoder, the user's mode as
+  the ceiling. Step 1, observing: the client logs when its display layer is not ready for more frames
+  (readyForMoreMediaData; FRAME_SHOWN is only the hand-over). Then, if that signal shows overload: down
+  after 3 s of it, up after 60 s of calm, at most once a minute; the network stays with the host's rate
+  control. The speedometer shows "auto" in place of the needle. (The decoder's limits and 1/120 capture
+  were measured and done: CHANGELOG 2026-12-20/21.)
 - **HEVC** (A9+ with iOS 11+): not for the iPad 4.
 - **A Safari mode** (MJPEG over HTTP, Wi-Fi only, unencrypted — the screen is visible on the network; off by
   default, access by a one-time code): a probe on iOS 10.3.4 first, or not at all?
