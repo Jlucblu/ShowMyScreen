@@ -1,0 +1,335 @@
+//! The whole path without a screen or an iPad: the real host with a made-up picture (--test-picture), a link
+//! that loses, delays and goes silent, and ipd-probe in the iPad's place, which checks every frame.
+//! Everything runs on 127.0.0.1 and keeps its keys in a temporary directory.
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How the link behaves. The losses follow the seed, so a run repeats as far as timing allows.
+#[derive(Clone, Copy, Default)]
+struct Weather {
+    delay: Duration,
+    /// of 1000 datagrams
+    lost: u64,
+    seed: u64,
+}
+
+struct Relay {
+    tcp: u16,
+    udp: u16,
+    /// nothing gets through while set: TCP waits, datagrams are gone
+    silent: Arc<AtomicBool>,
+    /// only the datagrams are gone (a router that stopped passing UDP)
+    no_udp: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
+}
+
+fn relay(host: u16, probe_udp: u16, w: Weather) -> Relay {
+    let silent = Arc::new(AtomicBool::new(false));
+    let no_udp = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicU64::new(0));
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp = l.local_addr().unwrap().port();
+    let quiet = silent.clone();
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let Ok(h) = TcpStream::connect(("127.0.0.1", host)) else { continue };
+            for (from, to) in [(c.try_clone().unwrap(), h.try_clone().unwrap()), (h, c)] {
+                let _ = to.set_nodelay(true);
+                pump(from, to, w.delay, quiet.clone());
+            }
+        }
+    });
+
+    let u = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp = u.local_addr().unwrap().port();
+    let out = u.try_clone().unwrap();
+    let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>, SocketAddr)>();
+    std::thread::spawn(move || {
+        for (due, data, to) in rx {
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let _ = out.send_to(&data, to);
+        }
+    });
+    let (quiet, no, count) = (silent.clone(), no_udp.clone(), dropped.clone());
+    std::thread::spawn(move || {
+        let probe = SocketAddr::from(([127, 0, 0, 1], probe_udp));
+        let mut host = None;
+        let mut x = w.seed | 1;
+        let mut buf = [0u8; 2048];
+        while let Ok((n, from)) = u.recv_from(&mut buf) {
+            let to = if from == probe { host } else { host = Some(from); Some(probe) };
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if quiet.load(Ordering::SeqCst) || no.load(Ordering::SeqCst) || x % 1000 < w.lost {
+                count.fetch_add(1, Ordering::SeqCst);
+            } else if let Some(to) = to {
+                let _ = tx.send((Instant::now() + w.delay, buf[..n].to_vec(), to));
+            }
+        }
+    });
+    Relay { tcp, udp, silent, no_udp, dropped }
+}
+
+/// One direction of a TCP connection, each piece `delay` later.
+fn pump(mut from: TcpStream, mut to: TcpStream, delay: Duration, silent: Arc<AtomicBool>) {
+    let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(n @ 1..) = from.read(&mut buf) {
+            if tx.send((Instant::now() + delay, buf[..n].to_vec())).is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        for (due, data) in rx {
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            while silent.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if to.write_all(&data).is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown(Shutdown::Both);
+    });
+}
+
+fn free_udp_port() -> u16 {
+    UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+struct Bench {
+    host: Child,
+    port: u16,
+    cable: u16,
+    log: Arc<Mutex<Vec<String>>>,
+    dir: std::path::PathBuf,
+}
+
+impl Bench {
+    fn start(name: &str) -> Bench {
+        Bench::start_with(name, &["--pair"])
+    }
+
+    fn start_with(name: &str, extra: &[&str]) -> Bench {
+        let dir = std::env::temp_dir().join(format!("ipd-bench-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut host = Command::new(env!("CARGO_BIN_EXE_ipd-host"))
+            .args(["--test-picture", "--listen", "0", "--name", "bench"])
+            .args(extra)
+            .stdin(Stdio::null()) // nobody to ask about a pairing
+            .env("HOME", &dir)
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("APPDATA", &dir)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel();
+        let (lines, sink) = (BufReader::new(host.stderr.take().unwrap()).lines(), log.clone());
+        std::thread::spawn(move || {
+            for l in lines.map_while(Result::ok) {
+                if let Some(a) = l.strip_prefix("test picture: listening on ") {
+                    let port = |a: &str| a.parse::<SocketAddr>().unwrap().port();
+                    let (wifi, cable) = a.split_once(", cable ").unwrap();
+                    let _ = tx.send((port(wifi), port(cable)));
+                }
+                sink.lock().unwrap().push(l);
+            }
+        });
+        // kept first: a host that does not start is still stopped
+        let mut b = Bench { host, port: 0, cable: 0, log, dir };
+        (b.port, b.cable) = rx.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("the host did not start:\n{}", b.log()));
+        b
+    }
+
+    fn log(&self) -> String {
+        self.log.lock().unwrap().join("\n")
+    }
+
+    fn wait_for(&self, text: &str) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !self.log().contains(text) {
+            assert!(Instant::now() < end, "no \"{text}\" in the host's log:\n{}", self.log());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn probe(&self, port: u16, extra: &[&str]) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_ipd-probe"))
+            .args(["--connect", &format!("127.0.0.1:{port}"), "--yes", "--check"])
+            .args(extra)
+            .env("HOME", &self.dir)
+            .env("XDG_CONFIG_HOME", self.dir.join("config"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// The probe's way out and everything both sides said.
+    fn end(&self, probe: Child) -> (bool, String) {
+        let o = probe.wait_with_output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        (o.status.success(), format!("--- probe\n{text}\n--- host\n{}", self.log()))
+    }
+
+    /// Waits for the probe and reads its verdict.
+    fn verdict(&self, probe: Child) -> Verdict {
+        let (ok, all) = self.end(probe);
+        assert!(ok, "the probe failed\n{all}");
+        let line = all.lines().find_map(|l| l.strip_prefix("CHECK ")).unwrap_or_else(|| panic!("no verdict\n{all}"));
+        eprintln!("{line}");
+        let n = line.split(' ').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.to_string(), v.parse().unwrap())).collect();
+        Verdict { n, all }
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = self.host.kill();
+        let _ = self.host.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Verdict {
+    n: HashMap<String, u64>,
+    all: String,
+}
+
+impl Verdict {
+    fn get(&self, k: &str) -> u64 {
+        self.n[k]
+    }
+    /// Every frame handed on could be decoded, and there were at least so many.
+    fn good(&self, frames: u64) {
+        assert_eq!((self.get("broken"), self.get("corrupt")), (0, 0), "{}", self.all);
+        assert!(self.get("decoded") >= frames, "too few frames\n{}", self.all);
+    }
+    fn no_gap_over(&self, ms: u64) {
+        assert!(self.get("longest_gap_ms") <= ms, "a gap over {ms} ms\n{}", self.all);
+    }
+}
+
+#[test]
+fn video_over_tcp_arrives_whole() {
+    let b = Bench::start("tcp");
+    let v = b.verdict(b.probe(b.port, &["--seconds", "8"]));
+    v.good(150);
+    v.no_gap_over(500);
+}
+
+#[test]
+fn video_over_udp_arrives_whole() {
+    let b = Bench::start("udp");
+    let v = b.verdict(b.probe(b.port, &["--seconds", "8", "--udp"]));
+    v.good(150);
+    v.no_gap_over(500);
+    assert!(v.all.contains("UDP_READY"), "{}", v.all);
+}
+
+#[test]
+fn lost_datagrams_never_break_the_picture() {
+    let b = Bench::start("loss");
+    let port = free_udp_port();
+    let r = relay(b.port, port, Weather { delay: Duration::from_millis(5), lost: 20, seed: 7 });
+    let v = b.verdict(b.probe(r.tcp, &["--seconds", "10", "--udp", "--udp-port", &port.to_string(), "--udp-announce", &r.udp.to_string()]));
+    assert!(r.dropped.load(Ordering::SeqCst) > 20, "the link lost nothing\n{}", v.all);
+    v.good(150);
+    v.no_gap_over(1500);
+}
+
+#[test]
+fn a_silent_link_ends_neither_the_session_nor_the_picture() {
+    let b = Bench::start("silence");
+    let port = free_udp_port();
+    let r = relay(b.port, port, Weather { delay: Duration::from_millis(3), lost: 0, seed: 1 });
+    let p = b.probe(r.tcp, &["--seconds", "15", "--udp", "--udp-port", &port.to_string(), "--udp-announce", &r.udp.to_string()]);
+    b.wait_for("first frame sent");
+    std::thread::sleep(Duration::from_secs(2));
+    r.silent.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_secs(4));
+    r.silent.store(false, Ordering::SeqCst);
+    let v = b.verdict(p);
+    v.good(200);
+    v.no_gap_over(5500);
+    assert!(v.get("longest_gap_ms") >= 3500, "the link was not silent\n{}", v.all);
+    assert!(v.all.contains("iPad answers again"), "{}", v.all);
+    assert!(v.get("recoveries") >= 1, "the picture did not resume with a small recovery frame\n{}", v.all);
+}
+
+#[test]
+fn a_reconnect_reuses_the_picture_and_text_reaches_the_host() {
+    let b = Bench::start("again");
+    b.verdict(b.probe(b.port, &["--seconds", "6"])).good(60);
+    let v = b.verdict(b.probe(b.port, &["--seconds", "5", "--type-text", "hello bench"]));
+    v.good(120);
+    assert!(v.all.contains("reusing the capture pipeline"), "{}", v.all);
+    assert!(v.all.contains("test input: text hello bench"), "{}", v.all);
+    assert!(v.all.contains("already paired"), "{}", v.all);
+}
+
+#[test]
+fn a_cable_session_runs_in_the_clear() {
+    let b = Bench::start("cable");
+    let v = b.verdict(b.probe(b.cable, &["--usb", "--seconds", "7"]));
+    v.good(120);
+    v.no_gap_over(500);
+    assert!(v.all.contains("link: plain (USB)") && v.all.contains("capture started"), "{}", v.all);
+}
+
+#[test]
+fn the_cable_takes_over_from_wifi_and_wifi_does_not_from_the_cable() {
+    let b = Bench::start("takeover");
+    let wifi = b.probe(b.port, &["--seconds", "30", "--udp"]);
+    b.wait_for("first frame sent");
+    std::thread::sleep(Duration::from_secs(1));
+    let t = Instant::now();
+    let cable = b.probe(b.cable, &["--usb", "--seconds", "6"]);
+    b.verdict(wifi).good(30); // ended by the host, long before its 30 s
+    assert!(t.elapsed() < Duration::from_secs(5), "the Wi-Fi session did not end for the cable");
+    b.wait_for("link: plain (USB)");
+    b.wait_for("reusing the capture pipeline");
+    // another iPad over Wi-Fi while the cable's session runs
+    let mut other = Command::new(env!("CARGO_BIN_EXE_ipd-probe"));
+    let home = b.dir.join("other");
+    let o = other
+        .args(["--connect", &format!("127.0.0.1:{}", b.port), "--yes", "--seconds", "3"])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stdout).contains("host busy"), "{}\n{}", String::from_utf8_lossy(&o.stdout), b.log());
+    b.verdict(cable).good(200);
+}
+
+#[test]
+fn a_dead_udp_path_moves_the_video_to_tcp() {
+    let b = Bench::start("noudp");
+    let port = free_udp_port();
+    let r = relay(b.port, port, Weather { delay: Duration::from_millis(3), lost: 0, seed: 3 });
+    let p = b.probe(r.tcp, &["--seconds", "14", "--udp", "--udp-port", &port.to_string(), "--udp-announce", &r.udp.to_string()]);
+    b.wait_for("first frame sent");
+    std::thread::sleep(Duration::from_secs(2));
+    r.no_udp.store(true, Ordering::SeqCst);
+    let v = b.verdict(p);
+    v.good(300);
+    v.no_gap_over(4500);
+    assert!(v.all.contains("media back over TCP"), "{}", v.all);
+}
+
+#[test]
+fn a_pairing_nobody_confirms_shows_nothing() {
+    let b = Bench::start_with("nopair", &[]);
+    let (ok, all) = b.end(b.probe(b.port, &["--seconds", "4"]));
+    assert!(!ok && all.contains("the host declined pairing"), "{all}");
+    assert!(!all.contains("capture started"), "{all}");
+}

@@ -55,6 +55,18 @@ struct Args {
     /// Type this text on the host (KEY_TEXT) once the picture arrives
     #[arg(long)]
     type_text: Option<String>,
+    /// The cable: no encryption, IDENTITY both ways, as a session over USB (a host with --test-picture)
+    #[arg(long)]
+    usb: bool,
+    /// Local UDP port (0: any)
+    #[arg(long, default_value_t = 0)]
+    udp_port: u16,
+    /// The UDP port to tell the host instead of the local one (a relay in between)
+    #[arg(long)]
+    udp_announce: Option<u16>,
+    /// The host shows its test picture (--test-picture): check that every frame could be decoded
+    #[arg(long)]
+    check: bool,
     /// HELLO screen size
     #[arg(long, default_value = "2048x1536")]
     screen: String,
@@ -188,12 +200,11 @@ fn state_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config")).join("ipd-probe")
 }
 
-/// The client half of "Secure channel" in PROTOCOL.md. Returns the link and the UDP key.
-fn handshake(mut s: TcpStream, args: &Args) -> Result<(Arc<Link>, Reader, [u8; 32], String)> {
-    let dir = state_dir();
-    std::fs::create_dir_all(&dir)?;
+/// This probe's key, made at the first run.
+fn identity(dir: &std::path::Path) -> Result<[u8; 32]> {
+    std::fs::create_dir_all(dir)?;
     let idp = dir.join("identity");
-    let sk: [u8; 32] = match std::fs::read(&idp) {
+    Ok(match std::fs::read(&idp) {
         Ok(bytes) => bytes.try_into().ok().with_context(|| format!("invalid identity in {}", idp.display()))?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let k = random32();
@@ -209,7 +220,27 @@ fn handshake(mut s: TcpStream, args: &Args) -> Result<(Arc<Link>, Reader, [u8; 3
             k
         }
         Err(err) => return Err(err).with_context(|| format!("cannot read {}", idp.display())),
-    };
+    })
+}
+
+/// "USB introduction" in PROTOCOL.md: both sides say who they are, in the clear.
+fn introduce(mut s: TcpStream, args: &Args) -> Result<(Arc<Link>, Reader, [u8; 32], String)> {
+    let mut me = pubkey(&identity(&state_dir())?).to_vec();
+    me.extend_from_slice(args.name.as_bytes());
+    write_plain(&mut s, 0x13, &me)?;
+    let b = read_frame(&mut s, &AtomicBool::new(false))?;
+    if b[0] != 0x93 || b.len() < 33 {
+        bail!("expected host IDENTITY, got {:#x}", b[0]);
+    }
+    let host = String::from_utf8_lossy(&b[33..]).into_owned();
+    println!("cable session with '{host}'");
+    Ok((Arc::new(Link { w: Mutex::new((s.try_clone()?, None)) }), Reader { r: s, rc: None }, [0; 32], host))
+}
+
+/// The client half of "Secure channel" in PROTOCOL.md. Returns the link and the UDP key.
+fn handshake(mut s: TcpStream, args: &Args) -> Result<(Arc<Link>, Reader, [u8; 32], String)> {
+    let dir = state_dir();
+    let sk = identity(&dir)?;
     let c_static = pubkey(&sk);
     let eph = random32();
     let c_eph = pubkey(&eph);
@@ -328,7 +359,49 @@ fn annexb(out: &mut Vec<u8>, avcc: &[u8]) {
     }
 }
 
+/// Plays the decoder for the host's test picture (host/src/platform/test_picture.rs): a frame can be shown
+/// when the frame it refers to was.
+#[derive(Default)]
+struct Checker {
+    shown: std::collections::BTreeSet<u32>,
+    decoded: u64,
+    broken: u64,
+    corrupt: u64,
+    recoveries: u64,
+    last: Option<Instant>,
+    longest_gap: Duration,
+}
+
+impl Checker {
+    fn frame(&mut self, avcc: &[u8], now: Instant) {
+        let word = |i: usize| avcc.get(i..i + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+        let (Some(len), Some(b"IPDT"), Some(seq), Some(refers_to), Some(sum)) = (word(0), avcc.get(5..9), word(9), word(13), word(17)) else {
+            self.corrupt += 1;
+            return;
+        };
+        let filler = &avcc[21..];
+        if len as usize + 4 != avcc.len() || filler.iter().fold(0x811c_9dc5u32, |h, b| (h ^ *b as u32).wrapping_mul(0x0100_0193)) != sum {
+            self.corrupt += 1;
+            return;
+        }
+        if refers_to == 0 {
+            self.shown.clear();
+        } else if !self.shown.contains(&refers_to) {
+            self.broken += 1;
+            return;
+        } else if refers_to + 1 != seq {
+            self.recoveries += 1;
+        }
+        self.shown.insert(seq);
+        self.decoded += 1;
+        if let Some(t) = self.last.replace(now) {
+            self.longest_gap = self.longest_gap.max(now - t);
+        }
+    }
+}
+
 struct Video {
+    check: Option<Mutex<Checker>>,
     file: Option<Mutex<std::fs::File>>,
     sps_pps: Mutex<Vec<u8>>,
 }
@@ -343,6 +416,9 @@ impl Counters {
 
 impl Video {
     fn frame(&self, key: bool, avcc: &[u8], prefix: Option<(&[u8], &[u8])>) -> Result<()> {
+        if let Some(c) = &self.check {
+            c.lock().unwrap().frame(avcc, Instant::now());
+        }
         let mut b = Vec::new();
         if key || prefix.is_some() {
             let mut config = self.sps_pps.lock().unwrap();
@@ -557,7 +633,7 @@ fn main() -> Result<()> {
         _ => bail!("give --connect HOST:PORT or --listen PORT"),
     };
     stream.set_nodelay(true)?;
-    let (link, mut reader, udp_key, host) = handshake(stream, &args)?;
+    let (link, mut reader, udp_key, host) = if args.usb { introduce(stream, &args)? } else { handshake(stream, &args)? };
     let t0 = Instant::now();
 
     let (w, h) = args.screen.split_once('x').map(|(a, b)| (a.parse::<u16>().unwrap_or(2048), b.parse::<u16>().unwrap_or(1536))).unwrap_or((2048, 1536));
@@ -566,13 +642,13 @@ fn main() -> Result<()> {
     hello.extend_from_slice(&h.to_be_bytes());
     hello.push(60);
     hello.push(0); // English stats
-    hello.push(args.audio as u8);
+    hello.push(args.audio as u8 | (args.check as u8) << 2); // bit 2: takes recovery frames
     link.send(0x01, &hello)?;
 
     let udp = if args.udp {
-        let u = UdpSocket::bind("0.0.0.0:0")?;
+        let u = UdpSocket::bind(("0.0.0.0", args.udp_port))?;
         u.set_read_timeout(Some(Duration::from_millis(10)))?;
-        link.send(0x15, &u.local_addr()?.port().to_be_bytes())?;
+        link.send(0x15, &args.udp_announce.unwrap_or(u.local_addr()?.port()).to_be_bytes())?;
         Some(u)
     } else {
         None
@@ -580,15 +656,19 @@ fn main() -> Result<()> {
 
     let counters = Arc::new(Mutex::new(Counters::default()));
     let video = Arc::new(Video {
+        check: args.check.then(Default::default),
         file: args.out.as_ref().map(std::fs::File::create).transpose()?.map(Mutex::new),
         sps_pps: Mutex::new(Vec::new()),
     });
     let stop = Arc::new(AtomicBool::new(false));
+    // TCP's last message and the start of its run without a gap over 1 s
+    let tcp_run = Arc::new(Mutex::new((Instant::now(), Instant::now())));
     let first_frame_ms = Arc::new(AtomicU64::new(0));
     let stats_lines: Arc<Mutex<Vec<String>>> = Default::default();
 
     // TCP reader
     let tcp_thread = {
+        let tcp_run = tcp_run.clone();
         let (link, counters, video, stop, first, stats_lines) = (link.clone(), counters.clone(), video.clone(), stop.clone(), first_frame_ms.clone(), stats_lines.clone());
         std::thread::spawn(move || -> Result<()> {
             reader.r.set_read_timeout(Some(Duration::from_millis(500)))?;
@@ -598,6 +678,13 @@ fn main() -> Result<()> {
                     Err(_) if stop.load(Ordering::SeqCst) => break,
                     Err(e) => return Err(e),
                 };
+                {
+                    let (mut run, now) = (tcp_run.lock().unwrap(), Instant::now());
+                    if now - run.0 > Duration::from_secs(1) {
+                        run.1 = now;
+                    }
+                    run.0 = now;
+                }
                 match ty {
                     0x81 => {
                         let (width, height, sps, pps) = parse_config(&p)?;
@@ -643,9 +730,21 @@ fn main() -> Result<()> {
         std::thread::spawn(move || -> Result<()> {
             let mut queue = Queue::default();
             let mut buf = vec![0u8; 2048];
+            let mut heard: Option<Instant> = None;
             while !stop.load(Ordering::SeqCst) {
                 let packet = u.recv(&mut buf);
                 let now = Instant::now();
+                if packet.is_ok() {
+                    heard = Some(now);
+                } else if heard.is_some_and(|t| now - t > Duration::from_secs(3)) && {
+                    // the client's rule (IPDUdpWatch.h): with TCP silent too it is a blackout, not a dead UDP path
+                    let (last, since) = *tcp_run.lock().unwrap();
+                    now.saturating_duration_since(last) < Duration::from_secs(1) && now.saturating_duration_since(since) >= Duration::from_secs(2)
+                } {
+                    println!("UDP is gone: back to TCP");
+                    link.send(0x16, &[])?;
+                    return Ok(());
+                }
                 let dropped = queue.expire(now);
                 if dropped > 0 {
                     counters.lock().unwrap().udp_dropped += dropped;
@@ -747,6 +846,10 @@ fn main() -> Result<()> {
         first_frame_ms.load(Ordering::SeqCst).saturating_sub(1), c.frames, c.keyframes, c.udp_frames, c.udp_dropped, secs, c.frames as f64 / secs,
         c.bytes as f64 * 8.0 / secs / 1e6, c.configs, c.audio_bytes / 1000
     );
+    if let Some(c) = &video.check {
+        let c = c.lock().unwrap();
+        println!("CHECK decoded={} broken={} corrupt={} recoveries={} longest_gap_ms={}", c.decoded, c.broken, c.corrupt, c.recoveries, c.longest_gap.as_millis());
+    }
     if let Err(e) = tcp_res {
         println!("link: {e:#}");
     }

@@ -241,6 +241,19 @@ pub enum Status<'a> {
     Unreachable(&'a str),
 }
 
+pub mod test_picture;
+
+static TESTING: AtomicBool = AtomicBool::new(false);
+
+/// Test mode (--test-picture): nothing of this computer is captured, muted or controlled.
+pub fn set_testing() {
+    TESTING.store(true, Ordering::SeqCst);
+}
+
+pub fn testing() -> bool {
+    TESTING.load(Ordering::SeqCst)
+}
+
 static GUI: AtomicBool = AtomicBool::new(false);
 
 /// Marks app mode: pairing is confirmed in a dialog, status goes to the menu bar.
@@ -287,6 +300,9 @@ mod power_default {
 pub fn capture_allowed() -> bool {
     if std::env::var_os("IPD_TEST_NO_CAPTURE").is_some_and(|v| v == "1") {
         return false;
+    }
+    if testing() {
+        return true;
     }
     #[cfg(target_os = "macos")]
     return macos::capture_allowed();

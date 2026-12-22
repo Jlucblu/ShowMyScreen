@@ -718,7 +718,8 @@ pub fn run(
     if ty != c2h::HELLO {
         bail!("expected HELLO, got {ty:#x}");
     }
-    let hello = Hello::parse(&payload)?;
+    let mut hello = Hello::parse(&payload)?;
+    hello.wants_audio &= !crate::platform::testing(); // the test picture has no sound, and must not mute this computer
     eprintln!(
         "client: protocol v{}, screen {}x{}, up to {} fps, language {}, audio {}",
         hello.version,

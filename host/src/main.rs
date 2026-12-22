@@ -66,6 +66,10 @@ struct Args {
     /// Name shown on the iPad (default: the computer's host name)
     #[arg(long)]
     name: Option<String>,
+    /// For tests (tests/bench.rs): a made-up picture instead of a display; answers only on 127.0.0.1:LISTEN
+    /// and touches nothing of this computer (no display, sound, input, USB or Bonjour)
+    #[arg(long, hide = true)]
+    test_picture: bool,
     /// List usbmuxd devices and exit
     #[arg(long)]
     list: bool,
@@ -131,8 +135,13 @@ fn single_instance() -> Result<std::fs::File> {
 fn run(args: Args) -> Result<()> {
     // One host per user session: two hosts mean two virtual displays at once, and on Linux a second
     // one appearing while the first goes away crashed GNOME Shell (out of video memory on NVIDIA).
-    let _single = single_instance()?;
-    platform::watch_power();
+    let _single = if args.test_picture {
+        platform::set_testing(); // beside a running host
+        None
+    } else {
+        platform::watch_power();
+        Some(single_instance()?)
+    };
     // The virtual display exists only while a client is connected and accepted.
     let display_opts = platform::DisplayOptions {
         width: args.display.0,
@@ -140,7 +149,10 @@ fn run(args: Args) -> Result<()> {
         hidpi: !args.no_hidpi,
         refresh: args.fps,
     };
-    let make_display = || platform::create_display(&display_opts);
+    let make_display = || match args.test_picture {
+        true => Ok(Box::new(platform::test_picture::TestDisplay) as Box<dyn platform::Display>),
+        false => platform::create_display(&display_opts),
+    };
 
     let scale = if args.no_hidpi { 1 } else { 2 };
     let (pw, ph) = (args.display.0 * scale, args.display.1 * scale);
@@ -167,6 +179,31 @@ fn run(args: Args) -> Result<()> {
         let secure = link == hub::Link::Net;
         session::run(c, &make_display, &params, sec, secure, link, &hub, args.wifi_bitrate)
     };
+
+    if args.test_picture {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", args.listen)).with_context(|| format!("cannot listen on port {}", args.listen))?;
+        // what connects here is a session over the cable (a real one starts from this side, over usbmuxd)
+        let cable = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        eprintln!("test picture: listening on {}, cable {}", listener.local_addr()?, cable.local_addr()?);
+        std::thread::scope(|sc| {
+            let run_session = &run_session;
+            for (l, link) in [(listener, hub::Link::Net), (cable, hub::Link::Usb)] {
+                sc.spawn(move || {
+                    for c in l.incoming().flatten() {
+                        sc.spawn(move || {
+                            if let Err(e) = run_session(Box::new(c), link) {
+                                eprintln!("{} session ended: {e:#}", link.label());
+                            }
+                        });
+                    }
+                });
+            }
+            loop {
+                hub.expire_display();
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        })
+    }
 
     if let Some(addr) = args.target.strip_prefix("tcp:") {
         // dial a known iPad over the network

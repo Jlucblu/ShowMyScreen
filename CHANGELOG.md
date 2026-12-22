@@ -3,6 +3,12 @@
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
 ### 2026-12-22
+- **Version 0.2.21** for the host and the iPad app (they said 0.1.0 and 0.1).
+- **A test bench without a screen or an iPad:** `cargo test` starts the real host with a made-up picture
+  (`--test-picture`), a link that delays, loses and goes silent, and ipd-probe, which checks that a decoder
+  could show every frame: TCP, UDP, 2 % loss, 4 s of silence, a dead UDP path, a reconnect and typed text,
+  the cable, the cable taking over from Wi-Fi, a pairing nobody confirms. It runs on
+  127.0.0.1 beside a working host. GitHub Actions runs the tests by hand or for a version's tag.
 - **The picture is sharp at once after the app comes back from the background (host).** With the app hidden no
   frame was confirmed, which counted as congestion: the bitrate sank to 2 Mbit/s and climbed back for half a
   minute after the return. While the iPad answers but shows nothing, the rate now stays.

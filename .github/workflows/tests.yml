@@ -1,0 +1,53 @@
+# Not on every push: by hand (the Mac host alone unless asked for more) and for a release's tag.
+#   gh workflow run tests.yml                  the Mac host: its tests and the bench (host/tests/bench.rs)
+#   gh workflow run tests.yml -f what=all      the client and the Linux host too
+name: Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      what:
+        description: What to build and test
+        type: choice
+        options: [mac-host, all]
+        default: mac-host
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  mac-host:
+    name: Mac host
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - working-directory: host
+        run: cargo test
+
+  client:
+    name: Client (its tests, the viewer for the Mac)
+    if: github.event_name == 'push' || inputs.what == 'all'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -C client test viewer
+
+  linux-host:
+    name: Linux host
+    if: github.event_name == 'push' || inputs.what == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - name: Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libpipewire-0.3-dev libspa-0.2-dev libgstreamer1.0-0 libgstreamer-plugins-base1.0-0
+      - working-directory: host
+        run: cargo test

@@ -2,38 +2,41 @@
 
 Open work. What was done, with the measurements behind it: [CHANGELOG.md](CHANGELOG.md).
 
-## Next (agreed order)
+## Next
 
-1. **Windows host** (required). A ready signed virtual display driver instead of our own; DXGI Desktop
-   Duplication → Media Foundation H.264 with long-term references; SendInput; WASAPI loopback. The common
-   code is ready for it: shortcuts (keys.rs: a platform only posts one key event), held buttons released
-   at a session's end, float audio → 16-bit, Bonjour through mdns-sd, Windows socket error codes. Not
-   built on Windows yet.
-2. **Linux after the 2026-12-20 common-code changes**: build, test, a live session (keys and three-finger
-   swipes, clicks and drags, a drop mid-drag, sound). Then the review's findings in the Linux adapter:
-   lock order of `cur`/`applied` in Capture (deadlock on a bitrate change during a rebuild); appsrc
-   `leaky-type=upstream` drops the new frame; fps not capped by the client's max_fps; `failed` not atomic
-   and no bounds on cursor/frame metadata in linux_pw.c; `then_some` unref of NULL in gst.rs; no recovery
-   after a VA-API/x264 error; the RemoteDesktop session left running after a create_display error;
-   gsettings per keystroke and a blocking D-Bus call per pointer move; PrepareForSleep polled; mute
-   restored on another device; a new monitor dropped when the scale is restored; fixed GstBuffer offsets.
-3. **Test bench without the iPad**: the Mac viewer (the same client code) behind a link emulator that
-   replays the delays, losses and blackouts seen in the host logs; scenarios with checks (Wi-Fi blackout,
-   UDP dying mid-session, cable ↔ Wi-Fi, reconnect, pairing); a test picture instead of screen capture;
-   CI on GitHub Actions.
-4. **Linux capture latency**: DMA-BUF frames from PipeWire into OpenGL with the cursor drawn there
-   (~3 ms less; today the frame is copied through the CPU). Laptops without NVIDIA use VA-API.
+On the Mac, in this order (decided 2026-12-22); the Windows and Linux hosts are built on their own machines.
+
+1. **Test bench without the iPad**, next parts (host/tests/bench.rs has nine scenarios, .github/workflows runs them): the delays and losses seen in the host logs replayed; the iPad's own client code (the Mac viewer) with a
+   picture its decoder really shows.
+2. **Mirroring:** pick which screen to mirror (today the main one, with the menu bar); keep the mode across a
+   restart of the host app (today it starts as the second display again).
+3. **Device capabilities in HELLO** (screen scale, decoder limit, codecs; optional fields), and the host
+   fitting the display to them (aspect ratio, size in points, stream size within the decoder's limit) on every
+   platform.
+4. **iOS 9.3.x with iPad 2 and iPad 3** alongside iOS 10 in one codebase.
+
+On the other machines:
+
+- **Windows host** (required). A ready signed virtual display driver instead of our own; DXGI Desktop
+  Duplication → Media Foundation H.264 with long-term references; SendInput; WASAPI loopback. The common
+  code is ready for it: shortcuts (keys.rs: a platform only posts one key event), held buttons released
+  at a session's end, float audio → 16-bit, Bonjour through mdns-sd, Windows socket error codes. Not
+  built on Windows yet.
+- **Linux after the 2026-12-20 common-code changes**: build, test, a live session (keys and three-finger
+  swipes, clicks and drags, a drop mid-drag, sound). Then the review's findings in the Linux adapter:
+  lock order of `cur`/`applied` in Capture (deadlock on a bitrate change during a rebuild); appsrc
+  `leaky-type=upstream` drops the new frame; fps not capped by the client's max_fps; `failed` not atomic
+  and no bounds on cursor/frame metadata in linux_pw.c; `then_some` unref of NULL in gst.rs; no recovery
+  after a VA-API/x264 error; the RemoteDesktop session left running after a create_display error;
+  gsettings per keystroke and a blocking D-Bus call per pointer move; PrepareForSleep polled; mute
+  restored on another device; a new monitor dropped when the scale is restored; fixed GstBuffer offsets.
+- **Linux capture latency**: DMA-BUF frames from PipeWire into OpenGL with the cursor drawn there
+  (~3 ms less; today the frame is copied through the CPU). Laptops without NVIDIA use VA-API.
 
 ## Later
 
-- **Client:** support iOS 9.3.x on iPad 2 and iPad 3 alongside iOS 10 and iOS 11+ in one codebase.
-  Plan a universal build (armv7, armv7s, arm64), a simulator build, iPhone support and an adaptive UI
-  (safe areas).
-- **Mirroring:** pick which screen to mirror (today the main one, with the menu bar); keep the mode
-  across a restart of the host app (today it starts as the second display again).
-- **Protocol:** client capabilities in HELLO (screen scale, decoder limit, codecs; optional fields), and
-  the host fitting the display to them (aspect ratio, size in points, stream size within the decoder's
-  limit) on every platform.
+- **Client:** iOS 11+ too: a universal build (armv7, armv7s, arm64), a simulator build, iPhone support and an
+  adaptive UI (safe areas).
 - **Linux:** a dependency check at start-up (GNOME/Wayland, Mutter APIs, PipeWire, GStreamer elements,
   usbmuxd); NVENC only where OpenGL runs on the NVIDIA card; other GNOME versions and distributions
   (Ubuntu 24.04, Fedora, Debian 12); wlroots compositors (Sway, Hyprland).

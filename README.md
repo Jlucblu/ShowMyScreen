@@ -104,6 +104,13 @@ The iPad's monitor appears to the right of the others at 200%; arrange it in Set
 If GNOME's text scaling is above 100%, the default size grows by it so apps get the same room as from a Mac.
 Three-finger swipes: ←/→ workspaces, ↑ overview, ↓ app grid.
 
+## Tests
+
+```sh
+(cd host && cargo test)      # unit tests and the whole path with a made-up picture; no iPad, no permissions
+make -C client test
+```
+
 ## Backlog
 
 What is next and later (other iPads, iPhone, App Store, Android): [BACKLOG.md](BACKLOG.md). What has been
