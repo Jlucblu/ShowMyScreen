@@ -1,5 +1,10 @@
 #include "IPDPanel.h"
 
+int ipd_rate_next(int now, const int *steps, int n) {
+    for (int i = 0; i < n; i++) if (steps[i] > now) return steps[i];
+    return steps[0];
+}
+
 int ipd_panel_nearest_side(float x, float y, float w, float h) {
     const float d[4] = {y, w - x, h - y, x};
     int best = 0;

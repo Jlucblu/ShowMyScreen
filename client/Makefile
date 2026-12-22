@@ -5,7 +5,7 @@ OPUS    := ../third_party/opus
 CFLAGS  := -fobjc-arc -O2 -g -Wall -Wno-unused-parameter -Icommon -I../third_party/monocypher -I$(OPUS)/include -Werror=unguarded-availability
 MONO    := ../third_party/monocypher
 COMMON_SRC := common/IPDClient.m common/IPDAudioPlayer.m common/IPDSecure.m common/IPDReassembly.c \
-              common/IPDInput.c common/IPDAudioDecode.c common/IPDJitter.c common/IPDDial.c common/IPDUdpWatch.c common/IPDLayerWatch.c $(MONO)/monocypher.c
+              common/IPDInput.c common/IPDAudioDecode.c common/IPDJitter.c common/IPDDial.c common/IPDUdpWatch.c common/IPDLayerWatch.c common/IPDStallWatch.c $(MONO)/monocypher.c
 DEPS       := $(COMMON_SRC) $(wildcard common/*.h) $(MONO)/monocypher.h
 IOS_SRC    := ios/main.m ios/IPDTouchMouse.m ios/IPDHostPicker.m ios/IPDKeyboard.m \
               ios/IPDIcons.c ios/IPDSleepTimer.c ios/IPDCharKeys.c ios/IPDZoom.c ios/IPDPanel.c ios/IPDFloatingPanel.m
@@ -97,7 +97,7 @@ $(BUILD)/ipd-viewer: macos-viewer/main.m $(DEPS) $(BUILD)/mac/libopus.a
 # --- tests (on the Mac, under AddressSanitizer + UBSan; ASan reports exit with 86) ---
 TEST_FLAGS := -std=c11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Icommon -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 
-test: $(BUILD)/test_decodestats $(BUILD)/test_layerwatch $(BUILD)/test_udpwatch $(BUILD)/test_charkeys $(BUILD)/test_reassembly $(BUILD)/test_input $(BUILD)/test_seal $(BUILD)/test_audio $(BUILD)/test_jitter $(BUILD)/test_icons $(BUILD)/test_dial $(BUILD)/test_sleep $(BUILD)/test_zoom $(BUILD)/test_panel
+test: $(BUILD)/test_decodestats $(BUILD)/test_layerwatch $(BUILD)/test_stallwatch $(BUILD)/test_udpwatch $(BUILD)/test_charkeys $(BUILD)/test_reassembly $(BUILD)/test_input $(BUILD)/test_seal $(BUILD)/test_audio $(BUILD)/test_jitter $(BUILD)/test_icons $(BUILD)/test_dial $(BUILD)/test_sleep $(BUILD)/test_zoom $(BUILD)/test_panel
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_reassembly $(T)
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_input
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_audio
@@ -109,6 +109,7 @@ test: $(BUILD)/test_decodestats $(BUILD)/test_layerwatch $(BUILD)/test_udpwatch 
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_charkeys
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_udpwatch
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_layerwatch
+	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_stallwatch
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_decodestats
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_zoom
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_panel
@@ -132,6 +133,10 @@ $(BUILD)/test_decodestats: tests/test_decodestats.c tools/decode_stats.c tools/d
 $(BUILD)/test_layerwatch: tests/test_layerwatch.c common/IPDLayerWatch.c common/IPDLayerWatch.h
 	@mkdir -p $(BUILD)
 	$(CC) $(TEST_FLAGS) tests/test_layerwatch.c common/IPDLayerWatch.c -o $@
+
+$(BUILD)/test_stallwatch: tests/test_stallwatch.c common/IPDStallWatch.c common/IPDStallWatch.h
+	@mkdir -p $(BUILD)
+	$(CC) $(TEST_FLAGS) tests/test_stallwatch.c common/IPDStallWatch.c -o $@
 
 $(BUILD)/test_udpwatch: tests/test_udpwatch.c common/IPDUdpWatch.c common/IPDUdpWatch.h
 	@mkdir -p $(BUILD)

@@ -7,11 +7,14 @@
 @property (nonatomic, copy) void (^onMenu)(void);
 @property (nonatomic, copy) void (^onKeyboard)(void);
 @property (nonatomic, copy) void (^onStreamMode)(void); // the speedometer: the next mode
+@property (nonatomic, copy) void (^onRate)(void);       // the bitrate cap: the next step
 @property (nonatomic, copy) void (^onStats)(void);      // the chart: statistics on / off
 @property (nonatomic, copy) void (^onTrackpad)(void);   // the trackpad: on / off
 @property (nonatomic, copy) void (^onLock)(void);       // the padlock: view only on / off
 @property (nonatomic, copy) void (^onDisconnect)(void);
 @property (nonatomic) IPDStreamMode streamMode;          // where the needle stands
+// The bitrate cap and the steps of this link, Mbit/s; 0: the host has no such setting, no button.
+- (void)setRate:(int)mbit steps:(NSArray<NSNumber *> *)steps;
 @property (nonatomic) BOOL statsShown;                   // the chart is lit
 @property (nonatomic) BOOL trackpad;                     // the trackpad is lit
 @property (nonatomic) BOOL locked;                       // view only: the padlock shut and lit, keyboard and trackpad dimmed

@@ -54,6 +54,18 @@ Open work. What was done, with the measurements behind it: [CHANGELOG.md](CHANGE
   after 3 s of it, up after 60 s of calm, at most once a minute; the network stays with the host's rate
   control. The speedometer shows "auto" in place of the needle. (The decoder's limits and 1/120 capture
   were measured and done: CHANGELOG 2026-12-20/21.)
+  2026-12-22: that signal does not work (the layer is never "not ready", even when the decoder fails), and
+  over the cable 1664×1248 at 60 fps held in tests: put off for the cable; for Wi-Fi the network is the limit.
+- **Bitrate over Wi-Fi**: 8 stays the default, 14 and 20 are choices. Measured 2026-12-22 (iPad 4, 1664×1248, the
+  Mac on Wi-Fi too, seconds with moving video, one run each):
+  - 14 against 8 (151 and 123 s, one after the other): median latency 19.6 and 14.6 ms, p95 85 and 78 ms, 7.5
+    and 6.8 frames lost a minute, the rate cut 6.4 and 4.4 times a minute, at the cap 78 and 89 % of the time;
+  - 20 against 8 (168 and 118 s): 23 and 14.5 ms, p95 89 and 77 ms, 5 and 9 frames lost in all, cut 14 and 2.5
+    times a minute; at the cap about half of the time, 14.6 Mbit/s really sent.
+  Pauses of ~100 ms come at every step, with AirDrop off as well as on "Contacts Only"; cause unknown. Open: 20
+  with the computer on Ethernet.
+- **A step above 40 Mbit/s over the cable** (low priority): first `decode-bench` on the iPad at 40, 50 and 60 Mbit/s,
+  1664×1248 and 1408×1056; only if a frame stays well within 16.7 ms.
 - **HEVC** (A9+ with iOS 11+): not for the iPad 4.
 - **A Safari mode** (MJPEG over HTTP, Wi-Fi only, unencrypted — the screen is visible on the network; off by
   default, access by a one-time code): a probe on iOS 10.3.4 first, or not at all?

@@ -3,6 +3,18 @@
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
 ### 2026-12-22
+- **The picture is sharp at once after the app comes back from the background (host).** With the app hidden no
+  frame was confirmed, which counted as congestion: the bitrate sank to 2 Mbit/s and climbed back for half a
+  minute after the return. While the iPad answers but shows nothing, the rate now stays.
+- **The bitrate cap is a setting (host and client):** a button on the floating panel steps it in the running
+  session (STREAM_RATE): 8, 20, 40 Mbit/s over the cable, 8, 14, 20 over Wi-Fi. The defaults stay 20 and 8, each
+  link keeps its own choice, and the host still goes below the cap on congestion. Older hosts: no button.
+- **A short freeze of the computer no longer costs frames and sharpness over the cable (host).** The Mac
+  itself stops for 60-150 ms when busy (a program apart from USB and the iPad stopped at the same moments);
+  the 3-frame queue overflowed, 4-5 frames were lost and the bitrate cut by 30 % for seconds. Over the cable
+  the queue now holds 8 frames (~130 ms; empty while all is well) and only three bad seconds in a row cut
+  the bitrate. Wi-Fi is unchanged. The regular pauses, every ~55 s, came with a video tab of Yandex Browser:
+  the same video in Safari ran 5 minutes at 1664×1248, 60 fps, without a lost frame.
 - **WindowServer crash on a host restart (macOS host).** Restarting the host with an iPad connected removed
   the virtual display and made it again a second later; WindowServer hit the same menu-bar assert as on
   2026-12-12 and 12-15 and took the whole login session down (12:41). The 3 s pause between displays was
@@ -15,6 +27,10 @@ What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
   later loss could break the picture into stripes (acknowledgements of the old encoder's long-term
   references reached the new one, whose tokens start over: they are tagged with the encoder's generation
   now, ipd_ltr.h, tested). Checked on the device: dozens of taps, the picture comes back every time.
+- **Pauses of the stream over the cable are timed (client, R4 033):** a host log line tells waiting for data
+  from the display layer and the handling of a message ("pauses over 40 ms in 10 s"). 1664×1248 at up to
+  40 Mbit/s, 5.5 minutes: the layer took a frame in 5 ms at most and was never "not ready"; five pauses of
+  71-84 ms were all waiting for data, 54-56 s apart. Cause not found yet.
 - **The display layer is watched (client, R4 033 step 1):** a host log line when it was not ready for more
   frames ("display 10 s / 60 s"). So far 0 of ~1500 frames a minute, also at 1664×1248 with video.
 - **Coarser keyframes, decoded 11 ms faster (macOS host, R4 028).** A keyframe the host forces (after a

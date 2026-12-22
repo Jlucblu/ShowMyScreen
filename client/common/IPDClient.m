@@ -1,5 +1,6 @@
 #import "IPDClient.h"
 #include "IPDLayerWatch.h"
+#include "IPDStallWatch.h"
 #include "IPDUdpWatch.h"
 #import "IPDAudioPlayer.h"
 #import "IPDSecure.h"
@@ -22,9 +23,9 @@
 #define IPD_PROTOCOL_VERSION 2
 enum {
     C2H_HELLO = 0x01, C2H_FRAME_SHOWN = 0x02, C2H_PONG = 0x03, C2H_KEYFRAME_REQ = 0x04, C2H_POINTER = 0x05, C2H_SCROLL = 0x06, C2H_AUDIO_MODE = 0x07, C2H_KEY_TEXT = 0x08, C2H_KEY = 0x09,
-    C2H_SEC_HELLO = 0x10, C2H_SEC_NONCE = 0x11, C2H_SEC_CONFIRM = 0x12, C2H_IDENTITY = 0x13, C2H_BUSY = 0x14, C2H_UDP = 0x15, C2H_UDP_OFF = 0x16, C2H_NACK = 0x17, C2H_LOG = 0x18, C2H_WAKE = 0x19, C2H_LEAVING = 0x1A, C2H_STREAM_MODE = 0x1B, C2H_DISPLAY_MODE = 0x1C, C2H_POINTER_REL = 0x1D, C2H_INPUT_LOCK = 0x1E,
+    C2H_SEC_HELLO = 0x10, C2H_SEC_NONCE = 0x11, C2H_SEC_CONFIRM = 0x12, C2H_IDENTITY = 0x13, C2H_BUSY = 0x14, C2H_UDP = 0x15, C2H_UDP_OFF = 0x16, C2H_NACK = 0x17, C2H_LOG = 0x18, C2H_WAKE = 0x19, C2H_LEAVING = 0x1A, C2H_STREAM_MODE = 0x1B, C2H_DISPLAY_MODE = 0x1C, C2H_POINTER_REL = 0x1D, C2H_INPUT_LOCK = 0x1E, C2H_STREAM_RATE = 0x1F,
     H2C_CONFIG = 0x81, H2C_FRAME = 0x82, H2C_PING = 0x83, H2C_STATS = 0x84, H2C_AUDIO_CONFIG = 0x85, H2C_AUDIO = 0x86, H2C_AUDIO_STATE = 0x87,
-    H2C_SEC_HELLO = 0x90, H2C_SEC_NONCE = 0x91, H2C_SEC_CONFIRM = 0x92, H2C_IDENTITY = 0x93, H2C_BUSY = 0x88, H2C_UDP_READY = 0x89, H2C_SLEEP = 0x8A, H2C_INPUT_UDP = 0x8B, H2C_STREAM_MODE = 0x8C, H2C_DISPLAY_MODE = 0x8D, H2C_NOT_ALLOWED = 0x8E, H2C_INPUT_LOCK = 0x8F,
+    H2C_SEC_HELLO = 0x90, H2C_SEC_NONCE = 0x91, H2C_SEC_CONFIRM = 0x92, H2C_IDENTITY = 0x93, H2C_BUSY = 0x88, H2C_UDP_READY = 0x89, H2C_SLEEP = 0x8A, H2C_INPUT_UDP = 0x8B, H2C_STREAM_MODE = 0x8C, H2C_DISPLAY_MODE = 0x8D, H2C_NOT_ALLOWED = 0x8E, H2C_INPUT_LOCK = 0x8F, H2C_STREAM_RATE = 0x94,
 };
 
 static double nowSec(void) { return CACurrentMediaTime(); }
@@ -119,6 +120,7 @@ static uint16_t socketPort(const struct sockaddr_storage *addr) {
     pthread_mutex_t _upLock;
     pthread_mutex_t _decodeLock;      // one frame into the decoder at a time (TCP and UDP hand over)
     IPDLayerWatch _layerWatch;        // under _decodeLock: is the display layer keeping up (host log)
+    IPDStallWatch _stallWatch;        // under _decodeLock: where the stream over the cable stops (host log)
     int _udpFd;                       // under _upLock: the media socket, -1 without one
     struct sockaddr_storage _udpHost; // set before _udpHostKnown
     volatile BOOL _udpHostKnown;
@@ -332,6 +334,10 @@ static uint32_t clientMs(void) { return (uint32_t)(uint64_t)(nowSec() * 1000.0);
 
 - (void)sendDisplayMode:(uint8_t)mode {
     [self send:C2H_DISPLAY_MODE payload:&mode length:1];
+}
+
+- (void)sendStreamRate:(uint8_t)mbit {
+    [self send:C2H_STREAM_RATE payload:&mbit length:1];
 }
 
 - (void)sendInputLock:(BOOL)on {
@@ -924,6 +930,7 @@ static BOOL isLoopbackPeer(int fd) {
     _firstShown = NO;
     pthread_mutex_lock(&_decodeLock);
     ipd_layer_reset(&_layerWatch);
+    ipd_stall_reset(&_stallWatch);
     pthread_mutex_unlock(&_decodeLock);
     if (_fmt) { CFRelease(_fmt); _fmt = NULL; }
     pthread_mutex_lock(&_lock);
@@ -943,12 +950,14 @@ static BOOL isLoopbackPeer(int fd) {
     size_t cap = 1 << 20;
     uint8_t *buf = malloc(cap);
     for (;;) {
+        double readFrom = nowSec();
         uint8_t lenb[4];
         if (!readFully(fd, lenb, 4)) { [self logLater:[NSString stringWithFormat:@"session ended: read failed (%s)", strerror(errno)]]; break; }
         uint32_t len = rd32(lenb);
         if (len < 1 || len > (32u << 20)) { [self logLater:[NSString stringWithFormat:@"session ended: bad length %u", len]]; break; }
         if (len > cap) { cap = len; buf = realloc(buf, cap); }
         if (!readFully(fd, buf, len)) { [self logLater:[NSString stringWithFormat:@"session ended: read failed (%s)", strerror(errno)]]; break; }
+        double readAt = nowSec();
         if (secure) {
             if (len < 17 || !ipd_cipher_open(&_rx, buf, len)) { [self logLater:@"session ended: decryption failed"]; break; }
             len -= 16;
@@ -1027,6 +1036,18 @@ static BOOL isLoopbackPeer(int fd) {
                         });
                     }
                     break;
+                case H2C_STREAM_RATE:
+                    if (plen >= 2) {
+                        int mbit = pl[0], top = pl[1];
+                        NSMutableArray<NSNumber *> *steps = [NSMutableArray array];
+                        if (plen >= 5) for (int i = 2; i < 5; i++) [steps addObject:@(pl[i])];
+                        else for (NSNumber *s in @[@8, @20, @40]) if (s.intValue <= top) [steps addObject:s]; // a host of 2026-12-22
+                        BOOL wifi = secure ? YES : NO;
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if ([self.delegate respondsToSelector:@selector(ipdClientStreamRate:steps:wifi:)]) [self.delegate ipdClientStreamRate:mbit steps:steps wifi:wifi];
+                        });
+                    }
+                    break;
                 case H2C_DISPLAY_MODE:
                     if (plen >= 1) {
                         uint8_t mode = pl[0];
@@ -1058,6 +1079,13 @@ static BOOL isLoopbackPeer(int fd) {
                     break;
                 default: break;
             }
+        }
+        // over the cable, with sound (a packet every 10 ms, so a longer wait is a pause and not a still screen)
+        if (!secure && _audioEnabled) {
+            pthread_mutex_lock(&_decodeLock);
+            if (started) [self notePause:IPD_STALL_READ from:readFrom to:readAt];
+            if (started) [self notePause:IPD_STALL_HANDLE from:readAt to:nowSec()];
+            pthread_mutex_unlock(&_decodeLock);
         }
     }
     free(buf);
@@ -1339,6 +1367,12 @@ static void udpLog(void *ctx, const char *message) {
     NSLog(@"ipd: video %ux%u", rd16(p), rd16(p + 2));
 }
 
+// Under _decodeLock.
+- (void)notePause:(IPDStallKind)kind from:(double)from to:(double)to {
+    char line[240];
+    if (ipd_stall_note(&_stallWatch, kind, to - from, to, line, sizeof line)) [self remoteLog:@"%s", line];
+}
+
 - (void)handleFrame:(const uint8_t *)p length:(size_t)n {
     if (n < 5) return;
     uint32_t frameId = rd32(p);
@@ -1375,7 +1409,9 @@ static void udpLog(void *ctx, const char *message) {
     // R4 033, observing first: frames piling up in the layer (its decoder falling behind) show here
     char watchLine[160];
     if (ipd_layer_note(&_layerWatch, nowSec(), _layer.readyForMoreMediaData, watchLine, sizeof watchLine)) [self remoteLog:@"%s", watchLine];
+    double layerFrom = nowSec();
     [_layer enqueueSampleBuffer:sb];
+    [self notePause:IPD_STALL_LAYER from:layerFrom to:nowSec()];
     CFRelease(sb);
 
     // the frame id and when it went to the display, on our clock: the host matches it to the touch the frame

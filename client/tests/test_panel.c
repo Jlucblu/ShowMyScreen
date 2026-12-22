@@ -42,10 +42,19 @@ static void t_frames(void) {
     CHECK(big.y >= 12 && big.y + big.h <= H - 12);
 }
 
+static void t_rate_steps(void) {
+    const int cable[] = {8, 20, 40}, wifi[] = {8, 14, 20}, one[] = {8};
+    CHECK(ipd_rate_next(8, cable, 3) == 20 && ipd_rate_next(20, cable, 3) == 40 && ipd_rate_next(40, cable, 3) == 8);
+    CHECK(ipd_rate_next(8, wifi, 3) == 14 && ipd_rate_next(14, wifi, 3) == 20 && ipd_rate_next(20, wifi, 3) == 8);
+    CHECK(ipd_rate_next(8, one, 1) == 8);
+    CHECK(ipd_rate_next(12, cable, 3) == 20); // a host started with a cap of its own
+}
+
 int main(void) {
     t_nearest();
     t_fixed_side_wins();
     t_frames();
+    t_rate_steps();
     if (failures) { printf("%d check(s) failed\n", failures); return 1; }
     printf("panel: all passed\n");
     return 0;

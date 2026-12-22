@@ -31,8 +31,8 @@ static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
 @end
 
 @implementation IPDFloatingPanel {
-    NSArray<UIButton *> *_buttons;
-    UIButton *_speed, *_stats, *_pad, *_kb, *_lock;
+    NSArray<UIButton *> *_all, *_buttons; // every button; those shown now
+    UIButton *_speed, *_rate, *_stats, *_pad, *_kb, *_lock;
     UIImage *_speedImages[3];
     UIImage *_statsOn, *_statsOff, *_padOn, *_padOff, *_lockOn, *_lockOff;
     int _side;
@@ -58,6 +58,8 @@ static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
         _pad = [self button:_padOff action:@selector(trackpadTapped)];
         for (int p = 0; p < 3; p++) _speedImages[p] = icon(^(CGContextRef c, CGFloat s) { ipd_icon_speed(c, s, white.CGColor, p); });
         _speed = [self button:_speedImages[0] action:@selector(speedTapped)];
+        _rate = [self button:nil action:@selector(rateTapped)];
+        _rate.hidden = YES; // until the host says it has the setting
         // two clear states, as in sketch 004: on — a blue icon on a lit circle, off — a plain white icon
         UIColor *blue = rgb(0x62b8ff);
         _statsOn = icon(^(CGContextRef c, CGFloat s) { ipd_icon_stats_on(c, s, blue.CGColor); });
@@ -69,9 +71,27 @@ static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
         _lock = [self button:_lockOff action:@selector(lockTapped)];
         UIColor *red = [UIColor colorWithRed:1 green:0x50 / 255.0 blue:0x48 / 255.0 alpha:1];
         UIButton *off = [self button:icon(^(CGContextRef c, CGFloat s) { ipd_icon_power(c, s, red.CGColor); }) action:@selector(disconnectTapped)];
-        _buttons = @[menu, kb, _pad, _speed, _stats, _lock, off];
+        _all = @[menu, kb, _pad, _speed, _rate, _stats, _lock, off];
+        _buttons = [self present];
     }
     return self;
+}
+
+- (NSArray<UIButton *> *)present {
+    return [_all filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(UIButton *b, NSDictionary *_) { return !b.hidden; }]];
+}
+
+- (void)setRate:(int)mbit steps:(NSArray<NSNumber *> *)steps {
+    BOOL had = !_rate.hidden;
+    _rate.hidden = mbit <= 0;
+    if (mbit > 0) [_rate setImage:icon(^(CGContextRef c, CGFloat s) {
+        int v[3], n = 0;
+        for (NSNumber *x in steps) if (n < 3) v[n++] = x.intValue;
+        ipd_icon_rate(c, s, UIColor.whiteColor.CGColor, mbit, v, n);
+    }) forState:UIControlStateNormal];
+    if (had == !_rate.hidden) return;
+    _buttons = [self present];
+    if (self.shown) [self showAtSide:_side]; // the panel is open: laid out anew with or without the button
 }
 
 - (UIButton *)button:(UIImage *)img action:(SEL)sel {
@@ -209,6 +229,7 @@ static int needle(IPDStreamMode m) { return m == IPDStreamLowLatency ? 2 : m == 
 - (void)menuTapped { if (self.onMenu) self.onMenu(); }
 - (void)keyboardTapped { if (self.onKeyboard) self.onKeyboard(); }
 - (void)speedTapped { if (self.onStreamMode) self.onStreamMode(); }
+- (void)rateTapped { if (self.onRate) self.onRate(); }
 - (void)statsTapped { if (self.onStats) self.onStats(); }
 - (void)trackpadTapped { if (self.onTrackpad) self.onTrackpad(); }
 - (void)lockTapped { if (self.onLock) self.onLock(); }

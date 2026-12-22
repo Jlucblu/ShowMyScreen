@@ -34,6 +34,8 @@ pub mod c2h {
     pub const POINTER_REL: u8 = 0x1D;
     /// u8 1: lock input on the iPad's side (view only), 0: lift it; the computer's own lock stays
     pub const INPUT_LOCK: u8 = 0x1E;
+    /// u8 the highest bitrate the user wants, Mbit/s: one of the steps in the host's STREAM_RATE
+    pub const STREAM_RATE: u8 = 0x1F;
 }
 
 pub mod h2c {
@@ -62,6 +64,8 @@ pub mod h2c {
     /// u8 flags (bit 0 locked on the iPad, bit 1 locked on the computer): after HELLO and on every change;
     /// input is dropped while either is set
     pub const INPUT_LOCK: u8 = 0x8F;
+    /// u8 the bitrate cap in effect, Mbit/s · u8 the highest step · u8[3] the steps of this link: after HELLO and on every change
+    pub const STREAM_RATE: u8 = 0x94;
 }
 
 /// Writes a message with a single write to avoid small packets.

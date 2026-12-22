@@ -13,6 +13,8 @@
 
 static NSString *const kStatsHiddenKey = @"statsHidden";
 static NSString *const kLowLatencyKey = @"lowLatency"; // before the stream modes: YES = low latency
+static NSString *const kStreamRateKey = @"streamRate";   // the bitrate cap chosen for the cable, Mbit/s (none: the host's own)
+static NSString *const kStreamRateWifiKey = @"streamRateWifi"; // and for Wi-Fi
 static NSString *const kStreamModeKey = @"streamMode";   // IPDStreamMode
 static NSString *const kTrackpadKey = @"trackpad";       // BOOL: one finger moves the cursor as on a trackpad
 static NSString *const kPointerSpeedKey = @"pointerSpeed"; // float: 0 slow, 1 fast
@@ -52,6 +54,10 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     BOOL _audioModeKnown;
     BOOL _lockAwait; // our lock was sent and the host has not reported it yet: its older reports do not count
     BOOL _lockMine, _lockHost; // view only: set here (kept for the app's life) / on the computer (the iPad cannot lift it)
+    int _rate; // the bitrate cap in effect, Mbit/s (0: the host has no such setting)
+    NSArray<NSNumber *> *_rateSteps; // the steps this link offers
+    BOOL _rateWifi;  // ...and which link it is: each has its own choice
+    BOOL _rateAsked; // a tap waits for the host's answer: tell the result
     int _displayMode; // what the iPad shows: -1 unknown (no session, or the host cannot switch), 0 second display, 1 mirroring
     UIControl *_sleepView;  // covers everything while the computer's screens sleep
     BOOL _dark;
@@ -195,6 +201,7 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     _panel.onMenu = ^{ [weakSelf panelMenu]; };
     _panel.onKeyboard = ^{ IPDViewController *s = weakSelf; [s->_panel hide]; [s showKeyboard]; };
     _panel.onStreamMode = ^{ [weakSelf panelNextStreamMode]; };
+    _panel.onRate = ^{ [weakSelf panelNextRate]; };
     _panel.onStats = ^{ IPDViewController *s = weakSelf; [s setStatsShown:s->_statsHidden]; };
     _panel.onDisconnect = ^{ [weakSelf panelDisconnect]; };
     _panel.trackpad = _mouse.trackpad;
@@ -342,6 +349,29 @@ static const NSTimeInterval kBackgroundGrace = 30;
     IPDStreamMode next = m == IPDStreamQuality ? IPDStreamBalanced : m == IPDStreamBalanced ? IPDStreamLowLatency : IPDStreamQuality;
     _picker.streamMode = next; // the menu's speedometer too
     [self setStreamMode:next];
+}
+
+- (void)panelNextRate {
+    int steps[3], n = 0;
+    for (NSNumber *x in _rateSteps) if (n < 3) steps[n++] = x.intValue;
+    if (!_rate || !n) return;
+    int next = ipd_rate_next(_rate, steps, n);
+    [NSUserDefaults.standardUserDefaults setInteger:next forKey:_rateWifi ? kStreamRateWifiKey : kStreamRateKey];
+    _rateAsked = YES;
+    [_client sendStreamRate:(uint8_t)next];
+}
+
+- (void)ipdClientStreamRate:(int)mbit steps:(NSArray<NSNumber *> *)steps wifi:(BOOL)wifi {
+    BOOL first = _rate == 0;
+    _rate = mbit;
+    _rateSteps = steps;
+    _rateWifi = wifi;
+    [_panel setRate:mbit steps:steps];
+    if (_rateAsked) [self showToast:[NSString stringWithFormat:NSLocalizedString(@"Stream: up to %d Mbit/s", nil), mbit]];
+    _rateAsked = NO;
+    // a new session starts with the host's own cap: the one chosen for this link goes out once
+    int want = (int)[NSUserDefaults.standardUserDefaults integerForKey:wifi ? kStreamRateWifiKey : kStreamRateKey];
+    if (first && want != mbit && [steps containsObject:@(want)]) [_client sendStreamRate:(uint8_t)want];
 }
 
 - (void)setTrackpad:(BOOL)on {
@@ -717,6 +747,10 @@ static const NSTimeInterval kBackgroundGrace = 30;
     if (_picker.connected) _sessionEndedAt = [NSDate date];
     _picker.connected = NO;
     _displayMode = -1; // the next computer says whether it can switch
+    _rate = 0; // and whether it has the bitrate cap
+    _rateSteps = nil;
+    _rateAsked = NO;
+    [_panel setRate:0 steps:nil];
     _picker.displayMode = -1;
     _lockHost = NO; // the next computer says whether it holds a lock
     [self applyLock];

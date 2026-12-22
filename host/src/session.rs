@@ -55,6 +55,17 @@ use std::time::Duration;
 /// Frame queue between the encoder and the socket. Deliberately small: if the link falls behind,
 /// it is better to drop frames and request a keyframe than to accumulate latency.
 const QUEUE_DEPTH: usize = 3;
+/// Over the cable a stop is short and leaves the link free: the computer itself freezes for 60-150 ms when
+/// busy (measured 2026-12-22: a program apart from USB and the iPad stopped at the same moments). ~130 ms of
+/// frames wait it out and go at once after it, instead of 4-5 lost ones; while all is well the queue is empty.
+const QUEUE_DEPTH_USB: usize = 8;
+
+fn queue_depth(link: crate::hub::Link) -> usize {
+    match link {
+        crate::hub::Link::Usb => QUEUE_DEPTH_USB,
+        crate::hub::Link::Net => QUEUE_DEPTH,
+    }
+}
 /// ~5 ms per packet: about 0.3 s of slack before audio is dropped.
 const AUDIO_QUEUE_DEPTH: usize = 64;
 /// When to ping the client. Over Wi-Fi tiny pings keep the iPad's radio from dozing (a dozing radio
@@ -92,7 +103,8 @@ impl PingPlan {
 }
 
 /// Adaptive bitrate: back off fast when frames pile up, creep back up when the link is calm.
-/// Over USB the link never congests, so it simply stays at the maximum.
+/// Over USB the link hardly ever congests: one bad second is the computer's own hiccup, and cutting the rate
+/// only blurs the picture for seconds after it; only `bad_needed` bad seconds in a row back off.
 ///
 /// Wi-Fi tells congestion from radio bursts by the RTT: a queue (ours, the router's, the iPad's) slows the
 /// pings down with the video, while a burst of interference loses packets and leaves the pings fast. Lost
@@ -110,6 +122,9 @@ struct RateControl {
     backoff: u32,
     grow: u32,
     calm_needed: u32,
+    /// congested seconds in a row, and how many it takes to back off
+    bad: u32,
+    bad_needed: u32,
     /// Wi-Fi: RTT medians of the last windows (the baseline is their minimum) and which of the last
     /// windows lost a frame
     wifi: bool,
@@ -138,6 +153,8 @@ impl RateControl {
             backoff: 70,
             grow: 15,
             calm_needed: 2,
+            bad: 0,
+            bad_needed: 3,
             wifi: false,
             rtts: VecDeque::new(),
             losses: VecDeque::new(),
@@ -151,7 +168,15 @@ impl RateControl {
 
     fn for_wifi(max: u32) -> Self {
         // Wi-Fi blips are frequent and short: back off gently and climb back quickly
-        RateControl { congested_ms: 100.0, calm_ms: 50.0, backoff: 80, grow: 20, calm_needed: 1, wifi: true, ..Self::new(max) }
+        RateControl { congested_ms: 100.0, calm_ms: 50.0, backoff: 80, grow: 20, calm_needed: 1, bad_needed: 1, wifi: true, ..Self::new(max) }
+    }
+
+    /// The user chose another cap: it takes effect at once, a jam brings the rate down again.
+    fn set_max(&mut self, max: u32) {
+        self.max = max;
+        self.cur = max;
+        self.calm = 0;
+        self.bad = 0;
     }
 
     /// Called once per second with the window just measured; returns a new target if it changed.
@@ -159,17 +184,28 @@ impl RateControl {
         if w.frames < 10 {
             return None; // static screen: nothing to judge
         }
+        // The iPad answers but confirms no frame at all: it shows no video now (the app is in the background).
+        // Nothing to judge: the rate stays for its return (it sank to 2 Mbit/s, and the picture was soft for
+        // half a minute after coming back, 2026-12-22 13:46).
+        if w.acked == 0 && w.overflow == 0 && w.pong_age_ms <= 1000.0 {
+            self.bad = 0;
+            self.calm = 0;
+            return None;
+        }
         // silence is congestion too: few frames confirmed, or pings no longer answered
         let starving = w.acked * 2 < w.frames || w.pong_age_ms > 1000.0;
         let next = if self.wifi && w.rtt_ms > 0.0 {
             self.wifi_next(w, starving)
         } else if w.dropped > 0 || w.overflow > 0 || w.p95_ms > self.congested_ms || starving {
             self.calm = 0;
-            (self.cur * self.backoff / 100).max(self.floor())
+            self.bad += 1;
+            if self.bad >= self.bad_needed { (self.cur * self.backoff / 100).max(self.floor()) } else { self.cur }
         } else if w.p95_ms < self.calm_ms {
+            self.bad = 0;
             self.calm += 1;
             if self.calm >= self.calm_needed { (self.cur * (100 + self.grow) / 100).min(self.max) } else { self.cur }
         } else {
+            self.bad = 0;
             self.calm = 0;
             self.cur
         };
@@ -209,6 +245,37 @@ impl RateControl {
             self.calm += 1;
             if self.calm >= self.calm_needed { (self.cur * (100 + self.grow) / 100).min(self.max) } else { self.cur }
         }
+    }
+}
+
+/// The steps of the bitrate cap the client offers, Mbit/s. Over Wi-Fi lower ones: at 20 the rate held only half
+/// of the time with the computer on Wi-Fi too (measured 2026-12-22), a better network may carry it.
+fn rate_steps(wifi: bool) -> [u8; 3] {
+    if wifi { [8, 14, 20] } else { [8, 20, 40] }
+}
+
+/// STREAM_RATE for the client: the cap in effect, the highest step, the steps.
+fn rate_msg(cap: u32, wifi: bool) -> [u8; 5] {
+    let [a, b, c] = rate_steps(wifi);
+    [(cap / 1000).min(255) as u8, c, a, b, c]
+}
+
+/// The user's bitrate cap (STREAM_RATE), handed from the reader to the writer; 0: not chosen.
+#[derive(Default)]
+struct RateAsk {
+    want: AtomicU8,
+    changed: AtomicBool,
+}
+
+/// The bitrate cap in kbit/s for what the user wants: a step of this link, or the options' own cap (0: nothing
+/// chosen; or a step of the other link).
+fn rate_cap(want: u8, wifi: bool, kbps: u32, wifi_kbps: u32) -> u32 {
+    if rate_steps(wifi).contains(&want) {
+        want as u32 * 1000
+    } else if wifi {
+        kbps.min(wifi_kbps)
+    } else {
+        kbps
     }
 }
 
@@ -708,7 +775,7 @@ pub fn run(
     if waiting {
         eprintln!("{} screen unlocked: starting the stream", wall_clock());
     }
-    let (tx, rx) = sync_channel(QUEUE_DEPTH);
+    let (tx, rx) = sync_channel(queue_depth(link));
     pipe.sink.attach(tx);
     pipe.stream.request_keyframe(); // a reused pipeline re-sends its last image as a keyframe
     let (sink, stream): (&Sink, &dyn Stream) = (&pipe.sink, &*pipe.stream);
@@ -740,6 +807,7 @@ pub fn run(
         peer: peer_addr,
         input: pointer,
         size: StreamSize { full, cur: Mutex::new((params.width, params.height)), changed: AtomicBool::new(false) },
+        rate: RateAsk::default(),
     };
     let alive = AtomicBool::new(true);
     let stats = Mutex::new(Stats {
@@ -762,7 +830,7 @@ pub fn run(
         });
         let inp = sc.spawn(|| input_loop(&media, &stats, &writer, &alive));
         let post = sc.spawn(|| crate::input::post(pointer_rx, stream, &alive));
-        let res = writer_loop(&writer, rx, sink, stream, &stats, &alive, &params, &media.size, hello.russian, &udp, wifi_kbps, &audio, &mut audio_seen);
+        let res = writer_loop(&writer, rx, sink, stream, &stats, &alive, &params, &media.size, &media.rate, hello.russian, &udp, wifi_kbps, &audio, &mut audio_seen);
         alive.store(false, Ordering::SeqCst);
         writer.lock().unwrap().conn.shutdown_conn();
         let rres = rd.join().unwrap_or_else(|_| bail!("reader thread panicked"));
@@ -845,6 +913,8 @@ struct Media<'a> {
     input: PointerPath,
     /// the stream's size (STREAM_MODE changes it during the session)
     size: StreamSize,
+    /// the bitrate cap the user wants (STREAM_RATE)
+    rate: RateAsk,
 }
 
 /// Datagrams from the client on the media socket: pointer moves, frame acknowledgements and NACKs. They
@@ -998,6 +1068,7 @@ fn writer_loop(
     alive: &AtomicBool,
     p: &StreamParams,
     size: &StreamSize,
+    rate_ask: &RateAsk,
     client_ru: bool,
     udp: &Mutex<Option<UdpTx>>,
     wifi_kbps: u32,
@@ -1014,7 +1085,9 @@ fn writer_loop(
     let mut ping = if wifi { PingPlan::wifi() } else { PingPlan::usb() };
     let t_start = std::time::Instant::now();
     let mut first_frame = true;
-    let mut rate = if wifi { RateControl::for_wifi(p.bitrate_kbps.min(wifi_kbps)) } else { RateControl::new(p.bitrate_kbps) };
+    let cap = rate_cap(0, wifi, p.bitrate_kbps, wifi_kbps);
+    let mut rate = if wifi { RateControl::for_wifi(cap) } else { RateControl::new(cap) };
+    send(w, h2c::STREAM_RATE, &[&rate_msg(cap, wifi)])?; // the client answers with its user's choice, if any
     stream.set_bitrate(rate.cur); // Wi-Fi starts at its own cap (the pipeline may come from a USB session)
 
     let mut silence = SilenceGate::default(); // Wi-Fi: no video while the client does not answer
@@ -1049,6 +1122,16 @@ fn writer_loop(
             eprintln!("{} display: {}{}", wall_clock(), if m { "mirroring the computer's screen" } else { "second display" },
                 if m != want { " (the switch failed)" } else { "" });
             send(w, h2c::DISPLAY_MODE, &[&[m as u8]])?;
+        }
+        if rate_ask.changed.swap(false, Ordering::SeqCst) {
+            let want = rate_ask.want.load(Ordering::SeqCst);
+            let cap = rate_cap(want, wifi, p.bitrate_kbps, wifi_kbps);
+            if cap != rate.max {
+                rate.set_max(cap);
+                stream.set_bitrate(cap);
+            }
+            eprintln!("{} bitrate cap: {} Mbit/s (asked {want})", wall_clock(), cap / 1000);
+            send(w, h2c::STREAM_RATE, &[&rate_msg(cap, wifi)])?;
         }
         if INPUT_LOCK.changed(&mut lock_seen) {
             let f = INPUT_LOCK.flags();
@@ -1405,6 +1488,10 @@ fn reader_loop(
                 }
                 crate::keys::press(stream, hid, mods);
             }
+            c2h::STREAM_RATE if !p.is_empty() => {
+                media.rate.want.store(p[0], Ordering::SeqCst); // the writer applies it and answers
+                media.rate.changed.store(true, Ordering::SeqCst);
+            }
             c2h::INPUT_LOCK if !p.is_empty() => {
                 INPUT_LOCK.set_client(p[0] == 1); // the writer tells the iPad what is in effect
             }
@@ -1512,8 +1599,10 @@ mod tests {
     fn rate_control_backs_off_and_recovers() {
         let mut rc = RateControl::new(20000);
         assert_eq!(rc.update(w(58, 20.0, 0)), None); // already at max
+        assert_eq!(rc.update(w(58, 150.0, 0)), None); // one bad second, or two: held
+        assert_eq!(rc.update(w(58, 150.0, 0)), None);
         assert_eq!(rc.update(w(58, 150.0, 0)), Some(14000));
-        assert_eq!(rc.update(w(58, 30.0, 2)), Some(9800)); // dropped frames
+        assert_eq!(rc.update(w(58, 30.0, 2)), Some(9800)); // dropped frames, still going on
         assert_eq!(rc.update(w(3, 500.0, 0)), None); // too few frames to judge
         assert_eq!(rc.update(w(58, 20.0, 0)), None); // first calm second
         assert_eq!(rc.update(w(58, 20.0, 0)), Some(11270));
@@ -1525,6 +1614,83 @@ mod tests {
             rc.update(w(58, 300.0, 0));
         }
         assert_eq!(rc.cur, RateControl::MIN_KBPS);
+    }
+
+    /// 2026-12-22, the cable at 40 Mbit/s: a freeze of the computer every 55 s cost 4-5 frames and a cut each
+    #[test]
+    fn a_hiccup_over_the_cable_keeps_the_rate_and_a_steady_jam_cuts_it() {
+        let mut rc = RateControl::new(40000);
+        let hiccup = Window { overflow: 1, ..w(55, 5.0, 5) };
+        for _ in 0..10 {
+            assert_eq!(rc.update(hiccup), None);
+            assert_eq!(rc.update(hiccup), None); // split over two seconds
+            for _ in 0..3 {
+                assert_eq!(rc.update(w(60, 1.0, 0)), None);
+            }
+        }
+        assert_eq!(rc.cur, 40000);
+        for _ in 0..5 {
+            rc.update(hiccup);
+        }
+        assert_eq!(rc.cur, 13720, "from the third bad second on, a cut each");
+    }
+
+    #[test]
+    fn an_app_in_the_background_keeps_the_rate() {
+        let hidden = Window { acked: 0, rtt_ms: 1.5, ..w(60, 0.0, 0) };
+        for mut rc in [RateControl::new(20000), RateControl::for_wifi(8000)] {
+            let before = rc.cur;
+            for _ in 0..30 {
+                assert_eq!(rc.update(hidden), None);
+            }
+            assert_eq!(rc.cur, before);
+            // a dead link is another matter: no answers either
+            for _ in 0..5 {
+                rc.update(Window { pong_age_ms: 2500.0, ..hidden });
+            }
+            assert!(rc.cur < before);
+        }
+        // and so is a jam that still lets a few frames through
+        let mut rc = RateControl::new(20000);
+        for _ in 0..4 {
+            rc.update(Window { acked: 5, ..hidden });
+        }
+        assert!(rc.cur < 20000);
+    }
+
+    #[test]
+    fn the_users_bitrate_cap_is_a_step_of_the_link() {
+        // the cable: its steps; the options without a choice or with an unknown one
+        for (want, cap) in [(0, 20000), (8, 8000), (20, 20000), (40, 40000), (14, 20000), (200, 20000)] {
+            assert_eq!(rate_cap(want, false, 20000, 8000), cap, "asked {want}");
+        }
+        // Wi-Fi: its own; a choice made for the cable (an older client sends it) gives the default
+        for (want, cap) in [(0, 8000), (8, 8000), (14, 14000), (20, 20000), (40, 8000), (200, 8000)] {
+            assert_eq!(rate_cap(want, true, 20000, 8000), cap, "asked {want}");
+        }
+        assert_eq!(rate_msg(8000, true), [8, 20, 8, 14, 20]);
+        assert_eq!(rate_msg(20000, false), [20, 40, 8, 20, 40]);
+    }
+
+    #[test]
+    fn a_new_cap_takes_effect_at_once() {
+        let mut rc = RateControl::new(20000);
+        rc.set_max(40000);
+        assert_eq!(rc.cur, 40000);
+        assert_eq!(rc.update(w(60, 1.0, 0)), None);
+        rc.set_max(8000);
+        assert_eq!(rc.cur, 8000);
+        for _ in 0..10 {
+            rc.update(w(60, 1.0, 0));
+        }
+        assert_eq!(rc.cur, 8000, "never above the cap");
+    }
+
+    #[test]
+    fn the_cable_waits_out_a_longer_stop_than_wifi() {
+        assert_eq!(queue_depth(crate::hub::Link::Net), 3);
+        let ms = queue_depth(crate::hub::Link::Usb) * 1000 / 60;
+        assert!((120..=150).contains(&ms), "{ms} ms");
     }
 
     #[test]

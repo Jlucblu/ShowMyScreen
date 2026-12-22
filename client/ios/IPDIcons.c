@@ -48,6 +48,40 @@ void ipd_icon_keyboard(CGContextRef c, CGFloat s, CGColorRef color) {
     CGContextFillPath(c);
 }
 
+// Bold text in the context's fill colour, centred on cx, its baseline at y (the context is y-down).
+static void draw_text(CGContextRef c, CFStringRef text, CGFloat size, CGFloat cx, CGFloat y) {
+    CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontEmphasizedSystem, size, NULL);
+    CFStringRef keys[] = {kCTFontAttributeName, kCTForegroundColorFromContextAttributeName};
+    CFTypeRef vals[] = {font, kCFBooleanTrue};
+    CFDictionaryRef attr = CFDictionaryCreate(NULL, (const void **)keys, (const void **)vals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFAttributedStringRef as = CFAttributedStringCreate(NULL, text, attr);
+    CTLineRef line = CTLineCreateWithAttributedString(as);
+    double width = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+    CGContextSaveGState(c);
+    CGContextSetTextMatrix(c, CGAffineTransformMakeScale(1, -1));
+    CGContextSetTextPosition(c, cx - width / 2, y);
+    CTLineDraw(line, c);
+    CGContextRestoreGState(c);
+    CFRelease(line);
+    CFRelease(as);
+    CFRelease(attr);
+    CFRelease(font);
+}
+
+void ipd_icon_rate(CGContextRef c, CGFloat s, CGColorRef color, int mbit, const int *steps, int n) {
+    CGContextSetFillColorWithColor(c, color);
+    CFStringRef num = CFStringCreateWithFormat(NULL, NULL, CFSTR("%d"), mbit);
+    draw_text(c, num, 0.54 * s, 0.5 * s, 0.6 * s);
+    CFRelease(num);
+    CGColorRef faint = CGColorCreateCopyWithAlpha(color, CGColorGetAlpha(color) * 0.35);
+    const CGFloat w = 0.24 * s, gap = 0.06 * s, h = 0.09 * s, y = 0.76 * s, x0 = 0.5 * s - (n * w + (n - 1) * gap) / 2;
+    for (int i = 0; i < n; i++) {
+        CGContextSetFillColorWithColor(c, steps[i] <= mbit ? color : faint);
+        CGContextFillRect(c, CGRectMake(x0 + i * (w + gap), y, w, h));
+    }
+    CGColorRelease(faint);
+}
+
 void ipd_icon_speed(CGContextRef c, CGFloat s, CGColorRef color, int position) {
     CGFloat cx = 0.5 * s, cy = 0.64 * s, r = 0.4 * s, lw = 0.07 * s;
     CGContextSetStrokeColorWithColor(c, color);
@@ -68,22 +102,7 @@ void ipd_icon_speed(CGContextRef c, CGFloat s, CGColorRef color, int position) {
     CGContextStrokePath(c);
     if (position == IPD_SPEED_AUTO) {
         // the automatic mode: "auto" in place of the needle
-        CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontEmphasizedSystem, 0.23 * s, NULL);
-        CFStringRef keys[] = {kCTFontAttributeName, kCTForegroundColorFromContextAttributeName};
-        CFTypeRef vals[] = {font, kCFBooleanTrue};
-        CFDictionaryRef attr = CFDictionaryCreate(NULL, (const void **)keys, (const void **)vals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        CFAttributedStringRef as = CFAttributedStringCreate(NULL, CFSTR("auto"), attr);
-        CTLineRef line = CTLineCreateWithAttributedString(as);
-        double width = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
-        CGContextSaveGState(c);
-        CGContextSetTextMatrix(c, CGAffineTransformMakeScale(1, -1)); // the context is y-down
-        CGContextSetTextPosition(c, cx - width / 2, cy - 0.02 * s);
-        CTLineDraw(line, c);
-        CGContextRestoreGState(c);
-        CFRelease(line);
-        CFRelease(as);
-        CFRelease(attr);
-        CFRelease(font);
+        draw_text(c, CFSTR("auto"), 0.23 * s, cx, cy - 0.02 * s);
         return;
     }
     // the needle, on the tick of the position (out of range: clamped)

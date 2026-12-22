@@ -17,6 +17,8 @@ void ipd_icon_keyboard(CGContextRef c, CGFloat s, CGColorRef color);
 // right: position 0 left (full sharpness), 1 the top (balance), 2 right (low latency, the smallest stream);
 // IPD_SPEED_AUTO: the automatic mode.
 void ipd_icon_speed(CGContextRef c, CGFloat s, CGColorRef color, int position);
+// The bitrate cap: its number (Mbit/s) over the steps of this link, lit up to it (at most 3).
+void ipd_icon_rate(CGContextRef c, CGFloat s, CGColorRef color, int mbit, const int *steps, int n);
 // A gear: the menu (the floating panel's first button).
 void ipd_icon_gear(CGContextRef c, CGFloat s, CGColorRef color);
 // A trackpad with a finger's dot: the pointer moves as on a trackpad (the floating panel).

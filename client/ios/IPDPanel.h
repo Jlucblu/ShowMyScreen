@@ -11,6 +11,9 @@ enum { IPD_SIDE_NEAREST = -1, IPD_SIDE_TOP = 0, IPD_SIDE_RIGHT = 1, IPD_SIDE_BOT
 
 typedef struct { float x, y, w, h; } IPDPanelFrame;
 
+// The next step of the bitrate cap after `now` (steps: lowest first, n > 0); from the highest back to the lowest.
+int ipd_rate_next(int now, const int *steps, int n);
+
 // The side whose edge is closest to x, y on a w × h screen (a tie: top, right, bottom, left in that order).
 int ipd_panel_nearest_side(float x, float y, float w, float h);
 // The side to show the panel at: the one chosen in the menu, or (IPD_SIDE_NEAREST, or anything unknown)

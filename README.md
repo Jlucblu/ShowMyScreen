@@ -64,7 +64,7 @@ Open **ShowMyScreen** on the iPad. The host reconnects automatically.
 
 **Sound** plays on the iPad (the Mac is muted while it is connected); `--audio computer` keeps it on the Mac.
 
-**Wi-Fi:** use a 5 GHz network if you can (on 2.4 GHz the iPad's Bluetooth and Wi-Fi share the radio). Video and audio travel over encrypted UDP with FEC (capped at 8 Mbit/s, `--wifi-bitrate`). The host listens on port 47801 and announces itself over Bonjour; pick the computer in the menu on
+**Wi-Fi:** use a 5 GHz network if you can (on 2.4 GHz the iPad's Bluetooth and Wi-Fi share the radio). Video and audio travel over encrypted UDP with FEC (capped at 8 Mbit/s until you pick 14 or 20 on the panel; `--wifi-bitrate`). The host listens on port 47801 and announces itself over Bonjour; pick the computer in the menu on
 the iPad (it opens on its own when not connected, or with a three-finger hold). The cable always wins when
 plugged in. The first time, both sides show a six-digit code: if it
 matches, tap **Allow** on the iPad and **Pair** on the Mac (in a terminal: answer `y`, or start the host with `--pair`).
@@ -76,7 +76,8 @@ two-finger pan — scroll · three-finger tap — switch sound between iPad and 
 
 **Floating panel** (it fades after 6 s untouched): menu (computers, panel position, pointer speed, mirroring,
 disconnect) · keyboard · stream mode — the speedometer: full sharpness (needle left), balance (top), low
-latency (right); a tap moves it on, the session and its sound go on · statistics · trackpad (the finger
+latency (right); a tap moves it on, the session and its sound go on · bitrate cap — 8, 20 or 40 Mbit/s
+(over Wi-Fi 8, 14 or 20; each link keeps its own) · statistics · trackpad (the finger
 moves the cursor from where it is, as on a Mac trackpad) · input lock (view only; the computer's menu has
 **Block Input from iPad** too, which the iPad cannot lift) · disconnect.
 **Mirroring** (menu → Mirroring, or the computer's menu): the iPad shows the computer's main screen instead of a second display.
