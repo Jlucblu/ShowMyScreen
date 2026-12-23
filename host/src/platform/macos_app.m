@@ -346,8 +346,8 @@ int ipd_mac_ask_pairing(const char *peer, const char *code) {
     dispatch_sync(dispatch_get_main_queue(), ^{
         NSAlert *a = [NSAlert new];
         a.messageText = [NSString stringWithFormat:T(@"Pair with “%@”?", @"Сопрячь с «%@»?"), p];
-        a.informativeText = [NSString stringWithFormat:T(@"Code: %@\n\nPair only if the iPad shows the same code.",
-                                                         @"Код: %@\n\nСопрягайте, только если на iPad тот же код."), c];
+        a.informativeText = [NSString stringWithFormat:T(@"Code: %@\n\nType it in on the iPad. Pair only if you are connecting that iPad now.",
+                                                         @"Код: %@\n\nВведите его на iPad. Сопрягайте, только если сейчас подключаете этот iPad."), c];
         [a addButtonWithTitle:T(@"Pair", @"Сопрячь")];
         [a addButtonWithTitle:T(@"Cancel", @"Отмена")];
         [NSApp activateIgnoringOtherApps:YES];
@@ -360,6 +360,38 @@ int ipd_mac_ask_pairing(const char *peer, const char *code) {
         [a.window orderOut:nil];
     });
     return r == NSAlertFirstButtonReturn;
+}
+
+// The code for an iPad that waits for it, although this computer has already agreed: a window that goes away
+// by itself once the iPad has answered. Sessions keep running behind it.
+static NSAlert *gCode;
+
+void ipd_mac_hide_code(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [gCode.window orderOut:nil];
+        gCode = nil;
+    });
+}
+
+void ipd_mac_show_code(const char *peer, const char *code) {
+    NSString *p = [NSString stringWithUTF8String:peer];
+    NSString *c = [NSString stringWithUTF8String:code];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [gCode.window orderOut:nil];
+        NSAlert *a = [NSAlert new];
+        a.messageText = [NSString stringWithFormat:T(@"Code for “%@”: %@", @"Код для «%@»: %@"), p, c];
+        a.informativeText = T(@"Type it in on the iPad. The iPad asks for it because it does not know this computer.",
+                              @"Введите его на iPad. iPad спрашивает код, потому что не знает этот компьютер.");
+        NSButton *b = [a addButtonWithTitle:T(@"Hide", @"Скрыть")];
+        b.target = a.window; // not run modally: the button only puts the window away
+        b.action = @selector(orderOut:);
+        [a layout];
+        gCode = a;
+        a.window.level = NSFloatingWindowLevel;
+        [a.window center];
+        [NSApp activateIgnoringOtherApps:YES];
+        [a.window makeKeyAndOrderFront:nil];
+    });
 }
 
 // ---------- power: screens sleeping, waking them, the lid (CLI and app mode) ----------

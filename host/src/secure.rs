@@ -258,6 +258,42 @@ impl Rx {
     }
 }
 
+/// Shows the pairing code when the iPad's answer takes longer than an iPad that knows this computer needs;
+/// dropped (the answer is here), it takes the code off the screen.
+struct CodeOnScreen {
+    answered: Option<std::sync::mpsc::Sender<()>>,
+    shower: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CodeOnScreen {
+    fn unless_answered(peer: &str, code: u64) -> Self {
+        let (answered, wait) = std::sync::mpsc::channel::<()>();
+        let (peer, code) = (peer.to_string(), format!("{:03} {:03}", code / 1000, code % 1000));
+        let shower = std::thread::spawn(move || {
+            if wait.recv_timeout(Duration::from_secs(1)) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                return;
+            }
+            eprintln!("'{peer}' waits for the code: {code}");
+            if !crate::platform::gui() {
+                return;
+            }
+            crate::platform::show_pairing_code(&peer, &code);
+            let _ = wait.recv();
+            crate::platform::hide_pairing_code();
+        });
+        CodeOnScreen { answered: Some(answered), shower: Some(shower) }
+    }
+}
+
+impl Drop for CodeOnScreen {
+    fn drop(&mut self) {
+        self.answered = None; // wakes the thread
+        if let Some(t) = self.shower.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// The host's long-term key, the devices it trusts and how it treats new ones.
 pub struct Security {
     sk: [u8; 32],
@@ -397,7 +433,12 @@ impl Security {
         let known = self.trusted_name(&c_static).is_some();
         let accepted = known || self.ask(&peer_name, code);
         tx.write_all(&tx_c.seal(h2c::SEC_CONFIRM, &[&[accepted as u8]]))?;
-        let (ty, p) = rx_c.open(read_frame(&mut **rx)?)?;
+        // The iPad answers at once unless it asks its user for the code: it may have forgotten this computer,
+        // which still knows it, or its user is still typing. The code has to be on this screen until then.
+        let shown = accepted.then(|| CodeOnScreen::unless_answered(&peer_name, code));
+        let answer = read_frame(&mut **rx);
+        drop(shown);
+        let (ty, p) = rx_c.open(answer?)?;
         if ty != c2h::SEC_CONFIRM || p.first() != Some(&1) {
             bail!("pairing declined on the iPad");
         }
@@ -416,7 +457,7 @@ impl Security {
             eprintln!("another pairing request is waiting for an answer");
             return false;
         };
-        eprintln!("pairing request from '{peer}' — code {:03} {:03}; check that the iPad shows the same code", code / 1000, code % 1000);
+        eprintln!("pairing request from '{peer}' — code {:03} {:03}; type it in on the iPad", code / 1000, code % 1000);
         if self.auto_pair {
             return true;
         }

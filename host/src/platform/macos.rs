@@ -67,6 +67,8 @@ extern "C" {
     fn ipd_mac_capture_allowed() -> i32;
     fn ipd_mac_set_status(state: i32, device: *const c_char, link: *const c_char);
     fn ipd_mac_ask_pairing(peer: *const c_char, code: *const c_char) -> i32;
+    fn ipd_mac_show_code(peer: *const c_char, code: *const c_char);
+    fn ipd_mac_hide_code();
 }
 
 fn c(s: &str) -> std::ffi::CString {
@@ -204,6 +206,15 @@ pub fn set_status(s: super::Status) {
 /// Pairing confirmation dialog (app mode); blocks until answered.
 pub fn ask_pairing(peer: &str, code: &str) -> bool {
     unsafe { ipd_mac_ask_pairing(c(peer).as_ptr(), c(code).as_ptr()) == 1 }
+}
+
+/// The code for an iPad that waits for it, in a window until hide_pairing_code; does not block.
+pub fn show_pairing_code(peer: &str, code: &str) {
+    unsafe { ipd_mac_show_code(c(peer).as_ptr(), c(code).as_ptr()) }
+}
+
+pub fn hide_pairing_code() {
+    unsafe { ipd_mac_hide_code() }
 }
 
 pub fn now_us() -> u64 {

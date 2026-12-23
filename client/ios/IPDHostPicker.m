@@ -12,10 +12,10 @@
 
 #define T(s) NSLocalizedString(s, nil)
 
-static const CGFloat kWidth = 560, kHeight = 440, kHead = 72, kNav = 55, kMostBody = 585;
+static const CGFloat kWidth = 560, kHeight = 440, kHead = 72, kNav = 55, kMostBody = 585, kFoot = 18; // kFoot: the space under a page's last row
 static const int kHostPort = 47801; // the host's, offered on the "By address" page
 
-@interface IPDHostPicker () <NSNetServiceBrowserDelegate, NSNetServiceDelegate, UITextFieldDelegate>
+@interface IPDHostPicker () <NSNetServiceBrowserDelegate, NSNetServiceDelegate, UITextFieldDelegate, UIScrollViewDelegate>
 @end
 
 @implementation IPDHostPicker {
@@ -23,13 +23,17 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
     UIView *_dot;
     UILabel *_name, *_link, *_headMore, *_pageTitle;
     UIButton *_done, *_back;
-    UIScrollView *_body;
+    IPDMenuBody *_body;
+    IPDMenuBody *_list; // the computers, scrolling on their own inside the body
+    UIView *_into;      // where a new row goes: the body or the list
+    UIView *_more;      // the fade at the list's end
     IPDMenuTabs *_tabs;
     CGFloat _y;       // where the next row of the page being built goes
     NSMutableArray<IPDMenuRow *> *_rows;
     IPDMenuCard *_modeCard, *_rateCard;
     UILabel *_preview;
-    UITextField *_ip, *_port;
+    IPDMaskField *_ip;
+    UITextField *_port;
     UILabel *_hint;   // under them
     NSString *_ipDraft, *_portDraft; // what they held when the page was last built
     NSTimeInterval _typedAt; // the address page was opened or typed in
@@ -37,10 +41,14 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
     NSString *_listed;       // the computers as the page shows them
     BOOL _stale;             // the message changed since
     BOOL _late;              // a rebuild waits for the finger to go
+    BOOL _failed;            // the message says what went wrong: shown red
+    BOOL _byAddress;         // the message is about the address on the address page: a failure is told only there
+    BOOL _tapped;            // a computer was tapped just now: its row stays lit for a moment before the page changes
     IPDMenuPage _page;
     NSMutableArray<NSNumber *> *_trail; // the pages to go back to
     NSInteger _tab;
-    int _rate, _rateBars, _needle; // _needle: where the card shows it
+    int _rate, _rateBars;
+    IPDSpeedDial *_dial; // the mode card's icon
     NSArray<NSNumber *> *_rateSteps;
     IPDStatsLine _now; // the statistics line, taken apart
     BOOL _haveNow;
@@ -68,6 +76,9 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
 
         _head = [[UIControl alloc] initWithFrame:CGRectMake(0, 0, kWidth - 132, kHead)];
         [_head addTarget:self action:@selector(headTapped) forControlEvents:UIControlEventTouchUpInside];
+        [_head addTarget:self action:@selector(headIn) forControlEvents:UIControlEventTouchDown | UIControlEventTouchDragEnter];
+        [_head addTarget:self action:@selector(headOut) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside |
+                                                                         UIControlEventTouchDragExit | UIControlEventTouchCancel];
         [self addSubview:_head];
         _dot = [[UIView alloc] initWithFrame:CGRectMake(24, 24, 11, 11)];
         _dot.backgroundColor = ipdRGB(IPD_MENU_GREEN);
@@ -90,9 +101,10 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
         _back = [self button:T(@"‹ Back") bold:NO action:@selector(goBack)];
         _done = [self button:T(@"Close") bold:YES action:@selector(close)];
 
-        _body = [UIScrollView new];
+        _body = [IPDMenuBody new];
         _body.indicatorStyle = UIScrollViewIndicatorStyleWhite;
         [self addSubview:_body];
+        _into = _body;
 
         _tabs = [[IPDMenuTabs alloc] initWithTitles:@[T(@"Broadcast"), T(@"Control"), T(@"Details")]
                                               icons:@[^(CGContextRef c, CGFloat s, CGColorRef color) { ipd_icon_display(c, s, color); },
@@ -100,6 +112,7 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
                                                       ^(CGContextRef c, CGFloat s, CGColorRef color) { ipd_icon_stats(c, s, color); }]];
         _tabs.frame = CGRectMake(20, kHeight - 16 - 64, kWidth - 40, 64);
         __weak IPDHostPicker *w = self;
+        _dial = [[IPDSpeedDial alloc] initWithSize:44 show:^(UIImage *img) { IPDHostPicker *s = w; if (s) s->_modeCard.icon.image = img; }];
         _tabs.onSelect = ^(NSInteger i) { [w selectTab:i]; };
         [self addSubview:_tabs];
         [self rebuild];
@@ -121,9 +134,16 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
     [b setTitleColor:ipdRGB(IPD_BLUE) forState:UIControlStateNormal];
     b.titleLabel.font = [UIFont systemFontOfSize:17 weight:bold ? UIFontWeightSemibold : UIFontWeightRegular];
     [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [b addTarget:self action:@selector(pressIn:) forControlEvents:UIControlEventTouchDown | UIControlEventTouchDragEnter];
+    [b addTarget:self action:@selector(pressOut:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside |
+                                                                   UIControlEventTouchDragExit | UIControlEventTouchCancel];
     [self addSubview:b];
     return b;
 }
+
+// the light fills the button's end of the header, as it does the computer's name next to it
+- (void)pressIn:(UIButton *)b { ipdPress(b, YES, [UIColor colorWithWhite:1 alpha:0.12], nil); }
+- (void)pressOut:(UIButton *)b { ipdPress(b, NO, nil, UIColor.clearColor); }
 
 #pragma mark - pages
 
@@ -154,15 +174,17 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
 
 - (void)go:(IPDMenuPage)page {
     if (page == _page) return;
-    if (page == IPDMenuManual) _typedAt = NSDate.timeIntervalSinceReferenceDate;
+    if (page == IPDMenuManual) { _typedAt = NSDate.timeIntervalSinceReferenceDate; _byAddress = NO; }
     [_trail addObject:@(_page)];
     _page = page;
     [self rebuild];
+    if (page == IPDMenuManual) [_ip becomeFirstResponder]; // there is only an address to type
 }
 
 - (void)goBack {
     [self endEditing:YES];
     if (!_trail.count) { [self close]; return; }
+    if (_page == IPDMenuManual) [self dropAddressFailure]; // read already
     _page = (IPDMenuPage)_trail.lastObject.integerValue;
     [_trail removeLastObject];
     [self rebuild];
@@ -170,6 +192,8 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
 
 - (void)close { if (self.connected) self.hidden = YES; }
 - (void)headTapped { [self go:IPDMenuComputers]; }
+- (void)headIn { ipdPress(_head, YES, [UIColor colorWithWhite:1 alpha:0.12], nil); }
+- (void)headOut { ipdPress(_head, NO, nil, UIColor.clearColor); }
 
 - (void)selectTab:(NSInteger)i {
     _tab = i;
@@ -182,6 +206,7 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
     // the page (and tab) the body holds: the same one keeps its scroll position
     NSInteger shown = _page * 10 + (_page == IPDMenuHome ? _tab : 0);
     CGPoint offset = _body.tag == shown + 1 ? _body.contentOffset : CGPointZero;
+    const CGFloat listed = _body.tag == shown + 1 ? _list.contentOffset.y : 0;
     UITextField *typing = _ip.isFirstResponder ? _ip : _port.isFirstResponder ? _port : nil;
     const BOOL typingPort = typing && typing == _port;
     if (_ip) { _ipDraft = _ip.text; _portDraft = _port.text; }
@@ -189,7 +214,10 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
     [_rows removeAllObjects];
     _modeCard = _rateCard = nil;
     _preview = nil;
-    _ip = _port = nil;
+    _list = nil;
+    _more = nil;
+    _ip = nil;
+    _port = nil;
     _hint = nil;
     _y = 0;
     BOOL home = _page == IPDMenuHome;
@@ -205,26 +233,30 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
     _tabs.selected = _tab;
     CGFloat height = kHeight;
     if (home) {
-        _done.frame = CGRectMake(kWidth - 20 - 96, 14, 96, 44);
+        _done.frame = CGRectMake(kWidth - 132, 0, 132, kHead); // from the name's right edge
         _body.frame = CGRectMake(0, kHead, kWidth, kHeight - kHead - 80);
         if (_tab == 0) [self buildBroadcast];
         else if (_tab == 1) [self buildControl];
         else [self buildDetails];
         _body.contentSize = CGSizeMake(kWidth, _y);
     } else {
-        _back.frame = CGRectMake(12, 5, 96, 44);
-        _done.frame = CGRectMake(kWidth - 12 - 96, 5, 96, 44);
-        _pageTitle.frame = CGRectMake(112, 0, kWidth - 224, kNav);
+        _back.frame = CGRectMake(0, 0, 120, kNav);
+        _done.frame = CGRectMake(kWidth - 120, 0, 120, kNav);
+        _pageTitle.frame = CGRectMake(120, 0, kWidth - 240, kNav);
         [self buildPage];
-        _y += 18;
-        CGFloat most = self.superview ? MIN(kMostBody, self.superview.bounds.size.height - kNav - 40) : kMostBody;
-        _body.frame = CGRectMake(0, kNav, kWidth, MIN(_y, most));
+        _y += kFoot;
+        _body.frame = CGRectMake(0, kNav, kWidth, MIN(_y, [self mostBody]));
         _body.contentSize = CGSizeMake(kWidth, _y);
         height = kNav + _body.frame.size.height;
     }
     _body.tag = shown + 1;
     _body.contentOffset = CGPointMake(0, MAX(0, MIN(offset.y, _body.contentSize.height - _body.bounds.size.height)));
     [_body flashScrollIndicators];
+    if (_list) {
+        _list.contentOffset = CGPointMake(0, MAX(0, MIN(listed, _list.contentSize.height - _list.bounds.size.height)));
+        [self scrollViewDidScroll:_list];
+        [_list flashScrollIndicators];
+    }
     self.bounds = CGRectMake(0, 0, kWidth, height); // the center stays
     _listed = [self listing];
     _stale = NO;
@@ -235,7 +267,8 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
 
 // A finger is on the page: a rebuild now would take its control away.
 - (BOOL)touched {
-    if (_body.tracking || _body.dragging || _body.decelerating) return YES;
+    if (_tapped || _body.tracking || _body.dragging || _body.decelerating) return YES;
+    if (_list.tracking || _list.dragging || _list.decelerating) return YES;
     for (IPDMenuRow *r in _rows) {
         if (r.tracking) return YES;
         if ([r.control isKindOfClass:UIControl.class] && ![r.control isKindOfClass:UITextField.class] && ((UIControl *)r.control).tracking) return YES;
@@ -259,7 +292,7 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
     if (_modeCard) {
         _modeCard.value.text = [self modeName:self.streamMode];
         _modeCard.sub.text = [self streamSize];
-        [self turnNeedle:needle(self.streamMode)];
+        [_dial turnTo:needle(self.streamMode) animated:YES];
         [_modeCard setNeedsLayout];
     }
     if (_rateCard && _rate) {
@@ -270,27 +303,6 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
     }
     for (IPDMenuRow *r in _rows) if (r.refresh) { r.refresh(r); [r setNeedsLayout]; }
     if (_preview) _preview.attributedText = self.overlayPreview ? self.overlayPreview() : nil;
-}
-
-// The speedometer of the card; a new mode turns its needle over there in 0.2 s.
-- (void)turnNeedle:(int)to {
-    UIImageView *v = _modeCard.icon;
-    if (v.image && _needle == to) return;
-    UIImage *(^at)(double) = ^(double p) { return ipdIcon(44, ^(CGContextRef c) { ipd_icon_speed(c, 44, UIColor.whiteColor.CGColor, p); }); };
-    if (v.image) {
-        const int n = 10;
-        NSMutableArray *way = [NSMutableArray array];
-        for (int i = 1; i <= n; i++) {
-            double t = (double)i / n;
-            [way addObject:at(_needle + (to - _needle) * t * (2 - t))]; // slows down at the end
-        }
-        v.animationImages = way;
-        v.animationDuration = 0.2;
-        v.animationRepeatCount = 1;
-        [v startAnimating];
-    }
-    v.image = at(to);
-    _needle = to;
 }
 
 - (void)computersChanged {
@@ -338,7 +350,7 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
     r.line = !home || _y > 0;
     if (!action) r.value.textColor = ipdRGB(0xbcbcbc);
     if (value) r.refresh = ^(IPDMenuRow *row) { row.value.text = value(); };
-    [_body addSubview:r];
+    [_into addSubview:r];
     [_rows addObject:r];
     _y += r.frame.size.height;
     return r;
@@ -405,6 +417,13 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
     l.frame = CGRectMake(21, _y + 10, kWidth - 42, ceil(s.height));
     _y += ceil(s.height) + 13;
     return l;
+}
+
+// A note whose words changed: its height follows.
+- (void)fit:(UILabel *)l {
+    CGRect f = l.frame;
+    f.size.height = ceil([l sizeThatFits:CGSizeMake(f.size.width, 1000)].height);
+    l.frame = f;
 }
 
 #pragma mark - words
@@ -474,8 +493,14 @@ static NSString *address(NSNetService *s) {
     if (items & IPDOverlayLink) [a addObject:[NSString stringWithFormat:@"%s · %s", s.link, s.transport]];
     if (items & IPDOverlaySize && s.w) [a addObject:[NSString stringWithFormat:@"%d×%d", s.w, s.h]];
     if (items & IPDOverlayFps) [a addObject:[NSString stringWithFormat:@"%d fps", s.fps]];
-    if (items & IPDOverlayBitrate) [a addObject:[NSString stringWithFormat:T(@"%@ Mbit/s"), tenths(s.mbps)]];
-    if (items & IPDOverlayLatency) [a addObject:[NSString stringWithFormat:T(@"%@ ms"), tenths(s.latency)]];
+    if (items & IPDOverlayBitrate) [a addObject:[NSString stringWithFormat:T(@"%@ / %d Mbit/s"), tenths(s.mbps), (int)s.target]];
+    const BOOL p95 = (items & IPDOverlayP95) != 0;
+    if (items & IPDOverlayLatency) [a addObject:p95 ? [NSString stringWithFormat:T(@"latency %@ ms (p95 %@)"), tenths(s.latency), tenths(s.p95)]
+                                                   : [NSString stringWithFormat:T(@"latency %@ ms"), tenths(s.latency)]];
+    else if (p95) [a addObject:[NSString stringWithFormat:T(@"p95 %@ ms"), tenths(s.p95)]];
+    if (items & IPDOverlayEncode) [a addObject:[NSString stringWithFormat:T(@"capture+encode %@ ms"), tenths(s.encode)]];
+    if (items & IPDOverlayRtt) [a addObject:[NSString stringWithFormat:T(@"rtt %@ ms"), tenths(s.rtt)]];
+    if (items & IPDOverlayDropped) [a addObject:[NSString stringWithFormat:T(@"dropped %d"), s.dropped]];
     return [a componentsJoinedByString:@" · "];
 }
 
@@ -498,6 +523,7 @@ static NSString *address(NSNetService *s) {
     [_body addSubview:pair];
     const CGFloat full = kWidth - 40, half = _rate ? full / 2 : full;
     _modeCard = [self card:T(@"Mode") x:0 width:half in:pair action:^{ [w nextMode]; }];
+    [_dial turnTo:needle(self.streamMode) animated:NO];
     if (_rate) {
         _rateCard = [self card:T(@"Stream") x:half width:half in:pair action:^{ IPDHostPicker *s = w; if (s.onRate) s.onRate(); }];
         UIView *line = [[UIView alloc] initWithFrame:CGRectMake(half, 26, 1, 52)];
@@ -591,39 +617,54 @@ static NSString *address(NSNetService *s) {
     }
 }
 
+// The connection, the computers, what to do: only the computers scroll, so "Disconnect" and the rest are always in sight.
 - (void)buildComputers {
     __weak IPDHostPicker *w = self;
     [self section:self.connected ? T(@"Now connected") : T(@"Choose a computer")];
     if (self.connected) {
-        [self info:self.connectedName ?: @"" value:^{ return [w transport]; }];
+        IPDMenuRow *r = [self info:self.connectedName ?: @"" value:^{ return [w transport]; }];
         long port = 0;
         NSString *ip = self.usb ? nil : [self sessionIP:&port];
-        if (self.usb) [self info:T(@"Cable") value:^{ return @"USB · usbmuxd"; }];
-        if (ip) {
-            [self info:T(@"Address") value:^{ return ip; }];
-            if (port) [self info:T(@"Host port") value:^{ return [NSString stringWithFormat:@"%ld", port]; }];
-        }
+        [self row:r under:self.usb ? [T(@"Cable") stringByAppendingString:@" · usbmuxd"] : !ip ? nil : port ? [NSString stringWithFormat:@"%@:%ld", ip, port] : ip];
     } else {
         [self info:T(@"No broadcast") value:nil];
     }
-    if (_message.length) [self note:_message];
+    if (_message.length) {
+        UILabel *l = [self note:_message];
+        if (_failed) { l.textColor = ipdRGB(0xff6b62); l.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium]; [self fit:l]; }
+    }
     [self section:T(@"Available computers")];
-    BOOL any = NO;
-    for (NSNetService *s in _services) {
-        if (self.connected && [s.name isEqualToString:self.connectedName]) continue;
-        any = YES;
+    const CGFloat top = _y;
+    _list = [IPDMenuBody new];
+    _list.indicatorStyle = UIScrollViewIndicatorStyleWhite;
+    _list.delegate = self;
+    [_body addSubview:_list];
+    _into = _list;
+    _y = 0;
+    NSMutableArray<NSNetService *> *all = [NSMutableArray array]; // the paired ones first
+    for (int paired = 1; paired >= 0; paired--)
+        for (NSNetService *s in _services)
+            if ([self isPaired:s] == paired && !(self.connected && [s.name isEqualToString:self.connectedName])) [all addObject:s];
+    for (NSNetService *s in all) {
         NSString *ip = address(s);
         NSString *state = s.TXTRecordData ? ([self isPaired:s] ? T(@"Paired") : T(@"New")) : @"";
-        IPDMenuRow *r = [self row:s.name value:^{ return state; } action:^{ [w pick:s]; }];
-        r.sub.text = ip ? [NSString stringWithFormat:@"%@ · Wi-Fi", ip] : @"Wi-Fi";
-        CGRect f = r.frame;
-        _y += 62 - f.size.height;
-        f.size.height = 62;
-        r.frame = f;
+        IPDMenuRow *r = [self row:s.name value:^{ return state; } action:^{ [w tapped:s]; }];
+        [self row:r under:ip ? [NSString stringWithFormat:@"%@ · Wi-Fi", ip] : @"Wi-Fi"];
     }
-    if (!any) [self info:T(@"Searching for computers…") value:nil].title.textColor = ipdRGB(0xbcbcbc);
+    if (!all.count) [self info:T(@"Searching for computers…") value:nil].title.textColor = ipdRGB(0xbcbcbc);
+    const CGFloat full = _y, below = 45 * (self.connected ? 4 : 3) + 6;
+    const CGFloat shown = MIN(full, MAX(93, [self mostBody] - top - below)); // at least a row and a half
+    _into = _body;
+    _list.frame = CGRectMake(0, top, kWidth, shown);
+    _list.contentSize = CGSizeMake(kWidth, full);
+    _y = top + shown;
+    _more = [[IPDMenuFade alloc] initWithFrame:CGRectMake(0, _y - 34, kWidth, 34)];
+    [_body addSubview:_more];
+
+    UIView *foot = [[UIView alloc] initWithFrame:CGRectMake(0, _y, kWidth, below + 24)]; // on under the round corners
+    foot.backgroundColor = ipdRGB(0x1a212c);
+    [_body addSubview:foot];
     [self row:T(@"Connect by address") value:nil action:^{ [w go:IPDMenuManual]; }].more = YES;
-    [self section:T(@"Connection")];
     [self toggle:T(@"Connect automatically") on:^{ return w.autoReturn; } action:^{
         IPDHostPicker *s = w;
         s.autoReturn = !s.autoReturn;
@@ -632,11 +673,38 @@ static NSString *address(NSNetService *s) {
     [self link:IPDMenuTrusted value:nil];
     if (self.connected)
         [self row:T(@"Disconnect") value:nil action:^{ IPDHostPicker *s = w; if (s.onDisconnect) s.onDisconnect(); }].title.textColor = ipdRGB(0xff6b62);
-    [self note:self.connected ? T(@"After you disconnect, pick a computer to return to the broadcast.") : T(@"Connect a cable for the lowest latency.")];
+    _y += 6 - kFoot;
+}
+
+// A second, smaller line under a row's title; the row grows to hold it.
+- (void)row:(IPDMenuRow *)r under:(NSString *)text {
+    if (!text.length) return;
+    r.sub.text = text;
+    CGRect f = r.frame;
+    _y += 62 - f.size.height;
+    f.size.height = 62;
+    r.frame = f;
+}
+
+- (CGFloat)mostBody { return self.superview ? MIN(kMostBody, self.superview.bounds.size.height - kNav - 40) : kMostBody; }
+
+// The fade at the computers' lower edge: there is more below.
+- (void)scrollViewDidScroll:(UIScrollView *)v {
+    if (v == _list) _more.hidden = v.contentSize.height - v.bounds.size.height - v.contentOffset.y < 4;
+}
+
+- (void)tapped:(NSNetService *)s {
+    if (_tapped) return;
+    _tapped = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        self->_tapped = NO;
+        [self pick:s];
+    });
 }
 
 - (void)pick:(NSNetService *)s {
     _pending = nil; // an earlier pick still being resolved is off
+    _byAddress = NO;
     self.message = [NSString stringWithFormat:T(@"Connecting to %@…"), s.name];
     if (s.hostName && s.port > 0) {
         if (self.onConnect) self.onConnect(s.hostName, (uint16_t)s.port, s.name, YES);
@@ -648,15 +716,12 @@ static NSString *address(NSNetService *s) {
     }
 }
 
-- (UITextField *)field:(NSString *)title text:(NSString *)text hint:(NSString *)hint {
+- (void)field:(UITextField *)f title:(NSString *)title text:(NSString *)text hint:(NSString *)hint {
     IPDMenuRow *r = [self row:title value:nil action:nil];
-    UITextField *f = [[UITextField alloc] initWithFrame:CGRectMake(0, 0, 270, 44)];
-    f.font = [UIFont systemFontOfSize:19];
     f.textColor = UIColor.whiteColor;
     f.tintColor = ipdRGB(IPD_BLUE);
-    f.textAlignment = NSTextAlignmentRight;
     f.text = text;
-    if (hint) f.attributedPlaceholder = [[NSAttributedString alloc] initWithString:hint attributes:@{NSForegroundColorAttributeName: ipdRGB(0x8794a6)}];
+    if (hint) f.attributedPlaceholder = [[NSAttributedString alloc] initWithString:hint attributes:@{NSForegroundColorAttributeName: ipdRGB(0x647285)}]; // dim: an example, not a value
     f.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
     f.keyboardAppearance = UIKeyboardAppearanceDark;
     f.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -664,7 +729,7 @@ static NSString *address(NSNetService *s) {
     f.accessibilityLabel = title;
     f.delegate = self;
     r.control = f;
-    return f;
+    [r addTarget:f action:@selector(becomeFirstResponder) forControlEvents:UIControlEventTouchUpInside]; // the whole row
 }
 
 - (void)buildTrusted {
@@ -678,7 +743,7 @@ static NSString *address(NSNetService *s) {
             .value.textColor = ipdRGB(0xff6b62);
     }
     if (!keys.count) [self info:T(@"No computers") value:nil];
-    [self note:T(@"The next connection will need pairing again.")];
+    [self note:T(@"After Forget, connecting over Wi-Fi will need pairing again. The cable needs no pairing.")];
 }
 
 - (void)buildQuality {
@@ -706,7 +771,7 @@ static NSString *address(NSNetService *s) {
         s.sleepMinutes = ipd_sleep_choices[i];
         if (s.onSleepTimer) s.onSleepTimer(s.sleepMinutes);
     }];
-    [self note:[NSString stringWithFormat:T(@"The iPad asks before it disconnects. There are %d seconds to go on with the session."), IPD_SLEEP_WARN_S]];
+    [self note:[NSString stringWithFormat:T(@"In the last %d seconds the iPad asks whether to go on with the session."), IPD_SLEEP_WARN_S]];
 }
 
 - (void)buildPosition {
@@ -723,10 +788,25 @@ static NSString *address(NSNetService *s) {
 - (void)buildManual {
     __weak IPDHostPicker *w = self;
     [self section:T(@"Network address")];
-    _ip = [self field:@"IPv4" text:_ipDraft hint:@"192.168.1.10"];
-    _port = [self field:T(@"Port") text:_portDraft ?: [NSString stringWithFormat:@"%d", kHostPort] hint:nil];
+    UIFont *font = [UIFont monospacedDigitSystemFontOfSize:19 weight:UIFontWeightRegular];
+    _ip = [[IPDMaskField alloc] initWithFrame:CGRectMake(0, 0, 270, 44) mask:IPDMaskAddress font:font];
+    [self field:_ip title:@"IPv4" text:_ipDraft hint:nil];
+    _port = [[UITextField alloc] initWithFrame:CGRectMake(0, 0, 270, 44)];
+    _port.font = font;
+    _port.textAlignment = NSTextAlignmentRight;
+    [self field:_port title:T(@"Port") text:_portDraft hint:[NSString stringWithFormat:@"%d", kHostPort]]; // left empty: this one
     [self row:T(@"Connect") value:nil action:^{ [w connectByAddress]; }].title.textColor = ipdRGB(IPD_BLUE);
-    _hint = [self note:T(@"The address is on the computer, in its network settings. The port is the host's own unless you changed it.")];
+    _hint = [self note:T(@"The computer's address, not the router's: it is in the computer's network settings. The port is the host's own unless you changed it.")];
+    _y = MAX(_y, CGRectGetMinY(_hint.frame) + 63); // three lines: an error may be longer than this
+    if (_byAddress && _message.length) [self hint:_message bad:_failed];
+}
+
+// Said under the address: the page stays, so the address can be corrected at once.
+- (void)hint:(NSString *)text bad:(BOOL)bad {
+    _hint.text = text;
+    _hint.textColor = ipdRGB(bad ? 0xff6b62 : 0xbcbcbc);
+    _hint.font = [UIFont systemFontOfSize:16 weight:bad ? UIFontWeightMedium : UIFontWeightRegular];
+    [self fit:_hint];
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)f {
@@ -738,23 +818,21 @@ static NSString *address(NSNetService *s) {
     char text[16];
     uint16_t port;
     bool badPort;
-    if (!ipd_address_parse(_ip.text.UTF8String, _port.text.UTF8String, text, &port, &badPort)) {
+    NSString *portText = _port.text.length ? _port.text : _port.placeholder;
+    if (!ipd_address_parse(_ip.text.UTF8String, portText.UTF8String, text, &port, &badPort)) {
         UITextField *bad = badPort ? _port : _ip;
         bad.textColor = ipdRGB(0xff6b62);
         [bad becomeFirstResponder];
-        NSString *problem = T(@"Check the address and the port (1–65535)");
-        _hint.text = problem;
-        _hint.textColor = ipdRGB(0xff6b62);
+        NSString *problem = badPort ? T(@"Incorrect port.") : T(@"Incorrect address. Example: 192.168.1.10");
+        [self hint:problem bad:YES];
         UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, problem);
         return;
     }
     NSString *ip = @(text);
     [self endEditing:YES];
     _pending = nil;
-    [_trail removeAllObjects];
-    _page = IPDMenuComputers;
-    _message = [NSString stringWithFormat:T(@"Connecting to %@…"), ip];
-    [self rebuild];
+    _byAddress = YES;
+    self.message = [NSString stringWithFormat:T(@"Connecting to %@…"), ip];
     if (self.onConnect) self.onConnect(ip, port, ip, YES);
 }
 
@@ -762,7 +840,10 @@ static NSString *address(NSNetService *s) {
     f.textColor = UIColor.whiteColor;
     _typedAt = NSDate.timeIntervalSinceReferenceDate;
     [self checkChoosing];
-    return YES;
+    // the port: at most five digits and no more than 65535; a deletion always goes through
+    if (f != _ip) return !s.length || ipd_port_draft([f.text ?: @"" stringByReplacingCharactersInRange:r withString:s].UTF8String);
+    [_ip change:r to:s];
+    return NO;
 }
 
 - (void)buildGestures {
@@ -805,6 +886,10 @@ static NSString *address(NSNetService *s) {
     [self section:T(@"Broadcast")];
     item(T(@"Frame rate"), IPDOverlayFps);
     item(T(@"Latency"), IPDOverlayLatency);
+    item(T(@"Latency p95"), IPDOverlayP95);
+    item(T(@"Capture and encoding"), IPDOverlayEncode);
+    item(@"RTT", IPDOverlayRtt);
+    item(T(@"Dropped frames"), IPDOverlayDropped);
     item(T(@"Resolution"), IPDOverlaySize);
     item(T(@"Bitrate"), IPDOverlayBitrate);
     item(T(@"Connection type"), IPDOverlayLink);
@@ -816,6 +901,7 @@ static NSString *address(NSNetService *s) {
     box.backgroundColor = ipdRGB(0x33465b);
     [_body addSubview:box];
     _preview = [self label:12 weight:UIFontWeightRegular color:UIColor.whiteColor in:box];
+    _preview.numberOfLines = 0; // everything on takes two lines here, one over the picture
     _preview.frame = CGRectMake(15, 0, kWidth - 30, 52);
     _y += 52;
     [self note:T(@"The countdown shows while the timer is on.")];
@@ -843,7 +929,8 @@ static NSString *address(NSNetService *s) {
     [self link:IPDMenuLog value:nil];
 }
 
-// When the app's signature ends: only an app signed with a developer's profile carries one.
+// When the app's signature ends: only an app signed with a developer's profile carries one, an app installed
+// through the jailbreak does not expire.
 static NSString *signedUntil(void) {
     NSString *path = [NSBundle.mainBundle pathForResource:@"embedded" ofType:@"mobileprovision"];
     NSData *d = path ? [NSData dataWithContentsOfFile:path] : nil;
@@ -863,9 +950,15 @@ static NSString *signedUntil(void) {
     machine[sizeof machine - 1] = 0;
     NSString *model = @(machine), *until = signedUntil();
     [self section:@"ShowMyScreen"];
-    [self info:T(@"App version") value:^{ return [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"—"; }];
+    [self info:T(@"App version") value:^{ 
+        NSString *v = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"—";
+#ifdef IPD_DEV
+        v = [v stringByAppendingString:@" · test"];
+#endif
+        return v;
+    }];
     [self info:T(@"Protocol version") value:^{ return [NSString stringWithFormat:@"%d", IPD_PROTOCOL_VERSION]; }];
-    if (until) [self info:T(@"Signed until") value:^{ return until; }];
+    [self info:T(@"Signed until") value:^{ return until ?: T(@"No expiry"); }];
     [self section:T(@"Device")];
     [self info:T(@"Model") value:^{ return [model hasPrefix:@"iPad3,"] && [model substringFromIndex:6].intValue >= 4 ? [@"iPad 4 · " stringByAppendingString:model] : model; }];
     [self info:T(@"iOS version") value:^{ return UIDevice.currentDevice.systemVersion; }];
@@ -886,17 +979,32 @@ static NSString *signedUntil(void) {
     if (_page == IPDMenuLog) [self rebuild];
 }
 
-- (void)setMessage:(NSString *)message {
-    if (message == _message || [message isEqualToString:_message]) return;
+- (void)setMessage:(NSString *)message { [self say:message failed:NO]; }
+- (void)fail:(NSString *)reason { [self say:reason failed:YES]; }
+
+- (void)say:(NSString *)message failed:(BOOL)failed {
+    if (failed == _failed && (message == _message || [message isEqualToString:_message])) return;
     _message = [message copy];
+    _failed = failed && message.length;
     if (self.hidden) return;
+    if (_failed) UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
+    if (_page == IPDMenuManual && _byAddress && _message.length) { [self hint:_message bad:_failed]; return; }
+    [self dropAddressFailure]; // the page was left before the answer: the log has it
     if (_page == IPDMenuHome && _message.length) [self go:IPDMenuComputers];
     else if (_page == IPDMenuComputers) { _stale = YES; [self computersChanged]; }
+}
+
+// What went wrong with a typed address is said under it and nowhere else.
+- (void)dropAddressFailure {
+    if (!_byAddress || !_failed) return;
+    _message = nil;
+    _failed = _byAddress = NO;
 }
 
 - (void)setConnected:(BOOL)connected {
     if (connected == _connected) return;
     _connected = connected;
+    if (connected) _byAddress = NO;
     [_trail removeAllObjects];
     if (!connected && _page == IPDMenuManual && !self.hidden) [_trail addObject:@(IPDMenuComputers)]; // an address is being typed: it stays
     else _page = connected ? IPDMenuHome : IPDMenuComputers;
@@ -952,11 +1060,13 @@ static NSString *signedUntil(void) {
     if (hidden) {
         [self endEditing:YES];
         [_trail removeAllObjects];
-        if (self.connected) { _message = nil; _page = IPDMenuHome; }
+        if (self.connected) { _message = nil; _failed = _byAddress = NO; _page = IPDMenuHome; }
         [self checkChoosing];
     } else {
-        // something to say about a connection, or no session: the computers
+        // something to say about a connection, or no session: the computers (about a typed address: its page)
         if (!self.connected || _message.length) _page = IPDMenuComputers;
+        if (self.connected && _page == IPDMenuComputers) [_trail addObject:@(IPDMenuHome)];
+        if (_byAddress && _failed) { [_trail addObject:@(IPDMenuComputers)]; _page = IPDMenuManual; }
         [self rebuild];
     }
     if (!self.foreground) return;
@@ -1010,7 +1120,7 @@ static NSString *signedUntil(void) {
     if (s == _pending) {
         _pending = nil;
         [self checkChoosing];
-        self.message = [NSString stringWithFormat:T(@"Could not reach %@."), s.name];
+        [self fail:[NSString stringWithFormat:T(@"Could not reach %@."), s.name]];
         [self addEvent:self.message];
     }
 }

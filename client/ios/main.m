@@ -3,6 +3,7 @@
 #import "IPDCompat.h"
 #import "IPDTouchMouse.h"
 #import "IPDHostPicker.h"
+#import "IPDAlert.h"
 #import "IPDZoom.h"
 #import "IPDPanel.h"
 #import "IPDFloatingPanel.h"
@@ -12,6 +13,7 @@
 #import "IPDIcons.h"
 #import "IPDSleepTimer.h"
 #import "IPDPower.h"
+#import "IPDAddress.h"
 
 static NSString *const kStatsHiddenKey = @"statsHidden";
 static NSString *const kLowLatencyKey = @"lowLatency"; // before the stream modes: YES = low latency
@@ -26,7 +28,7 @@ static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the la
 static NSString *const kLastHostIdKey = @"lastHostId"; // the start of that computer's key (sessionHostId)
 static NSString *const kLastAddressKey = @"lastAddress"; // [ip, port] the iPad reached it at: for where Bonjour does not
 static NSString *const kAutoReturnKey = @"autoReturn"; // BOOL, default YES: back to the last computer by itself
-static NSString *const kOverlayItemsKey = @"overlayItems"; // IPDOverlayItems, default all
+static NSString *const kOverlayItemsKey = @"overlayShown"; // IPDOverlayItems, default all
 static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's side: -1 nearest edge, 0…3 top, right, bottom, left
 
 @interface IPDVideoView : UIView
@@ -85,8 +87,8 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     NSDate *_sleepFrom;     // its period runs from here: the session start, a touch, "Continue"
     NSDate *_sessionEndedAt; // when the last session ended: a short gap keeps the period, a long one does not
     NSTimer *_sleepTimer;   // one shot at the warning, then once a second through the countdown
-    UIAlertController *_sleepAlert;
-    UIAlertController *_promptAlert; // a question from the client (switch, knock, pairing): closed when it times out
+    IPDAlert *_sleepAlert;
+    IPDAlert *_promptAlert; // a question from the client (switch, knock, pairing): closed when it times out
     NSTimer *_cornerTick;   // once a second while the timer runs: the time left in the corner
     UILabel *_corner;       // top right: the timer and the battery
     IPDPowerWatch _power;   // whether the cable really charges the iPad
@@ -178,7 +180,7 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     _picker.onStats = ^(BOOL shown) { [weakSelf setStatsShown:shown]; };
     _picker.streamMode = _client.streamMode;
     _picker.onStreamMode = ^(IPDStreamMode mode) { [weakSelf setStreamMode:mode]; };
-    _sleepMinutes = (int)[NSUserDefaults.standardUserDefaults integerForKey:kSleepMinutesKey];
+    _sleepMinutes = ipd_sleep_known((int)[NSUserDefaults.standardUserDefaults integerForKey:kSleepMinutesKey]);
     _picker.sleepMinutes = _sleepMinutes;
     _picker.onSleepTimer = ^(int minutes) { [weakSelf setSleepMinutes:minutes]; };
     NSUserDefaults *pd = NSUserDefaults.standardUserDefaults;
@@ -333,6 +335,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     CGFloat screenH = self.view.window.bounds.size.height;
     CGFloat covered = MAX(0, screenH - kb.origin.y); // 0 when hidden; an undocked/split keyboard covers less
     if (kb.origin.y >= screenH || kb.size.height < 1) covered = 0;
+    if (_promptAlert) covered = 0; // the keyboard of a question (the pairing code): the alert moves by itself
     CGFloat shift = 0;
     if (covered > 0) {
         CGFloat visible = screenH - covered;
@@ -484,15 +487,15 @@ static const NSTimeInterval kBackgroundGrace = 30;
 }
 
 - (void)panelDisconnect {
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"Disconnect from the computer?", nil)
-                                                               message:nil preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Cancel", nil) style:UIAlertActionStyleCancel handler:nil]];
+    IPDAlert *a = [IPDAlert alertWithTitle:NSLocalizedString(@"Disconnect from the computer?", nil) message:nil];
+    [a addButton:NSLocalizedString(@"Cancel", nil) kind:IPDAlertPlain action:nil];
     __weak IPDViewController *weakSelf = self;
-    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Disconnect", nil) style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+    [a addButton:NSLocalizedString(@"Disconnect", nil) kind:IPDAlertDanger action:^{
         IPDViewController *s = weakSelf;
+        if (!s) return;
         [s->_panel hide];
         [s disconnect];
-    }]];
+    }];
     [self presentViewController:a animated:YES completion:nil];
 }
 
@@ -543,12 +546,15 @@ static const NSTimeInterval kBackgroundGrace = 30;
 
 - (void)forget:(NSString *)key name:(NSString *)name {
     // the running session rests on the pairing over Wi-Fi only: the cable needs none and goes on
-    NSString *now = _picker.usb ? nil : _client.sessionHostId;
-    NSString *text = now.length && [key hasPrefix:now] ? [NSString stringWithFormat:NSLocalizedString(@"%@ · the session will end", nil), name] : name;
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"Forget this computer?", nil) message:text preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Cancel", nil) style:UIAlertActionStyleCancel handler:nil]];
+    NSString *now = _client.sessionHostId;
+    NSString *text = NSLocalizedString(@"Connecting over Wi-Fi will need pairing again.", nil);
+    if (now.length && [key hasPrefix:now])
+        text = [NSString stringWithFormat:@"%@ %@", _picker.usb ? NSLocalizedString(@"The session over the cable will go on.", nil) : NSLocalizedString(@"The session will end.", nil), text];
+    text = [NSString stringWithFormat:@"%@\n\n%@", name, text];
+    IPDAlert *a = [IPDAlert alertWithTitle:NSLocalizedString(@"Forget this computer?", nil) message:text];
+    [a addButton:NSLocalizedString(@"Cancel", nil) kind:IPDAlertPlain action:nil];
     __weak IPDViewController *weakSelf = self;
-    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Forget", nil) style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+    [a addButton:NSLocalizedString(@"Forget", nil) kind:IPDAlertDanger action:^{
         IPDViewController *s = weakSelf;
         if (!s) return;
         [IPDSecure.shared forgetKey:key];
@@ -565,7 +571,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
         if (at.length && [key hasPrefix:at]) [s disconnect];
         else [s updateAdvert];
         [s->_picker reloadPage];
-    }]];
+    }];
     [self presentViewController:a animated:YES completion:nil];
 }
 
@@ -736,24 +742,23 @@ static const NSTimeInterval kBackgroundGrace = 30;
     _userConnecting = NO;
     _sleepAnew = NO;
     [self updateAdvert];
-    _picker.message = reason;
+    [_picker fail:reason];
     [_picker addEvent:reason];
     [self showPicker];
 }
 
 - (void)ipdClientSwitchRequestFrom:(NSString *)host reply:(void (^)(BOOL))reply {
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:NSLocalizedString(@"Cable connected to “%@”", nil), host]
-                                                               message:NSLocalizedString(@"Show this computer's screen here?", nil)
-                                                        preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Charge only", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { reply(NO); }]];
-    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Switch", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { reply(YES); }]];
+    IPDAlert *a = [IPDAlert alertWithTitle:[NSString stringWithFormat:NSLocalizedString(@"Cable connected to “%@”", nil), host]
+                                   message:NSLocalizedString(@"Show this computer's screen here?", nil)];
+    [a addButton:NSLocalizedString(@"Charge only", nil) kind:IPDAlertPlain action:^{ reply(NO); }];
+    [a addButton:NSLocalizedString(@"Switch", nil) kind:IPDAlertMain action:^{ reply(YES); }];
     [self presentPrompt:a];
 }
 
 // Shows a question from the client: lit (a question on a black screen would go unseen), over whatever is
 // shown already (the disconnect timer's countdown; presenting under it would silently fail), and
 // remembered, so that its timeout closes this question and nothing else.
-- (void)presentPrompt:(UIAlertController *)a {
+- (void)presentPrompt:(IPDAlert *)a {
     [self leaveDark];
     UIViewController *top = self;
     while (top.presentedViewController) top = top.presentedViewController;
@@ -762,11 +767,10 @@ static const NSTimeInterval kBackgroundGrace = 30;
 }
 
 - (void)ipdClientKnockFrom:(NSString *)host reply:(void (^)(BOOL))reply {
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:NSLocalizedString(@"“%@” wants to show its screen here", nil), host]
-                                                               message:NSLocalizedString(@"Switch from the current computer?", nil)
-                                                        preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Stay", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { reply(NO); }]];
-    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Switch", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { reply(YES); }]];
+    IPDAlert *a = [IPDAlert alertWithTitle:[NSString stringWithFormat:NSLocalizedString(@"“%@” wants to show its screen here", nil), host]
+                                   message:NSLocalizedString(@"Switch from the current computer?", nil)];
+    [a addButton:NSLocalizedString(@"Stay", nil) kind:IPDAlertPlain action:^{ reply(NO); }];
+    [a addButton:NSLocalizedString(@"Switch", nil) kind:IPDAlertMain action:^{ reply(YES); }];
     [self presentPrompt:a];
 }
 
@@ -859,18 +863,31 @@ static const NSTimeInterval kBackgroundGrace = 30;
     [UIView animateWithDuration:0.4 delay:1.4 options:0 animations:^{ self->_toast.alpha = 0; } completion:nil];
 }
 
+// The code is on the computer's screen only, and has to be typed in here: "Allow" alone would let in any
+// computer that calls itself by a known name.
 - (void)ipdClientPairingRequestFrom:(NSString *)host code:(NSString *)code reply:(void (^)(BOOL))reply {
-    NSString *msg = [NSString stringWithFormat:NSLocalizedString(@"“%@” wants to connect.\n\nCode: %@\nMake sure the computer shows the same code.", nil), host, code];
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"New computer", nil)
-                                                               message:msg
-                                                        preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Cancel", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { reply(NO); }]];
-    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Allow", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { reply(YES); }]];
+    [self askCode:code of:host tries:3 reply:reply];
+}
+
+- (void)askCode:(NSString *)code of:(NSString *)host tries:(int)tries reply:(void (^)(BOOL))reply {
+    IPDAlert *a = [IPDAlert alertWithTitle:NSLocalizedString(@"New computer", nil)
+                                   message:[NSString stringWithFormat:NSLocalizedString(@"Type in the code “%@” shows.\n\nNo code there? Update ShowMyScreen on the computer.", nil), host]];
+    if (tries < 3) a.problem = NSLocalizedString(@"Incorrect code. Check it and try again.", nil);
+    [a askCode];
+    __weak IPDAlert *asked = a;
+    __weak IPDViewController *weakSelf = self;
+    [a addButton:NSLocalizedString(@"Cancel", nil) kind:IPDAlertPlain action:^{ reply(NO); }];
+    [a addButton:NSLocalizedString(@"Connect", nil) kind:IPDAlertMain action:^{
+        IPDViewController *s = weakSelf;
+        if (ipd_code_matches(asked.typed.UTF8String, code.UTF8String)) reply(YES);
+        else if (s && tries > 1) [s askCode:code of:host tries:tries - 1 reply:reply];
+        else reply(NO);
+    }];
     [self presentPrompt:a];
 }
 
 - (void)ipdClientPromptFinished {
-    UIAlertController *a = _promptAlert;
+    IPDAlert *a = _promptAlert;
     _promptAlert = nil;
     if (a.presentingViewController) [a.presentingViewController dismissViewControllerAnimated:YES completion:nil]; // not the timer's alert
 }
@@ -990,8 +1007,8 @@ static const NSTimeInterval kBackgroundGrace = 30;
     if (phase == IPD_SLEEP_EXPIRED) { [self sleepTimerDisconnect]; return; }
     if (phase == IPD_SLEEP_WARNING) [self showSleepAlert:left];
     __weak IPDViewController *weakSelf = self;
-    _sleepTimer = ipdTimer(phase == IPD_SLEEP_WARNING ? 1 : left, NO, ^{ [weakSelf armSleepTimer]; });
-    if (phase == IPD_SLEEP_WAITING) _sleepTimer.tolerance = 5; // lets iOS group the wake-up with others
+    _sleepTimer = ipdTimer(phase == IPD_SLEEP_WARNING ? 1 : left - IPD_SLEEP_WARN_S, NO, ^{ [weakSelf armSleepTimer]; });
+    if (phase == IPD_SLEEP_WAITING) _sleepTimer.tolerance = 1; // lets iOS group the wake-up with others
 }
 
 - (NSString *)sleepAlertText:(int)left {
@@ -1003,25 +1020,25 @@ static const NSTimeInterval kBackgroundGrace = 30;
     _sleepAlert = nil; // dismissed from elsewhere
     if (self.presentedViewController) return; // another question is open: the countdown runs on without the alert
     [self leaveDark];
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"Disconnect timer", nil)
-                                                               message:[self sleepAlertText:left]
-                                                        preferredStyle:UIAlertControllerStyleAlert];
+    IPDAlert *a = [IPDAlert alertWithTitle:NSLocalizedString(@"Disconnect timer", nil) message:[self sleepAlertText:left]];
     __weak IPDViewController *weakSelf = self;
-    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Continue", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
+    [a addButton:NSLocalizedString(@"Disconnect now", nil) kind:IPDAlertDanger action:^{
+        IPDViewController *s = weakSelf;
+        if (!s) return;
+        s->_sleepAlert = nil;
+        [s->_client log:@"disconnect timer: ended by the user"];
+        [s sleepTimerDisconnect];
+    }];
+    [a addButton:NSLocalizedString(@"Continue", nil) kind:IPDAlertMain action:^{
         IPDViewController *s = weakSelf;
         if (!s) return;
         s->_sleepAlert = nil;
         s->_sleepFrom = [NSDate date];
         [s->_client log:@"disconnect timer: continued"];
         [s armSleepTimer];
-    }]];
-    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Disconnect now", nil) style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
-        IPDViewController *s = weakSelf;
-        if (!s) return;
-        s->_sleepAlert = nil;
-        [s sleepTimerDisconnect];
-    }]];
+    }];
     _sleepAlert = a;
+    [_client log:@"disconnect timer: asking whether to go on"];
     [self presentViewController:a animated:YES completion:nil];
 }
 
@@ -1123,7 +1140,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     NSDictionary *a = [self overlayAttributes];
     CGColorRef color = _stats.textColor.CGColor;
     NSMutableAttributedString *s = [NSMutableAttributedString new];
-    // until the alert, then the alert's own countdown
+    // until the end of the session
     int left = 0;
     IPDSleepPhase phase = _sleepFrom ? ipd_sleep_phase(_sleepMinutes, _sleepFrom.timeIntervalSinceReferenceDate, NSDate.timeIntervalSinceReferenceDate, &left) : IPD_SLEEP_OFF;
     if ((_overlayItems & IPDOverlayTimer) && (phase == IPD_SLEEP_WAITING || phase == IPD_SLEEP_WARNING)) {

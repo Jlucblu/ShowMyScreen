@@ -36,6 +36,10 @@ pub fn ask_pairing(_peer: &str, _code: &str) -> bool {
     false
 }
 
+/// The code for an iPad that waits for it, on the screen until hide_pairing_code (GUI only; it is in the log too).
+pub fn show_pairing_code(_peer: &str, _code: &str) {}
+pub fn hide_pairing_code() {}
+
 pub fn create_display(_o: &DisplayOptions) -> Result<Box<dyn Display>> {
     bail!("no host adapter for {} yet", std::env::consts::OS)
 }

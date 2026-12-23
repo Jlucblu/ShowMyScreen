@@ -705,7 +705,7 @@ fn mode_size(full: (u32, u32), mode: u8) -> (u32, u32) {
 
 /// The largest size inside `within` with a mirrored screen's shape: the bars of a screen of another shape are not
 /// sent, the client draws them (its layer fits any picture whole). Whole macroblocks where that keeps the shape.
-fn mirrored_size(within: (u32, u32), screen: Option<(f64, f64)>) -> (u32, u32) {
+pub(crate) fn mirrored_size(within: (u32, u32), screen: Option<(f64, f64)>) -> (u32, u32) {
     let (w, h) = (within.0 as f64, within.1 as f64);
     let Some((sw, sh)) = screen.filter(|s| s.0 > 0.0 && s.1 > 0.0) else { return within };
     let round = |v: f64, most: u32| {

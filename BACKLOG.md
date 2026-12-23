@@ -26,9 +26,8 @@ On the other machines:
   at a session's end, float audio → 16-bit, Bonjour through mdns-sd, Windows socket error codes. Not
   built on Windows yet.
 - **Linux after the 2026-12-20 common-code changes**: the live session is done but for a drop mid-drag and a
-  dead cable handing over to Wi-Fi. Level with the macOS host: mirroring without the bars in the
-  picture (Stream::mirror_shape and set_view, see macos.rs); the log and
-  opening at login in the menu, pairing confirmed in a window (now in the terminal);
+  dead cable handing over to Wi-Fi. Level with the macOS host: the log and
+  opening at login in the menu, pairing (see "Pairing" below);
   recovery frames instead of keyframes (the next item, 3). Then the review's
   findings in the Linux adapter: appsrc `leaky-type=upstream` drops the new frame; fps not capped by the
   client's max_fps; `failed` not atomic and no bounds on cursor/frame metadata in linux_pw.c; `then_some`
@@ -55,6 +54,13 @@ On the other machines:
   6. *Other desktops*: KDE, X11, then Sway or Hyprland. Then decide what is the default and whether the
      Mutter code goes; NVENC and VA-API stay until the measurements of 3.
   7. *Installation*: a package with the module and the rights for `uinput`, a dependency check at start-up.
+- **Pairing: a window on Linux** (planned 2026-12-23).
+  - Linux: a window with the device's name, the code, Allow and Decline, as on the Mac. Today
+    `linux::ask_pairing` always answers no: without `--pair` and a terminal a new iPad is refused, and with
+    `--pair` it is accepted without a question. Then the host is started without `--pair`.
+  - The code for an iPad that forgot the computer: secure.rs shows it once the iPad's answer takes over a second
+    (done 2026-12-23), on Linux in the log only; `linux::show_pairing_code` and `hide_pairing_code` are empty and
+    wait for the window. The iPad has the code typed in now. Not built on Linux yet.
 - **Linux capture latency** (the Mutter path): DMA-BUF frames from PipeWire into OpenGL with the cursor drawn there
   (~3 ms less; today the frame is copied through the CPU). Laptops without NVIDIA use VA-API.
 
@@ -71,7 +77,8 @@ On the other machines:
 - **Linux:** a dependency check at start-up (GNOME/Wayland, Mutter APIs, PipeWire, GStreamer elements,
   usbmuxd); NVENC only where OpenGL runs on the NVIDIA card; other GNOME versions and distributions
   (Ubuntu 24.04, Fedora, Debian 12); wlroots compositors (Sway, Hyprland).
-- **Distribution:** TestFlight / App Store; renewing the iPad app's signature automatically; Linux packages
+- **Distribution:** TestFlight / App Store; renewing the iPad app's signature automatically
+  (About shows when it ends: "Signed until", from the app's profile); Linux packages
   (.deb, Flatpak or AppImage).
 - **Android client** (MediaCodec, AudioTrack, NSD, Monocypher, UDP with FEC/NACK; Wi-Fi first).
 

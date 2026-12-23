@@ -298,7 +298,7 @@ pub fn gui() -> bool {
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{advertise, ask_pairing, create_display, is_app_bundle, now_us, run_app, run_main_loop, set_status, start_app_mode, start_audio};
+pub use macos::{advertise, ask_pairing, create_display, hide_pairing_code, is_app_bundle, now_us, run_app, run_main_loop, set_status, show_pairing_code, start_app_mode, start_audio};
 
 // Power: whether the computer's screens sleep, waking them, the lid. Platforms without support keep
 // the defaults (screens always awake, lid open), so the iPad simply never goes dark with them.
@@ -347,7 +347,9 @@ pub fn mirror_shape() -> Option<(f64, f64)> {
     }
     #[cfg(target_os = "macos")]
     return macos::mirror_shape();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    return linux::mirror_shape();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     None
 }
 
@@ -395,7 +397,7 @@ mod gst;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{advertise, ask_pairing, create_display, is_app_bundle, now_us, run_app, run_main_loop, start_app_mode, start_audio};
+pub use linux::{advertise, ask_pairing, create_display, hide_pairing_code, is_app_bundle, now_us, run_app, run_main_loop, show_pairing_code, start_app_mode, start_audio};
 #[cfg(target_os = "linux")]
 mod linux_menu;
 #[cfg(target_os = "linux")]
@@ -407,7 +409,7 @@ pub fn start_menu() {}
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod unsupported;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub use unsupported::{advertise, ask_pairing, create_display, is_app_bundle, now_us, run_app, run_main_loop, set_status, start_app_mode, start_audio};
+pub use unsupported::{advertise, ask_pairing, create_display, hide_pairing_code, is_app_bundle, now_us, run_app, run_main_loop, set_status, show_pairing_code, start_app_mode, start_audio};
 
 #[cfg(test)]
 mod tests {

@@ -59,7 +59,7 @@ SIGN_ID="<code signing identity>" host/macos/make-app.sh --install
 
 This builds **ShowMyScreen Host.app**, copies it to `/Applications` and opens it. It lives in the menu bar
 (status, log, open at login, quit) and asks for Screen Recording and Accessibility on first launch;
-System Audio Recording is asked on the first connection. Pairing codes are confirmed in a dialog.
+System Audio Recording is asked on the first connection. Pairing is confirmed in a dialog, its code is typed in on the iPad.
 Log: `~/Library/Logs/ShowMyScreen/host.log` (today's; one file a day, `host-YYYY-MM-DD.log`, kept for 30 days). Sign with a certificate from your keychain (a self-signed
 "Code Signing" certificate is enough). Without `SIGN_ID` the script uses a certificate named
 "iPad Display Host Signing" if the keychain has one, otherwise it signs ad hoc and macOS asks for the
@@ -77,8 +77,8 @@ Open **ShowMyScreen** on the iPad. The host reconnects automatically.
 
 **Wi-Fi:** use a 5 GHz network if you can (on 2.4 GHz the iPad's Bluetooth and Wi-Fi share the radio). Video and audio travel over encrypted UDP with FEC (capped at 8 Mbit/s until you pick 14 or 20 on the panel; `--wifi-bitrate`). The host listens on port 47801 and announces itself over Bonjour; pick the computer in the menu on
 the iPad (it opens on its own when not connected, or with a three-finger hold). The cable always wins when
-plugged in. The first time, both sides show a six-digit code: if it
-matches, tap **Allow** on the iPad and **Pair** on the Mac (in a terminal: answer `y`, or start the host with `--pair`).
+plugged in. The first time, the computer shows a six-digit code: type it in on the iPad and click
+**Pair** on the Mac (in a terminal: answer `y`, or start the host with `--pair`).
 After that the pair reconnects without asking. Network traffic is encrypted (X25519 + XChaCha20-Poly1305,
 [Monocypher](https://monocypher.org)); USB stays in the clear.
 

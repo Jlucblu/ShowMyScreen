@@ -2,24 +2,25 @@
 #include <math.h>
 #include <stdio.h>
 
+#ifdef IPD_DEV
+const int ipd_sleep_choices[IPD_SLEEP_CHOICES] = {0, 2, 15, 30, 60, 120};
+#else
 const int ipd_sleep_choices[IPD_SLEEP_CHOICES] = {0, 15, 30, 60, 120};
+#endif
+
+int ipd_sleep_known(int minutes) {
+    for (int i = 0; i < IPD_SLEEP_CHOICES; i++) if (ipd_sleep_choices[i] == minutes) return minutes;
+    return 0;
+}
 
 IPDSleepPhase ipd_sleep_phase(int minutes, double from, double now, int *secondsLeft) {
     *secondsLeft = 0;
     if (minutes <= 0) return IPD_SLEEP_OFF;
-    double warnAt = from + minutes * 60.0, endAt = warnAt + IPD_SLEEP_WARN_S;
-    if (now < warnAt) {
-        int s = (int)ceil(warnAt - now);
-        *secondsLeft = s < 1 ? 1 : s;
-        return IPD_SLEEP_WAITING;
-    }
-    if (now < endAt) {
-        *secondsLeft = (int)ceil(endAt - now);
-        return IPD_SLEEP_WARNING;
-    }
-    return IPD_SLEEP_EXPIRED;
+    double left = from + minutes * 60.0 - now;
+    if (left <= 0) return IPD_SLEEP_EXPIRED;
+    *secondsLeft = (int)ceil(left);
+    return *secondsLeft > IPD_SLEEP_WARN_S ? IPD_SLEEP_WAITING : IPD_SLEEP_WARNING;
 }
-
 
 void ipd_sleep_format(int seconds, char *out, size_t n) {
     if (seconds < 0) seconds = 0;

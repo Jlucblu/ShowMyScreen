@@ -46,6 +46,9 @@ struct Args {
     /// Accept a new host's pairing code without asking
     #[arg(long)]
     yes: bool,
+    /// Seconds before the answer to the pairing, as if the iPad's user were typing the code in
+    #[arg(long, default_value_t = 0)]
+    slow_confirm: u64,
     /// Name this client shows the host
     #[arg(long, default_value = "ipd-probe")]
     name: String,
@@ -321,6 +324,7 @@ fn handshake(mut s: TcpStream, args: &Args) -> Result<(Arc<Link>, Reader, [u8; 3
     udp_in.extend_from_slice(&h2c.key);
     let mut udp_key = [0u8; 32];
     blake2b(&mut udp_key, &udp_in);
+    std::thread::sleep(Duration::from_secs(args.slow_confirm));
     // SEC_CONFIRM, both ways
     let link = Arc::new(Link { w: Mutex::new((s.try_clone()?, Some(c2h))) });
     let mut reader = Reader { r: s, rc: Some(h2c) };

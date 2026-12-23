@@ -7,7 +7,8 @@
 // What the overlay shows (bits of overlayItems), in the order of the Indicators page.
 typedef NS_OPTIONS(NSUInteger, IPDOverlayItems) {
     IPDOverlayFps = 1, IPDOverlayLatency = 2, IPDOverlaySize = 4, IPDOverlayBitrate = 8, IPDOverlayLink = 16,
-    IPDOverlayBattery = 32, IPDOverlayTimer = 64, IPDOverlayAll = 127
+    IPDOverlayBattery = 32, IPDOverlayTimer = 64,
+    IPDOverlayP95 = 128, IPDOverlayEncode = 256, IPDOverlayRtt = 512, IPDOverlayDropped = 1024, IPDOverlayAll = 2047
 };
 
 // Pages a hold on the panel's buttons opens.
@@ -28,7 +29,8 @@ typedef NS_ENUM(NSInteger, IPDMenuPage) {
 @property (nonatomic, copy) NSString *hostAddress; // the session's over Wi-Fi, nil: as Bonjour lists it
 @property (nonatomic) uint16_t hostPort;        // of a session by a typed address, else 0
 @property (nonatomic, copy) NSString *statsLine; // the host's last one (once a second), nil without a session
-@property (nonatomic, copy) NSString *message;  // status line on the computers page: "Connecting…", errors
+@property (nonatomic, copy) NSString *message;  // status line on the computers page (or under the address typed in): "Connecting…"
+- (void)fail:(NSString *)reason;                 // the message, in red: a connection that did not work out
 @property (nonatomic, copy) void (^onConnect)(NSString *host, uint16_t port, NSString *name, BOOL byUser);
 @property (nonatomic, copy) void (^onDisconnect)(void); // asks first
 @property (nonatomic, copy) NSString *autoConnectName;  // connect to this computer as soon as it appears

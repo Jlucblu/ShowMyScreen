@@ -8,8 +8,12 @@ COMMON_SRC := common/IPDClient.m common/IPDAudioPlayer.m common/IPDSecure.m comm
               common/IPDInput.c common/IPDAudioDecode.c common/IPDJitter.c common/IPDDial.c common/IPDUdpWatch.c common/IPDLayerWatch.c common/IPDStallWatch.c common/IPDDevice.c common/IPDCompat.m $(MONO)/monocypher.c
 DEPS       := $(COMMON_SRC) $(wildcard common/*.h) $(MONO)/monocypher.h
 IOS_SRC    := ios/main.m ios/IPDTouchMouse.m ios/IPDHostPicker.m ios/IPDKeyboard.m \
-              ios/IPDIcons.c ios/IPDSleepTimer.c ios/IPDCharKeys.c ios/IPDZoom.c ios/IPDPanel.c ios/IPDPower.c ios/IPDPowerRead.c ios/IPDFloatingPanel.m ios/IPDStatsLine.c ios/IPDMenuViews.m ios/IPDAddress.c
+              ios/IPDIcons.c ios/IPDSleepTimer.c ios/IPDCharKeys.c ios/IPDZoom.c ios/IPDPanel.c ios/IPDPower.c ios/IPDPowerRead.c ios/IPDFloatingPanel.m ios/IPDStatsLine.c ios/IPDMenuViews.m ios/IPDAlert.m ios/IPDAddress.c
 APP     := $(BUILD)/ios/Payload/IPadDisplay.app
+# DEV=1: a test build of the app (a two-minute disconnect timer; About says "test"). Changing it rebuilds the app.
+DEV     ?=
+DEV_STAMP := $(BUILD)/ios/.dev
+$(shell mkdir -p $(BUILD)/ios; [ "$$(cat $(DEV_STAMP) 2>/dev/null)" = "dev=$(DEV)" ] || echo "dev=$(DEV)" > $(DEV_STAMP))
 
 all: ios viewer
 
@@ -42,9 +46,9 @@ $(ICON_STAMP): ios/icon/make_icon.swift
 	xcrun swift ios/icon/make_icon.swift $(APP)
 	@touch $@
 
-$(APP)/IPadDisplay: Makefile $(IOS_SRC) $(wildcard ios/*.h) $(DEPS) $(BUILD)/ios/libopus.a
+$(APP)/IPadDisplay: Makefile $(DEV_STAMP) $(IOS_SRC) $(wildcard ios/*.h) $(DEPS) $(BUILD)/ios/libopus.a
 	@mkdir -p $(APP)
-	$(CC) $(IOS_T) $(CFLAGS) -Iios $(IOS_SRC) $(COMMON_SRC) $(BUILD)/ios/libopus.a -o $@ \
+	$(CC) $(IOS_T) $(CFLAGS) $(if $(filter 1,$(DEV)),-DIPD_DEV) -Iios $(IOS_SRC) $(COMMON_SRC) $(BUILD)/ios/libopus.a -o $@ \
 		-framework UIKit -framework Foundation -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework CoreGraphics -framework CoreText -framework AudioToolbox
 
 $(APP)/Info.plist: ios/Info.plist
@@ -92,7 +96,7 @@ icons-preview: ios/IPDIcons.c ios/IPDIcons.h tests/icons_preview.c
 LANG_UI  ?= ru
 CATALYST := -target $(shell uname -m)-apple-ios15.0-macabi -isysroot $(shell xcrun --sdk macosx --show-sdk-path) -iframework $(shell xcrun --sdk macosx --show-sdk-path)/System/iOSSupport/System/Library/Frameworks
 PREVIEW  := $(BUILD)/MenuPreview.app/Contents
-PREVIEW_SRC := tools/menu_preview.m ios/IPDHostPicker.m ios/IPDMenuViews.m ios/IPDStatsLine.c ios/IPDAddress.c ios/IPDSleepTimer.c ios/IPDIcons.c common/IPDSecure.m
+PREVIEW_SRC := tools/menu_preview.m ios/IPDHostPicker.m ios/IPDMenuViews.m ios/IPDAlert.m ios/IPDStatsLine.c ios/IPDAddress.c ios/IPDSleepTimer.c ios/IPDIcons.c common/IPDSecure.m
 menu-preview: $(PREVIEW_SRC) $(wildcard ios/*.h) ios/ru.lproj/Localizable.strings ios/en.lproj/Localizable.strings
 	@mkdir -p $(PREVIEW)/MacOS $(PREVIEW)/Resources $(BUILD)/preview-home
 	cp -R ios/ru.lproj ios/en.lproj $(PREVIEW)/Resources/

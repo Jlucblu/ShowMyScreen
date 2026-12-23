@@ -3,13 +3,46 @@
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
 ### 2026-12-23
+- **`--no-bonjour` (all hosts):** the computer does not announce itself, iPads do not list it and connect by its address.
+  On the Mac: `open -a "ShowMyScreen Host" --args --no-bonjour`. Tried with the iPad 4 and the Mac: connecting by address, pairing
+  with the code, the automatic return by the remembered address.
 - **Version 0.3.0** for the host and the iPad app.
 - **A new menu (client).** Three tabs: Broadcast (stream mode, bitrate, sound output, screen, timer), Control
   (trackpad, view only, pointer speed, panel position, gestures) and Details. New in it: connecting by an address,
   automatic connection as a switch, the list of trusted computers with Forget, each indicator over the picture on
   its own with a preview, diagnostics, a connection log (kept while the app runs), about and licenses. A hold on the
-  panel's gear, trackpad, speedometer or statistics button opens its page. The line over the picture is shorter: link, size, fps,
-  bitrate, latency; the rest is in Diagnostics. `make menu-preview` renders the pages on the Mac. Not yet tried on the iPad.
+  panel's gear, trackpad, speedometer or statistics button opens its page. The line over the picture has all
+  its values, each with a switch. `make menu-preview` renders the pages on the Mac. Tried on the iPad 4: the stream modes,
+  bitrate, sound, mirroring and view only work.
+- **The menu after its first try (client).** A row, card, tab or button lights up at once under the finger (the list
+  held quick taps back, so nothing showed; the tabs and Close/Back had no light at all). The speedometer's needle turns smoothly from where
+  it stands, on the panel too (in the menu it jumped to the end first). p95, capture and encoding, RTT, dropped frames and
+  the bitrate's cap are back in the line over the picture. The address and
+  the port on "By address" are dim examples in empty fields (no port typed in: the host's own), the keyboard opens with the page. About always has "Signed until": no expiry under the jailbreak.
+  Tried on the iPad 4.
+- **By address: the page stays (client).** After "Connect" the address page keeps its Back button and says under the
+  address what comes of it; before, it jumped to the computers with no way back. A connection that failed is told in
+  red. Close, Done and Back light up over their whole end of the header. Six and
+  twelve computers rendered on the Mac: the menu stays on the screen and scrolls. Tried on the iPad 4.
+- **The pairing code is typed in on the iPad (client, all hosts).** The iPad showed the code itself and one "Allow" let
+  in any computer; now only the computer shows it and the iPad compares what is typed (three tries). A host that
+  still knows an iPad which has forgotten it agreed without a word, so there was no code to compare: it shows the code
+  whenever the iPad's answer takes over a second (a window on the Mac, the log on Linux). The messages on the wire are
+  the same, but a host before this version shows no code in that case. Tested with ipd-probe on the Mac and on the
+  iPad 4 with the Mac.
+- **Questions in the menu's look (client).** The disconnect timer, the pairing code, a cable or another computer asking
+  for the iPad, Forget and Disconnect use a window of the app's own instead of the system's. The timer counts its last minute
+  down within the chosen time (it added one before), and the corner shows the time to the end. The address field puts the
+  dots in by itself and shows what is still to be typed as dim zeros; so does the code's, in two groups as on the computer; "Connect" works once all six digits are there, a seventh is not taken.
+  A failure with a typed address is told only on the address page. Tried on the iPad 4.
+- **Forget says what follows (client):** connecting over Wi-Fi will need pairing again; a session over Wi-Fi ends, one over the
+  cable goes on, since the cable needs no pairing. What is wrong with an entry is told apart: the code, the address (with an example) or the port. The
+  port's field takes nothing over 65535. The address ends at the right edge, as the port does. Tried on the iPad 4.
+- **Many computers (client):** on the Computers page only the computers scroll, the paired ones first; "Connect by
+  address", "Connect automatically", "Trusted computers" and "Disconnect" stay in sight. The connected computer's address
+  and port are under its name. Tried on the iPad 4 with a few computers, rendered on the Mac with 6 and 12.
+- **A test build (client):** `make -C client ios DEV=1` (also with `install-ssh`) adds a two-minute disconnect timer and
+  "test" after the version in About. The disconnect timer's question and its answer are in the host's log now.
 - **Connecting: the last pick counts (client).** Dials are numbered, so an older one or the automatic return cannot
   overtake a newer pick or end a session that started meanwhile; a declined pairing is reported; a failed switch
   keeps the running session's disconnect timer. The last computer is remembered with its address, for networks
@@ -19,13 +52,21 @@ What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
   steps of the link: five over Wi-Fi, one over the cable (40 Mbit/s, the
   decoder's limit), all with round ends now. Checked on the iPad 4: on over changes both ways, off after leaving it.
 - **A new statistics icon (client):** outlined bars with round ends; on, they are blue with the blue faintly inside.
+- **Mirroring without bars in the picture (Linux host),** as on the Mac: a 2560×1600 screen goes as 1664×1040 instead
+  of 1664×1248, and touches are mapped by the iPad's own shape. A stream size rounded to whole pixels makes no
+  thin bars either (1366×768 goes as 1664×936). Tried in a separate headless GNOME with both screens: switching
+  both ways, starting in mirroring, where the cursor lands; not with the iPad yet.
+- **The computer's screen is at a wrong scale for a moment only (Linux host).** When the virtual monitor appears, Mutter
+  does not know this set of monitors (its serial is new each time) and gives every screen its default scale. The
+  host put it back only once the capture had its first frame: 0.13 s at a start, 0.52 s after mirroring, which
+  makes a new virtual monitor at every switch. Now it does so as soon as the monitor is there: 12-83 ms on the bench.
 
 ### 2026-12-22
 - **Mirroring without bars in the picture (macOS host).** The stream takes the shape of the mirrored screen
   (1440×900: 1664×1040 instead of 1664×1248; balance 1408×880, low latency 1280×800), the iPad draws the bars.
   As sharp as before with 17 % fewer pixels to decode; the bars cost almost no bitrate, so that hardly changes.
   Touches are mapped by the iPad's own shape. It follows a change of the screen or its resolution. No new
-  client needed; the Linux host still sends the bars. Tried on the iPad 4 over Wi-Fi: switching both ways,
+  client needed. Tried on the iPad 4 over Wi-Fi: switching both ways,
   touches in the corners, the three stream sizes, reconnecting while mirroring. Known: at a switch the picture
   looks squeezed for a moment (the new size arrives before the other screen's first frame). Not tried: the
   cable, a change of the Mac's resolution.

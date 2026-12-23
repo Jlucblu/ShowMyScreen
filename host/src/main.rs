@@ -68,6 +68,9 @@ struct Args {
     /// Name shown on the iPad (default: the computer's host name)
     #[arg(long)]
     name: Option<String>,
+    /// Do not announce this computer on the network: iPads do not list it and connect by its address
+    #[arg(long)]
+    no_bonjour: bool,
     /// For tests (tests/bench.rs): a made-up picture instead of a display; answers only on 127.0.0.1:LISTEN
     /// and touches nothing of this computer (no display, sound, input, USB or Bonjour)
     #[arg(long, hide = true)]
@@ -222,7 +225,11 @@ fn run(args: Args) -> Result<()> {
         if args.target == "auto" {
             let listener = std::net::TcpListener::bind(("0.0.0.0", args.listen))
                 .with_context(|| format!("cannot listen on port {}", args.listen))?;
-            advertise(sec, args.listen);
+            if args.no_bonjour {
+                eprintln!("not announced on the network (--no-bonjour): iPads connect by this computer's address");
+            } else {
+                advertise(sec, args.listen);
+            }
             eprintln!("listening for iPads over Wi-Fi on port {} as '{}'", args.listen, sec.name);
             let run_session = &run_session;
             let knocks = knock::channel();

@@ -347,6 +347,18 @@ fn a_pairing_nobody_confirms_shows_nothing() {
     assert!(!all.contains("capture started"), "{all}");
 }
 
+/// An iPad that forgot this computer asks for its code: the host, which still knows the iPad, has to show one.
+#[test]
+fn a_known_ipad_that_asks_for_the_code_gets_it() {
+    let b = Bench::start("code");
+    b.verdict(b.probe(b.port, &["--seconds", "3"]));
+    let v = b.verdict(b.probe(b.port, &["--seconds", "3"]));
+    assert!(!v.all.contains("waits for the code"), "both know each other: {}", v.all);
+    let v = b.verdict(b.probe(b.port, &["--seconds", "3", "--slow-confirm", "3"]));
+    let code = v.all.rsplit(", code ").next().unwrap()[..7].to_string(); // as the probe worked it out
+    assert!(v.all.contains(&format!("waits for the code: {code}")), "{}", v.all);
+}
+
 #[test]
 fn mirroring_is_kept_across_a_restart_of_the_host() {
     let mut b = Bench::start("mirror");

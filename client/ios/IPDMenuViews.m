@@ -1,4 +1,7 @@
 #import "IPDMenuViews.h"
+#import "IPDAddress.h"
+#import "IPDIcons.h"
+#import <QuartzCore/QuartzCore.h>
 
 UIColor *ipdRGB(uint32_t hex) {
     return [UIColor colorWithRed:(hex >> 16 & 255) / 255.0 green:(hex >> 8 & 255) / 255.0 blue:(hex & 255) / 255.0 alpha:1];
@@ -19,6 +22,79 @@ static UILabel *label(UIView *in, CGFloat size, UIFontWeight weight, UIColor *co
     [in addSubview:l];
     return l;
 }
+
+// The light under a finger: at once, then fading out (a quick tap still shows it for a moment), as on the panel.
+void ipdPress(UIView *v, BOOL on, UIColor *lit, UIColor *rest) {
+    if (on) { [v.layer removeAllAnimations]; v.backgroundColor = lit; return; }
+    [UIView animateWithDuration:0.25 delay:0.06 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                     animations:^{ v.backgroundColor = rest; } completion:nil];
+}
+
+@implementation IPDMenuBody
+- (instancetype)initWithFrame:(CGRect)f {
+    if ((self = [super initWithFrame:f])) self.delaysContentTouches = NO;
+    return self;
+}
+- (BOOL)touchesShouldCancelInContentView:(UIView *)v {
+    return [v isKindOfClass:IPDMenuRow.class] || [v isKindOfClass:IPDMenuCard.class] || [super touchesShouldCancelInContentView:v];
+}
+@end
+
+@implementation IPDMenuFade
++ (Class)layerClass { return CAGradientLayer.class; }
+- (instancetype)initWithFrame:(CGRect)f {
+    if ((self = [super initWithFrame:f])) {
+        self.userInteractionEnabled = NO;
+        UIColor *c = ipdRGB(0x222a37);
+        ((CAGradientLayer *)self.layer).colors = @[(id)[c colorWithAlphaComponent:0].CGColor, (id)c.CGColor];
+    }
+    return self;
+}
+@end
+
+@implementation IPDSpeedDial {
+    CGFloat _size;
+    void (^_show)(UIImage *);
+    NSMutableDictionary<NSNumber *, UIImage *> *_images; // by position, in 1/16
+    CADisplayLink *_link;
+    double _at, _from, _start;
+    int _to;
+}
+- (instancetype)initWithSize:(CGFloat)size show:(void (^)(UIImage *))show {
+    if ((self = [super init])) {
+        _size = size;
+        _show = [show copy];
+        _images = [NSMutableDictionary dictionary];
+    }
+    return self;
+}
+- (void)draw {
+    NSNumber *k = @(lround(_at * 16));
+    UIImage *img = _images[k];
+    if (!img) {
+        const CGFloat s = _size;
+        img = _images[k] = ipdIcon(s, ^(CGContextRef c) { ipd_icon_speed(c, s, UIColor.whiteColor.CGColor, k.intValue / 16.0); });
+    }
+    _show(img);
+}
+- (void)turnTo:(int)position animated:(BOOL)animated {
+    if (animated && _to == position) return; // there, or on its way
+    [_link invalidate];
+    _link = nil;
+    _to = position;
+    if (!animated) { _at = position; [self draw]; return; }
+    _from = _at;
+    _start = CACurrentMediaTime();
+    _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(step)]; // holds self until it ends
+    [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+- (void)step {
+    const double t = MIN(1, (CACurrentMediaTime() - _start) / 0.2);
+    _at = _from + (_to - _from) * t * (2 - t); // slows down at the end
+    if (t >= 1) { [_link invalidate]; _link = nil; }
+    [self draw];
+}
+@end
 
 @implementation IPDMenuRow {
     UIImageView *_iconView;
@@ -70,8 +146,9 @@ static UILabel *label(UIView *in, CGFloat size, UIFontWeight weight, UIColor *co
 - (NSString *)accessibilityValue { return _value.text; }
 
 - (void)setHighlighted:(BOOL)on {
+    const BOOL was = self.highlighted;
     [super setHighlighted:on];
-    self.backgroundColor = on && self.action ? [UIColor colorWithWhite:1 alpha:0.08] : UIColor.clearColor;
+    if (was != on && self.action) ipdPress(self, on, [UIColor colorWithWhite:1 alpha:0.12], UIColor.clearColor);
 }
 
 - (void)layoutSubviews {
@@ -128,8 +205,9 @@ static UILabel *label(UIView *in, CGFloat size, UIFontWeight weight, UIColor *co
 - (NSString *)accessibilityValue { return _value.text; }
 
 - (void)setHighlighted:(BOOL)on {
+    const BOOL was = self.highlighted;
     [super setHighlighted:on];
-    self.backgroundColor = on ? [ipdRGB(IPD_BLUE) colorWithAlphaComponent:0.26] : UIColor.clearColor;
+    if (was != on) ipdPress(self, on, [ipdRGB(IPD_BLUE) colorWithAlphaComponent:0.26], UIColor.clearColor);
 }
 
 - (void)layoutSubviews {
@@ -173,6 +251,9 @@ enum { kTabIcon = 1, kTabTitle = 2 };
             t.isAccessibilityElement = YES;
             t.accessibilityLabel = titles[i];
             [t addTarget:self action:@selector(tapped:) forControlEvents:UIControlEventTouchUpInside];
+            [t addTarget:self action:@selector(pressIn:) forControlEvents:UIControlEventTouchDown | UIControlEventTouchDragEnter];
+            [t addTarget:self action:@selector(pressOut:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside |
+                                                                           UIControlEventTouchDragExit | UIControlEventTouchCancel];
             [self addSubview:t];
             [_tabs addObject:t];
             if (i) {
@@ -188,6 +269,13 @@ enum { kTabIcon = 1, kTabTitle = 2 };
 }
 
 - (void)tapped:(UIControl *)t { if (self.onSelect) self.onSelect((NSInteger)[_tabs indexOfObject:t]); }
+
+- (void)pressIn:(UIControl *)t { ipdPress(t, YES, ipdRGB(0x46566c), nil); }
+- (void)pressOut:(UIControl *)t {
+    BOOL on = (NSInteger)[_tabs indexOfObject:t] == _selected;
+    t.backgroundColor = ipdRGB(0x46566c); // the tap itself has set the tab's own colour already
+    ipdPress(t, NO, nil, on ? ipdRGB(0x354960) : [ipdRGB(0x354960) colorWithAlphaComponent:0]);
+}
 
 - (void)setSelected:(NSInteger)selected {
     _selected = selected;
@@ -258,4 +346,99 @@ enum { kTabIcon = 1, kTabTitle = 2 };
     if (from < w) [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(from, y, w - from, 4) cornerRadius:MIN(2, (w - from) / 2)] fill];
 }
 
+@end
+
+@implementation IPDMaskField {
+    IPDMask _mask;
+    UILabel *_rest;
+}
+
+- (instancetype)initWithFrame:(CGRect)f mask:(IPDMask)mask font:(UIFont *)font {
+    if ((self = [super initWithFrame:f])) {
+        _mask = mask;
+        self.defaultTextAttributes = @{NSFontAttributeName: font, NSForegroundColorAttributeName: UIColor.whiteColor, NSKernAttributeName: mask == IPDMaskCode ? @3 : @0};
+        self.tintColor = ipdRGB(0x62b8ff);
+        self.keyboardAppearance = UIKeyboardAppearanceDark;
+        self.autocorrectionType = UITextAutocorrectionTypeNo;
+        _rest = [UILabel new];
+        _rest.isAccessibilityElement = NO;
+        [self addSubview:_rest];
+        [self showRest];
+    }
+    return self;
+}
+
+- (CGFloat)wide:(NSString *)s { return [s sizeWithAttributes:@{NSFontAttributeName: self.font, NSKernAttributeName: _mask == IPDMaskCode ? @3 : @0}].width; }
+
+- (CGFloat)start {
+    const CGFloat w = self.bounds.size.width;
+    if (_mask == IPDMaskCode) return floor((w - [self wide:@"000 000"]) / 2);
+    return floor(w - [self wide:[self.text ?: @"" stringByAppendingString:_rest.text ?: @""]] - 2); // at the right edge, as the port under it; 2: the caret
+}
+
+- (CGRect)textRectForBounds:(CGRect)b { CGFloat x = [self start]; return CGRectMake(x, 0, b.size.width - x, b.size.height); }
+- (CGRect)editingRectForBounds:(CGRect)b { return [self textRectForBounds:b]; }
+
+- (void)setText:(NSString *)text {
+    [super setText:text];
+    [self showRest];
+}
+
+- (void)showRest {
+    if (!_rest) return;
+    char out[16];
+    NSString *now = self.text ?: @"", *rest;
+    if (_mask == IPDMaskCode) rest = @(ipd_code_mask(now.UTF8String, out));
+    else { ipd_address_rest(now.UTF8String, out); rest = @(out); }
+    _rest.attributedText = [[NSAttributedString alloc] initWithString:rest attributes:@{NSFontAttributeName: self.font, NSKernAttributeName: _mask == IPDMaskCode ? @3 : @0, NSForegroundColorAttributeName: ipdRGB(0x647285)}];
+    [self setNeedsLayout];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _rest.frame = CGRectMake([self start] + [self wide:self.text ?: @""], 0, ceil([self wide:_rest.text ?: @""]) + 1, self.bounds.size.height);
+}
+
+- (void)change:(NSRange)range to:(NSString *)s {
+    NSString *now = self.text ?: @"";
+    if (NSMaxRange(range) > now.length) return;
+    NSString *raw = [now stringByReplacingCharactersInRange:range withString:s];
+    NSUInteger caret = range.location + s.length;
+    if (_mask == IPDMaskCode) {
+        char out[8], before[8];
+        if (s.length == 1 && !range.length && self.complete) return; // full: a digit in the middle would push the last one out
+        ipd_code_mask([raw substringToIndex:caret].UTF8String, before);
+        ipd_code_mask(raw.UTF8String, out);
+        [self put:@(out) caret:strlen(before)];
+        return;
+    }
+    if (s.length > 1) { // pasted: as it is, never bent into another address
+        raw = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (raw.length > 40) return;
+        [self put:raw caret:raw.length];
+        return;
+    }
+    if (!ipd_address_draft(now.UTF8String)) { [self put:raw caret:caret]; return; } // something pasted: corrected by hand
+    if (s.length && caret == raw.length) {
+        char out[16];
+        ipd_address_mask(raw.UTF8String, out);
+        [self put:@(out) caret:strlen(out)];
+        return;
+    }
+    // inside the address, or a deletion: only what leaves it one (a dot between two long parts stays)
+    if ([s isEqualToString:@","]) raw = [now stringByReplacingCharactersInRange:range withString:@"."];
+    if (ipd_address_draft(raw.UTF8String)) [self put:raw caret:caret];
+    else if (!s.length) [self put:now caret:caret];
+}
+
+- (BOOL)complete {
+    char out[8];
+    return _mask == IPDMaskCode ? !*ipd_code_mask((self.text ?: @"").UTF8String, out) : self.text.length > 0;
+}
+
+- (void)put:(NSString *)text caret:(NSUInteger)at {
+    self.text = text;
+    UITextPosition *p = [self positionFromPosition:self.beginningOfDocument offset:(NSInteger)MIN(at, text.length)];
+    if (p) self.selectedTextRange = [self textRangeFromPosition:p toPosition:p];
+}
 @end

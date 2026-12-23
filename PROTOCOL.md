@@ -43,7 +43,7 @@ Every message is `u32 BE length (type + payload)` · `u8 type` · payload. All i
 | 0x87 | AUDIO_STATE | u8 audio mode now in effect (reply to AUDIO_MODE, once after HELLO, and when the computer's menu switches it) |
 | 0x8B | INPUT_UDP | — the client's datagrams arrive (see UDP input); sent once per UDP setup · *optional: u8 flags, bit 0 = the host takes 0x24 "shown at" datagrams* |
 | 0x8C | STREAM_MODE | u8 mode · u8 applied — 1: the stream changed size in place (the next frame is a keyframe of the new size with its SPS/PPS; the session, its sound and input go on), 0: not on this host — the client starts a new session |
-| 0x8D | DISPLAY_MODE | u8 what the iPad shows now (0 second display, 1 mirroring) — after HELLO, only from a host that can mirror (the client offers the switch only then), and on every change. Mirroring: the virtual display is removed and the computer's screen (the main one, or the one picked in the computer's menu) is captured into the same stream: in the screen's own shape, the client fits it whole and draws the bars (macOS host), or fitted whole with the bars in the picture (Linux host). POINTER coordinates stay fractions of the client's whole screen, bars included, and the host maps them past the bars |
+| 0x8D | DISPLAY_MODE | u8 what the iPad shows now (0 second display, 1 mirroring) — after HELLO, only from a host that can mirror (the client offers the switch only then), and on every change. Mirroring: the virtual display is removed and the computer's screen (the main one, or the one picked in the computer's menu) is captured into the same stream: in the screen's own shape, the client fits it whole and draws the bars. POINTER coordinates stay fractions of the client's whole screen, bars included, and the host maps them past the bars |
 | 0x8E | NOT_ALLOWED | u8 reason (1 = the computer has no Screen Recording permission) — sent instead of a session: the host makes no virtual display and closes the link; the client says what to do on the computer and does not return there on its own for 30 s (over the cable the host dials again once it is allowed) |
 | 0x8F | INPUT_LOCK | u8 flags: bit 0 = locked on the iPad, bit 1 = locked on the computer (its menu's "Block Input from iPad") — after HELLO and on every change. While either is set the host drops pointer moves and presses (from TCP and UDP), scrolls and keys, and releases any button held when the lock began; a release still passes. Lifting the computer's lock lifts the iPad's too; the iPad cannot lift the computer's |
 | 0x94 | STREAM_RATE | u8 the bitrate cap in effect, Mbit/s · u8 the highest step · u8[3] the steps of this link, lowest first (cable 8, 20, 40; Wi-Fi 8, 14, 20; missing from the first hosts with this message: 8, 20, 40 up to the highest) · *optional: u8 1 = the cap is automatic, 0 = fixed; sent by hosts that can* — after HELLO and on every change; a client offers the setting only when it came. It is a cap: rate control still goes below it on congestion |
@@ -75,7 +75,7 @@ Keys are X25519. With `T = "ipad-display/1" ‖ C_static ‖ C_eph ‖ H_static 
 
 - `K = BLAKE2b-512(T ‖ X25519(C_eph,H_eph) ‖ X25519(C_static,H_static) ‖ X25519(C_eph,H_static) ‖ X25519(C_static,H_eph))`,
   client→host key = `K[0..32]`, host→client key = `K[32..64]`;
-- pairing code = `BLAKE2b-64("sas" ‖ T)` as a big-endian u64, mod 1 000 000, shown as six digits.
+- pairing code = `BLAKE2b-64("sas" ‖ T)` as a big-endian u64, mod 1 000 000, six digits.
 
 **Knock:** a host may also connect to the client over the network on its own. If the client is showing
 another computer, it asks its user after step 5 (up to 30 s) and answers **0x14 BUSY** (encrypted, no
@@ -87,8 +87,10 @@ free and its user did not tap Disconnect. A host whose Wi-Fi session with this c
 **0x1A LEAVING** knocks on it by itself once the client has announced `auto=1` for 8 s (every 15 s at
 most, for up to 10 minutes). The client drops `auto=1` while it connects to a computer its user picked.
 
-A side whose stored list already contains the peer's static key accepts on its own; otherwise it shows the
-code and asks the user. The host commits to n_h before it sees n_c, so a man in the middle cannot grind
+A side whose stored list already contains the peer's static key accepts on its own; otherwise it asks its
+user. The host shows the code; the client does not: its user has to type in what the host shows, and the client
+compares it with its own. A host that has accepted (it may know a client that has forgotten it) shows the code
+again when the client's SEC_CONFIRM takes longer than 1 s, until it arrives. The host commits to n_h before it sees n_c, so a man in the middle cannot grind
 its keys to make the codes on both screens match. Both sides then remember the peer's static key.
 
 After step 4 every message is encrypted: `u32 BE length` · XChaCha20-Poly1305(type ‖ payload) · 16 B tag,

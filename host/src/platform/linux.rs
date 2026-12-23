@@ -57,6 +57,10 @@ pub fn ask_pairing(_peer: &str, _code: &str) -> bool {
     false
 }
 
+/// The code for an iPad that waits for it, on the screen until hide_pairing_code (GUI only; it is in the log too).
+pub fn show_pairing_code(_peer: &str, _code: &str) {}
+pub fn hide_pairing_code() {}
+
 // ---------- power: blanked screens, waking them, the lid ----------
 // GNOME blanks the screens (DisplayConfig PowerSaveMode != 0, the screen shield active) before it
 // locks, and logind announces a suspend; the lid state comes from logind too. Polled every 0.5 s on
@@ -363,6 +367,14 @@ pub fn menu_screens(conn: &Connection) -> Vec<super::linux_menu::Screen> {
         .collect()
 }
 
+/// The size in pixels of the screen mirroring would show now.
+pub fn mirror_shape() -> Option<(f64, f64)> {
+    let st = display_state(&bus().ok()?).ok()?;
+    let ours = OURS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let ((w, h), _) = geometry(&st, &mirror_target(&st, Some(&ours), &crate::session::DISPLAY_SWITCH.screen())?)?;
+    Some((w as f64, h as f64))
+}
+
 fn open_mirror(conn: &Connection, dead: &Arc<AtomicBool>, ours: Option<&str>) -> Result<Shown> {
     let st = display_state(conn)?;
     let c = mirror_target(&st, ours, &crate::session::DISPLAY_SWITCH.screen()).ok_or_else(|| anyhow!("no screen to mirror"))?;
@@ -377,6 +389,8 @@ fn canvas((w, h): (u32, u32), (sw, sh): (u32, u32)) -> (u32, u32) {
     let even = |x: u64| (x as u32 + 1) & !1;
     match a.cmp(&b) {
         _ if sw == 0 || sh == 0 => (w, h),
+        // the same shape but for the rounding of the stream's size (session.rs mirrored_size)
+        _ if a.abs_diff(b) * 200 <= a.max(b) => (w, h),
         std::cmp::Ordering::Equal => (w, h),
         std::cmp::Ordering::Greater => (w, even(a.div_ceil(sw as u64)).max(h)),
         std::cmp::Ordering::Less => (even(b.div_ceil(sh as u64)).max(w), h),
@@ -445,6 +459,11 @@ impl Display for LinuxDisplay {
             Ok::<_, anyhow::Error>((Arc::new(Capture::start(Box::new(describe), source, p.bitrate_kbps, (p.width, p.height))?), source))
         };
         let mut before = snapshot(&self.s.conn);
+        let new = {
+            let n = self.s.shown();
+            n.mirror.is_none() && still_listed(n.monitor.clone(), &before.connectors).is_none()
+        };
+        let mut placing = if new { Some(place_when_it_appears(&self.s, &before)?) } else { None };
         let (capture, source) = match start() {
             Err(e) if self.s.shown().mirror.is_some() => {
                 // a second display is better than no session at all
@@ -453,6 +472,7 @@ impl Display for LinuxDisplay {
                 let cast = Arc::new(open_cast(&self.s.conn, &self.s.dead, None)?);
                 let old = std::mem::replace(&mut *self.s.shown(), Shown { cast, mirror: None, px: self.s.virt, monitor: None });
                 drop(old);
+                placing = Some(place_when_it_appears(&self.s, &before)?);
                 start()?
             }
             r => r?,
@@ -462,7 +482,7 @@ impl Display for LinuxDisplay {
         if mirror {
             follow_mirror(&self.s, &capture, &logical);
         } else {
-            place_virtual(&self.s, before, &capture, &logical)?;
+            place_virtual(&self.s, before, placing, &capture, &logical)?;
         }
         let stop = Arc::new(AtomicBool::new(false));
         let pull = {
@@ -474,7 +494,7 @@ impl Display for LinuxDisplay {
             let (s, stop, logical, capture) = (self.s.clone(), stop.clone(), logical.clone(), capture.clone());
             std::thread::Builder::new().name("ipd-scale".into()).spawn(move || watch_monitors(&s, &capture, &logical, &stop))?
         };
-        Ok(Box::new(LinuxStream { s: self.s.clone(), capture, stop, threads: Mutex::new(vec![pull, watch]), input, scroll_away: AtomicBool::new(false), logical }))
+        Ok(Box::new(LinuxStream { s: self.s.clone(), capture, stop, threads: Mutex::new(vec![pull, watch]), input, scroll_away: AtomicBool::new(false), logical, view: Mutex::new((p.width, p.height)) }))
     }
     fn describe(&self) -> String {
         let n = self.s.shown();
@@ -485,9 +505,18 @@ impl Display for LinuxDisplay {
     }
 }
 
+/// Gives a new virtual monitor its scale and the others back theirs the moment it appears, while the capture still
+/// waits for its first frame. Mutter gives every monitor its default scale when it comes (see Snapshot), and until
+/// that is undone the computer's own screen is seen at a wrong scale: 0.5 s when this waited for the capture.
+type Placing = std::thread::JoinHandle<Result<(String, f64)>>;
+fn place_when_it_appears(s: &Screens, before: &Snapshot) -> Result<Placing> {
+    let (conn, before, scale) = (s.conn.clone(), before.clone(), s.scale);
+    Ok(std::thread::Builder::new().name("ipd-place".into()).spawn(move || setup_monitor(&conn, &before, scale))?)
+}
+
 /// The virtual monitor is there once the capture runs: gives it its scale and place (or finds it as the
 /// last stream left it). `before`: the layout without it.
-fn place_virtual(s: &Screens, before: Snapshot, capture: &Capture, logical: &Mutex<(f64, f64)>) -> Result<()> {
+fn place_virtual(s: &Screens, before: Snapshot, placing: Option<Placing>, capture: &Capture, logical: &Mutex<(f64, f64)>) -> Result<()> {
     let kept = still_listed(s.shown().monitor.clone(), &connectors(&s.conn));
     let (connector, before, scale) = match kept {
         Some((c, b)) => {
@@ -496,7 +525,10 @@ fn place_virtual(s: &Screens, before: Snapshot, capture: &Capture, logical: &Mut
             (c, b, k)
         }
         None => {
-            let (c, k) = setup_monitor(&s.conn, &before, s.scale)?;
+            let (c, k) = match placing {
+                Some(t) => t.join().unwrap_or_else(|_| bail!("the thread that places the virtual monitor panicked"))?,
+                None => setup_monitor(&s.conn, &before, s.scale)?,
+            };
             eprintln!("virtual monitor {c} at scale {k}");
             (c, before, k)
         }
@@ -903,6 +935,14 @@ struct LinuxStream {
     scroll_away: AtomicBool,
     /// the monitor's size in logical pixels (pointer coordinates)
     logical: Arc<Mutex<(f64, f64)>>,
+    /// the client's screen: touches are fractions of it, the picture is fitted whole into it
+    view: Mutex<(u32, u32)>,
+}
+
+/// The iPad's whole screen in the shown monitor's logical pixels: the monitor and the bars around it.
+fn whole((lw, lh): (f64, f64), (vw, vh): (u32, u32)) -> (f64, f64) {
+    let shape = vw.max(1) as f64 / vh.max(1) as f64;
+    (lw.max(lh * shape), lh.max(lw / shape))
 }
 
 impl LinuxStream {
@@ -922,14 +962,11 @@ impl LinuxStream {
     fn logical(&self) -> (f64, f64) {
         *self.logical.lock().unwrap_or_else(|e| e.into_inner())
     }
-    fn size(&self) -> (u32, u32) {
-        *self.capture.size.lock().unwrap_or_else(|e| e.into_inner())
+    fn view(&self) -> (u32, u32) {
+        *self.view.lock().unwrap_or_else(|e| e.into_inner())
     }
-    /// The whole picture's size in logical pixels, bars included.
     fn picture(&self) -> (f64, f64) {
-        let ((lw, lh), (sw, sh)) = (self.logical(), self.size());
-        let shape = sw as f64 / sh.max(1) as f64;
-        (lw.max(lh * shape), lh.max(lw / shape))
+        whole(self.logical(), self.view())
     }
     /// Moves the capture and the input to `next` and ends what was shown before. The old session has to
     /// end first: Mutter sends no frames of a monitor while a virtual one that was streamed is still open.
@@ -954,8 +991,9 @@ impl LinuxStream {
     fn to_virtual(&self) -> Result<()> {
         let before = snapshot(&self.s.conn);
         let cast = Arc::new(open_cast(&self.s.conn, &self.s.dead, None)?);
+        let placing = Some(place_when_it_appears(&self.s, &before)?);
         self.show(Shown { cast, mirror: None, px: self.s.virt, monitor: None })?;
-        place_virtual(&self.s, before, &self.capture, &self.logical)
+        place_virtual(&self.s, before, placing, &self.capture, &self.logical)
     }
 }
 
@@ -994,8 +1032,8 @@ impl Stream for LinuxStream {
         true
     }
     fn pointer(&self, action: PointerAction, button: MouseButton, x: f64, y: f64) {
-        let ((lw, lh), (sw, sh)) = (self.logical(), self.size());
-        let (x, y) = super::letterbox(x, y, sw, sh, lw, lh);
+        let ((lw, lh), (vw, vh)) = (self.logical(), self.view());
+        let (x, y) = super::letterbox(x, y, vw, vh, lw, lh);
         // Mutter takes a position on a virtual monitor in points, on a real one in pixels
         let (w, h) = {
             let n = self.s.shown();
@@ -1047,6 +1085,13 @@ impl Stream for LinuxStream {
         }
         self.capture.switching.store(false, Ordering::SeqCst);
         self.s.shown().mirror.is_some()
+    }
+    fn mirror_shape(&self) -> Option<(f64, f64)> {
+        let n = self.s.shown();
+        n.mirror.as_ref().map(|_| (n.px.0 as f64, n.px.1 as f64))
+    }
+    fn set_view(&self, width: u32, height: u32) {
+        *self.view.lock().unwrap_or_else(|e| e.into_inner()) = (width, height);
     }
     fn mirror_moved(&self) -> bool {
         let Some(now) = self.s.shown().mirror.clone() else { return false };
@@ -1229,10 +1274,10 @@ fn setup_monitor(c: &Connection, before: &Snapshot, want: u32) -> Result<(String
         if let Some(n) = connectors(c).into_iter().find(|n| !before.connectors.contains(n)) {
             break n;
         }
-        if t.elapsed() > Duration::from_secs(3) {
-            bail!("the virtual monitor did not appear");
+        if t.elapsed() > Duration::from_secs(6) {
+            bail!("the virtual monitor did not appear"); // (the capture itself waits 5 s for a frame)
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(4)); // every one of them is seen: the screens are at wrong scales
     };
     if want > 1 {
         if let Err(e) = apply_scale(c, &connector, want as f64, before) {
@@ -1778,6 +1823,16 @@ mod keysym_tests {
         assert_eq!(canvas((1080, 1920), (1664, 1248)), (2560, 1920)); // upright: on the sides
         let (w, h) = canvas((1366, 768), (1408, 1056));
         assert!(w == 1366 && h >= 1024 && h % 2 == 0);
+        // a stream of the monitor's own shape but for the rounding of its size: no thin bars
+        assert_eq!(canvas((1366, 768), (1664, 936)), (1366, 768));
+        assert_eq!(canvas((1080, 1920), (702, 1248)), (1080, 1920));
+    }
+
+    #[test]
+    fn a_finger_moves_by_the_ipads_whole_screen_bars_included() {
+        assert_eq!(whole((1280.0, 960.0), (2048, 1536)), (1280.0, 960.0)); // the second display
+        assert_eq!(whole((2560.0, 1600.0), (2048, 1536)), (2560.0, 1920.0)); // mirroring: bars above and below
+        assert_eq!(whole((900.0, 1600.0), (2000, 1000)), (3200.0, 1600.0)); // ... on the sides
     }
 
     /// Needs GNOME (a separate headless one): the second display → the computer's screen → back. Writes the
@@ -1795,6 +1850,14 @@ mod keysym_tests {
         let (tx, rx) = std::sync::mpsc::sync_channel(600);
         sink.attach(tx);
         let st = d.start_stream(&p, sink.clone()).unwrap();
+        st.set_view(2048, 1536);
+        assert_eq!(st.mirror_shape(), None);
+        // what a session does after a switch
+        let reshape = |st: &dyn Stream| {
+            let (w, h) = crate::session::mirrored_size((p.width, p.height), st.mirror_shape());
+            println!("stream {w}x{h}");
+            assert!(st.resize(w, h));
+        };
         let out = std::env::var("IPD_TEST_OUT").unwrap();
         let watch = |part: u32| {
             let (mut file, mut n, mut keys, t) = (Vec::new(), 0, 0, Instant::now());
@@ -1826,6 +1889,9 @@ mod keysym_tests {
             let t = Instant::now();
             assert_eq!(st.set_mirror(on), on);
             println!("mirror {on}: {} ms", t.elapsed().as_millis());
+            assert_eq!(st.mirror_shape().is_some(), on);
+            assert!(!on || st.mirror_shape() == mirror_shape());
+            reshape(&*st);
             while rx.try_recv().is_ok() {}
             st.request_keyframe();
             std::thread::sleep(Duration::from_millis(1500)); // (the capture reconnects once more)
@@ -1844,11 +1910,14 @@ mod keysym_tests {
         crate::session::DISPLAY_SWITCH.set(true);
         let d = create_display(&DisplayOptions { width: 1024, height: 768, hidpi: true, refresh: 60 }).unwrap();
         println!("{}", d.describe());
-        let st = d.start_stream(&p, sink.clone()).unwrap();
+        let (width, height) = crate::session::mirrored_size((p.width, p.height), mirror_shape());
+        let st = d.start_stream(&StreamParams { width, height, ..p }, sink.clone()).unwrap();
+        st.set_view(2048, 1536);
         st.pointer(PointerAction::Move, MouseButton::Left, 0.75, 0.75);
         watch(4);
         assert_eq!(names(), start);
         assert!(!st.set_mirror(false));
+        reshape(&*st);
         watch(5);
         assert_eq!(names().len(), start.len() + 1);
     }

@@ -3,6 +3,7 @@
 #import "IPDPanel.h"
 #import "IPDCompat.h"
 #import "IPDHostPicker.h" // IPDMenuPage
+#import "IPDMenuViews.h"  // IPDSpeedDial
 
 static const CGFloat kIcon = 31; // pt, as in the sketch
 
@@ -35,7 +36,7 @@ static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
 @implementation IPDFloatingPanel {
     NSArray<UIButton *> *_all, *_buttons; // every button; those shown now
     UIButton *_speed, *_rate, *_stats, *_pad, *_kb, *_lock;
-    UIImage *_speedImages[3];
+    IPDSpeedDial *_dial; // the icon of _speed
     UIImage *_statsOn, *_statsOff, *_padOn, *_padOff, *_lockOn, *_lockOff;
     int _side;
     NSTimer *_idle;
@@ -58,8 +59,9 @@ static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
         _padOn = icon(^(CGContextRef c, CGFloat s) { ipd_icon_trackpad(c, s, lit.CGColor); });
         _padOff = icon(^(CGContextRef c, CGFloat s) { ipd_icon_trackpad(c, s, white.CGColor); });
         _pad = [self button:_padOff action:@selector(trackpadTapped)];
-        for (int p = 0; p < 3; p++) _speedImages[p] = icon(^(CGContextRef c, CGFloat s) { ipd_icon_speed(c, s, white.CGColor, p); });
-        _speed = [self button:_speedImages[0] action:@selector(speedTapped)];
+        UIButton *speed = _speed = [self button:nil action:@selector(speedTapped)];
+        _dial = [[IPDSpeedDial alloc] initWithSize:kIcon show:^(UIImage *img) { [speed setImage:img forState:UIControlStateNormal]; }];
+        [_dial turnTo:0 animated:NO];
         _rate = [self button:nil action:@selector(rateTapped)];
         _rate.hidden = YES; // until the host says it has the setting
         // two clear states, as in sketch 004: on — a blue icon on a lit circle, off — a plain white icon
@@ -175,7 +177,7 @@ static int needle(IPDStreamMode m) { return m == IPDStreamLowLatency ? 2 : m == 
 
 - (void)setStreamMode:(IPDStreamMode)mode {
     _streamMode = mode;
-    [_speed setImage:_speedImages[needle(mode)] forState:UIControlStateNormal];
+    [_dial turnTo:needle(mode) animated:self.shown];
 }
 
 - (void)setStatsShown:(BOOL)shown {
