@@ -6,6 +6,9 @@ use super::*;
 use std::sync::atomic::{AtomicI64, AtomicU32};
 use std::time::{Duration, Instant};
 
+/// The computer's screen that mirroring pretends to show: 16:10, not the iPad's shape.
+pub const SCREEN: (f64, f64) = (1440.0, 900.0);
+
 pub struct TestDisplay;
 
 /// Every so many frames one is a long-term reference.
@@ -148,6 +151,9 @@ impl Stream for TestStream {
         self.s.mirror.store(on, Ordering::SeqCst);
         self.request_keyframe();
         on
+    }
+    fn mirror_shape(&self) -> Option<(f64, f64)> {
+        self.s.mirror.load(Ordering::SeqCst).then_some(SCREEN)
     }
     fn key_text(&self, text: &str) {
         eprintln!("test input: text {text}");

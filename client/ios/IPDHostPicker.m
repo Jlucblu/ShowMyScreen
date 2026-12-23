@@ -1,27 +1,50 @@
 #import "IPDHostPicker.h"
+#import "IPDMenuViews.h"
 #import "IPDSecure.h"
 #import "IPDIcons.h"
 #import "IPDSleepTimer.h"
+#import "IPDStatsLine.h"
+#import "IPDAddress.h"
 #import "IPDPanel.h"
+#import <arpa/inet.h>
+#import <objc/runtime.h>
+#import <sys/sysctl.h>
 
-// An icon drawn by one of the IPDIcons functions, as a UIImage of s × s points.
-static UIImage *iconImage(CGFloat s, void (^draw)(CGContextRef c)) {
-    UIGraphicsBeginImageContextWithOptions(CGSizeMake(s, s), NO, 0);
-    draw(UIGraphicsGetCurrentContext());
-    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    return img;
-}
+#define T(s) NSLocalizedString(s, nil)
 
-@interface IPDHostPicker () <UITableViewDataSource, UITableViewDelegate, NSNetServiceBrowserDelegate, NSNetServiceDelegate>
+static const CGFloat kWidth = 560, kHeight = 440, kHead = 72, kNav = 55, kMostBody = 585;
+static const int kHostPort = 47801; // the host's, offered on the "By address" page
+
+@interface IPDHostPicker () <NSNetServiceBrowserDelegate, NSNetServiceDelegate, UITextFieldDelegate>
 @end
 
 @implementation IPDHostPicker {
-    UILabel *_title, *_message, *_hint;
-    UIButton *_keyboardButton, *_statsButton, *_speedButton;
-    UIImage *_speedImages[3]; // the needle at position 0, 1, 2
-    UITableView *_table;
-    UISlider *_pointerSlider;
+    UIControl *_head; // the computer's name: opens the computers
+    UIView *_dot;
+    UILabel *_name, *_link, *_headMore, *_pageTitle;
+    UIButton *_done, *_back;
+    UIScrollView *_body;
+    IPDMenuTabs *_tabs;
+    CGFloat _y;       // where the next row of the page being built goes
+    NSMutableArray<IPDMenuRow *> *_rows;
+    IPDMenuCard *_modeCard, *_rateCard;
+    UILabel *_preview;
+    UITextField *_ip, *_port;
+    UILabel *_hint;   // under them
+    NSString *_ipDraft, *_portDraft; // what they held when the page was last built
+    NSTimeInterval _typedAt; // the address page was opened or typed in
+    BOOL _wasChoosing;
+    NSString *_listed;       // the computers as the page shows them
+    BOOL _stale;             // the message changed since
+    BOOL _late;              // a rebuild waits for the finger to go
+    IPDMenuPage _page;
+    NSMutableArray<NSNumber *> *_trail; // the pages to go back to
+    NSInteger _tab;
+    int _rate, _rateBars, _needle; // _needle: where the card shows it
+    NSArray<NSNumber *> *_rateSteps;
+    IPDStatsLine _now; // the statistics line, taken apart
+    BOOL _haveNow;
+    NSMutableArray<NSArray<NSString *> *> *_events; // time, text; newest first
     NSNetServiceBrowser *_browser;
     NSMutableArray<NSNetService *> *_services;
     NSNetService *_pending; // the one the user tapped, being resolved
@@ -29,153 +52,500 @@ static UIImage *iconImage(CGFloat s, void (^draw)(CGContextRef c)) {
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
-        self.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.94];
-        self.layer.cornerRadius = 16;
+        self.backgroundColor = ipdRGB(0x222a37);
+        self.layer.cornerRadius = 24;
         self.clipsToBounds = YES;
         _services = [NSMutableArray array];
+        _trail = [NSMutableArray array];
+        _rows = [NSMutableArray array];
+        _events = [NSMutableArray array];
+        _page = IPDMenuComputers;
+        _displayMode = _audioMode = -1;
+        _panelSide = IPD_SIDE_NEAREST;
+        _pointerSpeed = 0.5f;
+        _overlayItems = IPDOverlayAll;
+        _autoReturn = YES;
 
-        _title = [UILabel new];
-        _title.text = @"ShowMyScreen";
-        _title.textColor = UIColor.whiteColor;
-        _title.font = [UIFont systemFontOfSize:24 weight:UIFontWeightSemibold];
-        [self addSubview:_title];
+        _head = [[UIControl alloc] initWithFrame:CGRectMake(0, 0, kWidth - 132, kHead)];
+        [_head addTarget:self action:@selector(headTapped) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_head];
+        _dot = [[UIView alloc] initWithFrame:CGRectMake(24, 24, 11, 11)];
+        _dot.backgroundColor = ipdRGB(IPD_MENU_GREEN);
+        _dot.layer.cornerRadius = 5.5;
+        _dot.userInteractionEnabled = NO;
+        [_head addSubview:_dot];
+        _name = [self label:24 weight:UIFontWeightSemibold color:UIColor.whiteColor in:_head];
+        _link = [self label:15 weight:UIFontWeightRegular color:ipdRGB(0xbfbfbf) in:_head];
+        _headMore = [self label:26 weight:UIFontWeightLight color:ipdRGB(0xb6b6bc) in:_head];
+        _headMore.text = @"›";
+        _name.frame = CGRectMake(44, 13, kWidth - 132 - 44 - 30, 30);
+        _link.frame = CGRectMake(44, 43, kWidth - 132 - 44 - 30, 19);
+        _headMore.frame = CGRectMake(kWidth - 132 - 16, 18, 16, 32);
+        _head.isAccessibilityElement = YES;
+        _head.accessibilityTraits = UIAccessibilityTraitButton;
 
-        // top right: keyboard (while connected) and the statistics overlay on / off
-        const CGFloat s = 28;
-        UIImage *kb = iconImage(s, ^(CGContextRef c) { ipd_icon_keyboard(c, s, UIColor.whiteColor.CGColor); });
-        _keyboardButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        [_keyboardButton setImage:kb forState:UIControlStateNormal];
-        _keyboardButton.accessibilityLabel = NSLocalizedString(@"Keyboard", nil);
-        [_keyboardButton addTarget:self action:@selector(keyboardTapped) forControlEvents:UIControlEventTouchUpInside];
-        _keyboardButton.hidden = YES;
-        [self addSubview:_keyboardButton];
-        UIImage *on = iconImage(s, ^(CGContextRef c) { ipd_icon_stats_on(c, s, UIColor.whiteColor.CGColor); });
-        UIImage *off = iconImage(s, ^(CGContextRef c) { ipd_icon_stats(c, s, [UIColor colorWithWhite:1 alpha:0.35].CGColor); });
-        _statsButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        [_statsButton setImage:off forState:UIControlStateNormal];
-        [_statsButton setImage:on forState:UIControlStateSelected];
-        _statsButton.accessibilityLabel = NSLocalizedString(@"Statistics", nil);
-        [_statsButton addTarget:self action:@selector(statsTapped) forControlEvents:UIControlEventTouchUpInside];
-        [self addSubview:_statsButton];
-        // the stream mode: the needle left (full sharpness), on top (balance) or right (low latency)
-        for (int p = 0; p < 3; p++)
-            _speedImages[p] = iconImage(s, ^(CGContextRef c) { ipd_icon_speed(c, s, UIColor.whiteColor.CGColor, p); });
-        _speedButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        [_speedButton setImage:_speedImages[0] forState:UIControlStateNormal];
-        _speedButton.accessibilityLabel = NSLocalizedString(@"Stream mode", nil);
-        [_speedButton addTarget:self action:@selector(speedTapped) forControlEvents:UIControlEventTouchUpInside];
-        [self addSubview:_speedButton];
+        _pageTitle = [self label:24 weight:UIFontWeightSemibold color:UIColor.whiteColor in:self];
+        _pageTitle.textAlignment = NSTextAlignmentCenter;
+        _pageTitle.adjustsFontSizeToFitWidth = YES;
+        _back = [self button:T(@"‹ Back") bold:NO action:@selector(goBack)];
+        _done = [self button:T(@"Close") bold:YES action:@selector(close)];
 
-        _message = [UILabel new];
-        _message.textColor = UIColor.lightGrayColor;
-        _message.font = [UIFont systemFontOfSize:15];
-        _message.numberOfLines = 2;
-        [self addSubview:_message];
+        _body = [UIScrollView new];
+        _body.indicatorStyle = UIScrollViewIndicatorStyleWhite;
+        [self addSubview:_body];
 
-        _pointerSlider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 220, 31)];
-        _pointerSlider.minimumValue = 0;
-        _pointerSlider.maximumValue = 1;
-        _pointerSlider.continuous = YES;
-        _pointerSlider.minimumTrackTintColor = [UIColor colorWithRed:0.3 green:0.85 blue:0.45 alpha:1];
-        [_pointerSlider addTarget:self action:@selector(pointerSpeedChanged:) forControlEvents:UIControlEventValueChanged];
-        self.pointerSpeed = 0.5f;
-
-        _table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
-        _table.backgroundColor = UIColor.clearColor;
-        _table.separatorColor = [UIColor colorWithWhite:1 alpha:0.12];
-        _table.rowHeight = 56;
-        _table.dataSource = self;
-        _table.delegate = self;
-        [self addSubview:_table];
-
-        _hint = [UILabel new];
-        _hint.text = NSLocalizedString(@"Connect a cable for the lowest latency.", nil);
-        _hint.textColor = UIColor.grayColor;
-        _hint.font = [UIFont systemFontOfSize:13];
-        [self addSubview:_hint];
+        _tabs = [[IPDMenuTabs alloc] initWithTitles:@[T(@"Broadcast"), T(@"Control"), T(@"Details")]
+                                              icons:@[^(CGContextRef c, CGFloat s, CGColorRef color) { ipd_icon_display(c, s, color); },
+                                                      ^(CGContextRef c, CGFloat s, CGColorRef color) { ipd_icon_trackpad(c, s, color); },
+                                                      ^(CGContextRef c, CGFloat s, CGColorRef color) { ipd_icon_stats(c, s, color); }]];
+        _tabs.frame = CGRectMake(20, kHeight - 16 - 64, kWidth - 40, 64);
+        __weak IPDHostPicker *w = self;
+        _tabs.onSelect = ^(NSInteger i) { [w selectTab:i]; };
+        [self addSubview:_tabs];
+        [self rebuild];
     }
     return self;
 }
 
-- (void)layoutSubviews {
-    [super layoutSubviews];
-    CGFloat w = self.bounds.size.width, h = self.bounds.size.height, m = 24;
-    const CGFloat b = 44; // touch area of the icons, right-aligned with the title row
-    _statsButton.frame = CGRectMake(w - m - b + 8, 13, b, b);
-    _speedButton.frame = CGRectMake(w - m - 2 * b + 8, 13, b, b);
-    _keyboardButton.frame = CGRectMake(w - m - 3 * b + 8, 13, b, b);
-    _title.frame = CGRectMake(m, 20, w - 2 * m - 3 * b, 30);
-    _message.frame = CGRectMake(m, 54, w - 2 * m, 40);
-    _hint.frame = CGRectMake(m, h - 36, w - 2 * m, 20);
-    _table.frame = CGRectMake(0, 100, w, h - 100 - 44);
+- (UILabel *)label:(CGFloat)size weight:(UIFontWeight)weight color:(UIColor *)color in:(UIView *)view {
+    UILabel *l = [UILabel new];
+    l.font = [UIFont systemFontOfSize:size weight:weight];
+    l.textColor = color;
+    [view addSubview:l];
+    return l;
 }
 
-- (void)setMessage:(NSString *)message {
-    _message.text = message;
-}
-- (NSString *)message { return _message.text; }
-
-- (void)setStatsShown:(BOOL)shown {
-    _statsShown = shown;
-    _statsButton.selected = shown;
-}
-
-- (void)statsTapped {
-    self.statsShown = !self.statsShown;
-    if (self.onStats) self.onStats(self.statsShown);
+- (UIButton *)button:(NSString *)title bold:(BOOL)bold action:(SEL)action {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:ipdRGB(IPD_BLUE) forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:17 weight:bold ? UIFontWeightSemibold : UIFontWeightRegular];
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:b];
+    return b;
 }
 
-// the needle's position for a mode: left low latency, top balance, right full sharpness
-// the scale reads as speed: full sharpness on the left, balance on top, low latency on the right (the
-// longest trail, "full throttle")
-static int needle(IPDStreamMode m) { return m == IPDStreamLowLatency ? 2 : m == IPDStreamBalanced ? 1 : 0; }
+#pragma mark - pages
 
-- (void)setStreamMode:(IPDStreamMode)mode {
-    _streamMode = mode;
-    [_speedButton setImage:_speedImages[needle(mode)] forState:UIControlStateNormal];
-}
-
-// a tap moves the needle one tick to the right: low latency → balance → full sharpness → low latency
-- (void)speedTapped {
-    // the needle steps right: sharpness → balance → low latency, then back to sharpness
-    IPDStreamMode next = self.streamMode == IPDStreamQuality ? IPDStreamBalanced
-                       : self.streamMode == IPDStreamBalanced ? IPDStreamLowLatency : IPDStreamQuality;
-    self.streamMode = next;
-    self.message = next == IPDStreamLowLatency ? NSLocalizedString(@"Low latency: a smaller picture the iPad decodes faster, a little softer.", nil)
-                 : next == IPDStreamBalanced   ? NSLocalizedString(@"Balance: a medium picture, sharper than low latency, decoded with room to spare.", nil)
-                                               : NSLocalizedString(@"Full sharpness: the largest picture the iPad can decode.", nil);
-    if (self.onStreamMode) self.onStreamMode(next);
-}
-
-- (void)setSleepMinutes:(int)minutes {
-    _sleepMinutes = minutes;
-    [_table reloadData];
-}
-
-static NSString *sleepLabel(int minutes) {
-    if (minutes <= 0) return NSLocalizedString(@"Off", nil);
-    if (minutes % 60 == 0) return [NSString stringWithFormat:NSLocalizedString(@"%d h", nil), minutes / 60];
-    return [NSString stringWithFormat:NSLocalizedString(@"%d min", nil), minutes];
-}
-
-static NSString *panelSideLabel(int side) {
-    switch (side) {
-        case IPD_SIDE_TOP: return NSLocalizedString(@"Top", nil);
-        case IPD_SIDE_RIGHT: return NSLocalizedString(@"Right", nil);
-        case IPD_SIDE_BOTTOM: return NSLocalizedString(@"Bottom", nil);
-        case IPD_SIDE_LEFT: return NSLocalizedString(@"Left", nil);
-        default: return NSLocalizedString(@"Nearest edge", nil);
+- (NSString *)titleOf:(IPDMenuPage)page {
+    switch (page) {
+        case IPDMenuComputers: return T(@"Computers");
+        case IPDMenuManual: return T(@"By address");
+        case IPDMenuTrusted: return T(@"Trusted computers");
+        case IPDMenuQuality: return T(@"Broadcast quality");
+        case IPDMenuTimer: return T(@"Disconnect timer");
+        case IPDMenuPosition: return T(@"Panel position");
+        case IPDMenuGestures: return T(@"Control and gestures");
+        case IPDMenuIndicators: return T(@"Indicators");
+        case IPDMenuDiagnostics: return T(@"Diagnostics");
+        case IPDMenuLog: return T(@"Connection log");
+        case IPDMenuAbout: return T(@"About");
+        case IPDMenuLicenses: return T(@"Licenses");
+        default: return @"ShowMyScreen";
     }
 }
 
-- (void)setPanelSide:(int)side {
-    _panelSide = side;
-    [_table reloadData];
+- (void)openPage:(IPDMenuPage)page {
+    if (page == IPDMenuControls) { _tab = 1; page = IPDMenuHome; }
+    [_trail removeAllObjects];
+    _page = self.connected ? page : IPDMenuComputers;
+    [self rebuild];
 }
 
-- (void)setPointerSpeed:(float)speed {
-    _pointerSlider.value = speed;
-    _pointerSpeed = _pointerSlider.value;
+- (void)go:(IPDMenuPage)page {
+    if (page == _page) return;
+    if (page == IPDMenuManual) _typedAt = NSDate.timeIntervalSinceReferenceDate;
+    [_trail addObject:@(_page)];
+    _page = page;
+    [self rebuild];
+}
+
+- (void)goBack {
+    [self endEditing:YES];
+    if (!_trail.count) { [self close]; return; }
+    _page = (IPDMenuPage)_trail.lastObject.integerValue;
+    [_trail removeLastObject];
+    [self rebuild];
+}
+
+- (void)close { if (self.connected) self.hidden = YES; }
+- (void)headTapped { [self go:IPDMenuComputers]; }
+
+- (void)selectTab:(NSInteger)i {
+    _tab = i;
+    [self rebuild];
+}
+
+// Builds the shown page anew. Its values change without this (refresh), so a tap or a drag is not cut short.
+- (void)rebuild {
+    if (self.hidden) return;
+    // the page (and tab) the body holds: the same one keeps its scroll position
+    NSInteger shown = _page * 10 + (_page == IPDMenuHome ? _tab : 0);
+    CGPoint offset = _body.tag == shown + 1 ? _body.contentOffset : CGPointZero;
+    UITextField *typing = _ip.isFirstResponder ? _ip : _port.isFirstResponder ? _port : nil;
+    const BOOL typingPort = typing && typing == _port;
+    if (_ip) { _ipDraft = _ip.text; _portDraft = _port.text; }
+    for (UIView *v in _body.subviews.copy) [v removeFromSuperview];
+    [_rows removeAllObjects];
+    _modeCard = _rateCard = nil;
+    _preview = nil;
+    _ip = _port = nil;
+    _hint = nil;
+    _y = 0;
+    BOOL home = _page == IPDMenuHome;
+    _head.hidden = _tabs.hidden = !home;
+    _pageTitle.hidden = home;
+    _back.hidden = home || !_trail.count;
+    _done.hidden = !self.connected;
+    [UIView performWithoutAnimation:^{ // a system button would fade from the one title to the other
+        [self->_done setTitle:home ? T(@"Close") : T(@"Done") forState:UIControlStateNormal];
+        [self->_done layoutIfNeeded];
+    }];
+    _pageTitle.text = [self titleOf:_page];
+    _tabs.selected = _tab;
+    CGFloat height = kHeight;
+    if (home) {
+        _done.frame = CGRectMake(kWidth - 20 - 96, 14, 96, 44);
+        _body.frame = CGRectMake(0, kHead, kWidth, kHeight - kHead - 80);
+        if (_tab == 0) [self buildBroadcast];
+        else if (_tab == 1) [self buildControl];
+        else [self buildDetails];
+        _body.contentSize = CGSizeMake(kWidth, _y);
+    } else {
+        _back.frame = CGRectMake(12, 5, 96, 44);
+        _done.frame = CGRectMake(kWidth - 12 - 96, 5, 96, 44);
+        _pageTitle.frame = CGRectMake(112, 0, kWidth - 224, kNav);
+        [self buildPage];
+        _y += 18;
+        CGFloat most = self.superview ? MIN(kMostBody, self.superview.bounds.size.height - kNav - 40) : kMostBody;
+        _body.frame = CGRectMake(0, kNav, kWidth, MIN(_y, most));
+        _body.contentSize = CGSizeMake(kWidth, _y);
+        height = kNav + _body.frame.size.height;
+    }
+    _body.tag = shown + 1;
+    _body.contentOffset = CGPointMake(0, MAX(0, MIN(offset.y, _body.contentSize.height - _body.bounds.size.height)));
+    [_body flashScrollIndicators];
+    self.bounds = CGRectMake(0, 0, kWidth, height); // the center stays
+    _listed = [self listing];
+    _stale = NO;
+    [self refresh];
+    if (typing && _ip) [typingPort ? _port : _ip becomeFirstResponder];
+    [self checkChoosing];
+}
+
+// A finger is on the page: a rebuild now would take its control away.
+- (BOOL)touched {
+    if (_body.tracking || _body.dragging || _body.decelerating) return YES;
+    for (IPDMenuRow *r in _rows) {
+        if (r.tracking) return YES;
+        if ([r.control isKindOfClass:UIControl.class] && ![r.control isKindOfClass:UITextField.class] && ((UIControl *)r.control).tracking) return YES;
+    }
+    return NO;
+}
+
+// The computers found and connected, in one line: the page is built anew only when it changes.
+- (NSString *)listing {
+    NSMutableString *s = [NSMutableString stringWithFormat:@"%d|%d|%@|%@", self.connected, self.usb, self.connectedName, [self linkLine]];
+    for (NSNetService *x in _services) [s appendFormat:@"|%@ %@ %@ %d", x.name, address(x), x.TXTRecordData ? @"t" : @"", [self isPaired:x]];
+    return s;
+}
+
+// Puts the current values into the page as it stands.
+- (void)refresh {
+    if (self.hidden) return;
+    _name.text = self.connectedName ?: @"";
+    _link.text = [self linkLine];
+    _head.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", _name.text, _link.text];
+    if (_modeCard) {
+        _modeCard.value.text = [self modeName:self.streamMode];
+        _modeCard.sub.text = [self streamSize];
+        [self turnNeedle:needle(self.streamMode)];
+        [_modeCard setNeedsLayout];
+    }
+    if (_rateCard && _rate) {
+        _rateCard.value.text = [NSString stringWithFormat:_rateBars ? T(@"Auto · %d Mbit/s") : T(@"%d Mbit/s"), _rate];
+        _rateCard.sub.text = _haveNow ? [NSString stringWithFormat:T(@"Now %@ Mbit/s"), tenths(_now.mbps)] : nil;
+        _rateCard.icon.image = [self rateIcon];
+        [_rateCard setNeedsLayout];
+    }
+    for (IPDMenuRow *r in _rows) if (r.refresh) { r.refresh(r); [r setNeedsLayout]; }
+    if (_preview) _preview.attributedText = self.overlayPreview ? self.overlayPreview() : nil;
+}
+
+// The speedometer of the card; a new mode turns its needle over there in 0.2 s.
+- (void)turnNeedle:(int)to {
+    UIImageView *v = _modeCard.icon;
+    if (v.image && _needle == to) return;
+    UIImage *(^at)(double) = ^(double p) { return ipdIcon(44, ^(CGContextRef c) { ipd_icon_speed(c, 44, UIColor.whiteColor.CGColor, p); }); };
+    if (v.image) {
+        const int n = 10;
+        NSMutableArray *way = [NSMutableArray array];
+        for (int i = 1; i <= n; i++) {
+            double t = (double)i / n;
+            [way addObject:at(_needle + (to - _needle) * t * (2 - t))]; // slows down at the end
+        }
+        v.animationImages = way;
+        v.animationDuration = 0.2;
+        v.animationRepeatCount = 1;
+        [v startAnimating];
+    }
+    v.image = at(to);
+    _needle = to;
+}
+
+- (void)computersChanged {
+    if (self.hidden) return;
+    if (_page != IPDMenuComputers) { [self refresh]; return; }
+    if (!_stale && [_listed isEqualToString:[self listing]]) return;
+    if (![self touched]) { [self rebuild]; return; }
+    if (_late) return;
+    _late = YES;
+    __weak IPDHostPicker *w = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        IPDHostPicker *s = w;
+        if (!s) return;
+        s->_late = NO;
+        [s computersChanged];
+    });
+}
+
+- (void)reloadPage { [self rebuild]; }
+
+// The user is picking a computer: the automatic return must not take the page away. Bounded: a page left
+// open does not keep the iPad from its computer for long.
+- (BOOL)choosing {
+    if (self.hidden) return NO;
+    return _pending != nil || (_page == IPDMenuManual && NSDate.timeIntervalSinceReferenceDate - _typedAt < 120);
+}
+
+- (BOOL)resolving { return _pending != nil; }
+
+- (void)checkChoosing {
+    BOOL now = self.choosing;
+    if (now == _wasChoosing) return;
+    _wasChoosing = now;
+    if (self.onChoosing) self.onChoosing();
+}
+
+#pragma mark - what the pages are made of
+
+- (IPDMenuRow *)row:(NSString *)title value:(NSString *(^)(void))value action:(void (^)(void))action {
+    const BOOL home = _page == IPDMenuHome;
+    IPDMenuRow *r = [[IPDMenuRow alloc] initWithFrame:CGRectMake(0, _y, kWidth, home ? 56 : 45)];
+    r.title.text = title;
+    if (home) r.inset = 28;
+    r.action = action;
+    r.line = !home || _y > 0;
+    if (!action) r.value.textColor = ipdRGB(0xbcbcbc);
+    if (value) r.refresh = ^(IPDMenuRow *row) { row.value.text = value(); };
+    [_body addSubview:r];
+    [_rows addObject:r];
+    _y += r.frame.size.height;
+    return r;
+}
+
+- (IPDMenuRow *)info:(NSString *)title value:(NSString *(^)(void))value { return [self row:title value:value action:nil]; }
+
+- (IPDMenuRow *)link:(IPDMenuPage)page value:(NSString *(^)(void))value {
+    __weak IPDHostPicker *w = self;
+    IPDMenuRow *r = [self row:[self titleOf:page] value:value action:^{ [w go:page]; }];
+    r.more = YES;
+    return r;
+}
+
+- (IPDMenuRow *)toggle:(NSString *)title on:(BOOL (^)(void))on action:(void (^)(void))action {
+    IPDMenuRow *r = [self row:title value:nil action:nil];
+    UISwitch *s = [UISwitch new];
+    s.onTintColor = ipdRGB(IPD_MENU_GREEN);
+    s.backgroundColor = s.tintColor = ipdRGB(0x626266);
+    s.layer.cornerRadius = s.bounds.size.height / 2;
+    s.accessibilityLabel = title;
+    r.control = s;
+    __weak IPDHostPicker *w = self;
+    r.refresh = ^(IPDMenuRow *row) { UISwitch *v = (UISwitch *)row.control; if (v.on != on()) [v setOn:on() animated:YES]; };
+    s.on = on();
+    objc_setAssociatedObject(s, @selector(toggled:), ^{ action(); [w refresh]; }, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    [s addTarget:self action:@selector(toggled:) forControlEvents:UIControlEventValueChanged];
+    return r;
+}
+
+- (void)toggled:(UISwitch *)s {
+    void (^action)(void) = objc_getAssociatedObject(s, @selector(toggled:));
+    if (action) action(); // the switch then shows what came of it (a lock set on the computer stays)
+}
+
+- (void)choices:(NSArray<NSString *> *)names chosen:(NSInteger (^)(void))chosen pick:(void (^)(NSInteger i))pick {
+    __weak IPDHostPicker *w = self;
+    [names enumerateObjectsUsingBlock:^(NSString *name, NSUInteger i, BOOL *stop) {
+        [self row:name value:^{ return chosen() == (NSInteger)i ? @"✓" : @""; } action:^{ pick((NSInteger)i); [w refresh]; }];
+    }];
+}
+
+- (void)section:(NSString *)title {
+    if (_y > 0) [self closeGroup];
+    UILabel *l = [self label:14 weight:UIFontWeightRegular color:ipdRGB(0xbcbcbc) in:_body];
+    l.text = title.localizedUppercaseString;
+    l.frame = CGRectMake(21, _y + 17, kWidth - 42, 17);
+    l.accessibilityTraits = UIAccessibilityTraitHeader;
+    _y += 41;
+}
+
+- (void)closeGroup {
+    UIView *line = [[UIView alloc] initWithFrame:CGRectMake(0, _y, kWidth, 1 / UIScreen.mainScreen.scale)];
+    line.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+    [_body addSubview:line];
+}
+
+- (UILabel *)note:(NSString *)text {
+    [self closeGroup];
+    UILabel *l = [self label:16 weight:UIFontWeightRegular color:ipdRGB(0xbcbcbc) in:_body];
+    l.numberOfLines = 0;
+    l.text = text;
+    CGSize s = [l sizeThatFits:CGSizeMake(kWidth - 42, 1000)];
+    l.frame = CGRectMake(21, _y + 10, kWidth - 42, ceil(s.height));
+    _y += ceil(s.height) + 13;
+    return l;
+}
+
+#pragma mark - words
+
+static NSString *tenths(double v) { return [NSString localizedStringWithFormat:@"%.1f", v]; }
+
+// the scale reads as speed: full sharpness on the left, balance on top, low latency on the right
+static int needle(IPDStreamMode m) { return m == IPDStreamLowLatency ? 2 : m == IPDStreamBalanced ? 1 : 0; }
+
+- (NSString *)modeName:(IPDStreamMode)m {
+    return m == IPDStreamLowLatency ? T(@"Min. latency") : m == IPDStreamBalanced ? T(@"Balance") : T(@"Sharpness");
+}
+
+- (NSString *)streamSize { return _haveNow && _now.w ? [NSString stringWithFormat:@"%d × %d", _now.w, _now.h] : nil; }
+
+- (NSString *)timerName:(int)minutes {
+    if (minutes <= 0) return T(@"Off");
+    return [NSString stringWithFormat:T(@"%d min"), minutes];
+}
+
+- (NSArray<NSString *> *)sideNames { return @[T(@"Nearest edge"), T(@"Top"), T(@"Right"), T(@"Bottom"), T(@"Left")]; }
+
+- (UIImage *)rateIcon {
+    int steps[3], n = 0;
+    for (NSNumber *x in _rateSteps) if (n < 3) steps[n++] = x.intValue;
+    if (!n) return nil;
+    const int *s = steps, rate = _rate, bars = _rateBars;
+    return ipdIcon(44, ^(CGContextRef c) { ipd_icon_rate(c, 44, UIColor.whiteColor.CGColor, rate, s, n, bars); });
+}
+
+static NSString *address(NSNetService *s) {
+    for (NSData *d in s.addresses) {
+        const struct sockaddr_in *a = d.bytes;
+        char text[INET_ADDRSTRLEN];
+        if (d.length >= sizeof *a && a->sin_family == AF_INET && inet_ntop(AF_INET, &a->sin_addr, text, sizeof text)) return @(text);
+    }
+    return nil;
+}
+
+// The listing of the computer the session runs with, while the menu browses.
+- (NSNetService *)connectedService {
+    for (NSNetService *s in _services) if ([s.name isEqualToString:self.connectedName]) return s;
+    return nil;
+}
+
+// The session's address and port: what the client reports, else the Bonjour listing. A port of 0: not known.
+- (NSString *)sessionIP:(long *)port {
+    NSNetService *s = [self connectedService];
+    *port = self.hostPort ? self.hostPort : s.port > 0 ? (long)s.port : 0;
+    return self.hostAddress ? self.hostAddress : s ? address(s) : nil;
+}
+
+- (NSString *)linkLine {
+    if (self.usb) return T(@"USB · Cable");
+    long port;
+    NSString *ip = [self sessionIP:&port];
+    if (!ip) return @"Wi-Fi";
+    return port ? [NSString stringWithFormat:@"Wi-Fi · %@:%ld", ip, port] : [NSString stringWithFormat:@"Wi-Fi · %@", ip];
+}
+
+- (NSString *)transport { return _haveNow ? [NSString stringWithFormat:@"%s · %s", _now.link, _now.transport] : self.usb ? @"USB" : @"Wi-Fi"; }
+
++ (NSString *)overlayLine:(NSString *)stats items:(IPDOverlayItems)items {
+    IPDStatsLine s;
+    if (!ipd_stats_parse(stats.UTF8String, &s)) return stats;
+    NSMutableArray<NSString *> *a = [NSMutableArray array];
+    if (items & IPDOverlayLink) [a addObject:[NSString stringWithFormat:@"%s · %s", s.link, s.transport]];
+    if (items & IPDOverlaySize && s.w) [a addObject:[NSString stringWithFormat:@"%d×%d", s.w, s.h]];
+    if (items & IPDOverlayFps) [a addObject:[NSString stringWithFormat:@"%d fps", s.fps]];
+    if (items & IPDOverlayBitrate) [a addObject:[NSString stringWithFormat:T(@"%@ Mbit/s"), tenths(s.mbps)]];
+    if (items & IPDOverlayLatency) [a addObject:[NSString stringWithFormat:T(@"%@ ms"), tenths(s.latency)]];
+    return [a componentsJoinedByString:@" · "];
+}
+
+#pragma mark - the tabs
+
+- (IPDMenuCard *)card:(NSString *)title x:(CGFloat)x width:(CGFloat)width in:(UIView *)pair action:(void (^)(void))action {
+    IPDMenuCard *c = [[IPDMenuCard alloc] initWithFrame:CGRectMake(x, 0, width, 104)];
+    c.title.text = title;
+    c.action = action;
+    [pair addSubview:c];
+    return c;
+}
+
+- (void)buildBroadcast {
+    __weak IPDHostPicker *w = self;
+    UIView *pair = [[UIView alloc] initWithFrame:CGRectMake(20, 6, kWidth - 40, 104)];
+    pair.backgroundColor = ipdRGB(0x324155);
+    pair.layer.cornerRadius = 52;
+    pair.clipsToBounds = YES;
+    [_body addSubview:pair];
+    const CGFloat full = kWidth - 40, half = _rate ? full / 2 : full;
+    _modeCard = [self card:T(@"Mode") x:0 width:half in:pair action:^{ [w nextMode]; }];
+    if (_rate) {
+        _rateCard = [self card:T(@"Stream") x:half width:half in:pair action:^{ IPDHostPicker *s = w; if (s.onRate) s.onRate(); }];
+        UIView *line = [[UIView alloc] initWithFrame:CGRectMake(half, 26, 1, 52)];
+        line.backgroundColor = [UIColor colorWithWhite:1 alpha:0.16];
+        [pair addSubview:line];
+    }
+    _y = 120;
+    CGFloat top = _y;
+    if (self.audioMode >= 0)
+        [self setting:T(@"Sound output") icon:^(CGContextRef c, CGColorRef color) { ipd_icon_sound(c, 26, color); }
+                value:^{ return w.audioMode == 1 ? @"iPad" : T(@"Computer"); } action:^{ IPDHostPicker *s = w; if (s.onAudioMode) s.onAudioMode(); } top:top];
+    if (self.displayMode >= 0)
+        [self setting:T(@"Screen") icon:^(CGContextRef c, CGColorRef color) { ipd_icon_display(c, 26, color); }
+                value:^{ return w.displayMode == 1 ? T(@"Mirroring") : T(@"Extension"); }
+               action:^{ IPDHostPicker *s = w; if (s.onDisplayMode) s.onDisplayMode(s.displayMode == 1 ? 0 : 1); } top:top]; // the host answers; the row follows
+    [self setting:T(@"Timer") icon:^(CGContextRef c, CGColorRef color) { ipd_icon_clock(c, 26, color); }
+            value:^{ IPDHostPicker *s = w; return [s timerName:s.sleepMinutes]; } action:^{ [w go:IPDMenuTimer]; } top:top].more = YES;
+}
+
+- (IPDMenuRow *)setting:(NSString *)title icon:(void (^)(CGContextRef c, CGColorRef color))icon value:(NSString *(^)(void))value action:(void (^)(void))action top:(CGFloat)top {
+    IPDMenuRow *r = [self row:title value:value action:action];
+    r.frame = CGRectMake(20, r.frame.origin.y, kWidth - 40, 55);
+    r.inset = 10;
+    r.line = r.frame.origin.y > top;
+    r.icon = ipdIcon(26, ^(CGContextRef c) { icon(c, UIColor.whiteColor.CGColor); });
+    _y = CGRectGetMaxY(r.frame);
+    return r;
+}
+
+- (void)nextMode {
+    // the needle steps right: sharpness → balance → low latency, then back to sharpness
+    IPDStreamMode m = self.streamMode;
+    self.streamMode = m == IPDStreamQuality ? IPDStreamBalanced : m == IPDStreamBalanced ? IPDStreamLowLatency : IPDStreamQuality;
+    if (self.onStreamMode) self.onStreamMode(self.streamMode);
+}
+
+- (void)buildControl {
+    __weak IPDHostPicker *w = self;
+    [self toggle:T(@"Trackpad") on:^{ return w.trackpad; } action:^{ IPDHostPicker *s = w; if (s.onTrackpad) s.onTrackpad(!s.trackpad); }];
+    [self toggle:T(@"View only") on:^{ return w.locked; } action:^{ IPDHostPicker *s = w; if (s.onLock) s.onLock(); }];
+    IPDMenuRow *speed = [self row:T(@"Pointer speed") value:nil action:nil];
+    IPDMenuSlider *slider = [[IPDMenuSlider alloc] initWithFrame:CGRectMake(0, 0, 205, 44)];
+    slider.value = self.pointerSpeed;
+    slider.accessibilityLabel = T(@"Pointer speed");
+    [slider addTarget:self action:@selector(pointerSpeedChanged:) forControlEvents:UIControlEventValueChanged];
+    speed.control = slider;
+    [self link:IPDMenuPosition value:^{ IPDHostPicker *s = w; return [s sideNames][(NSUInteger)(s.panelSide + 1)]; }];
+    [self link:IPDMenuGestures value:nil];
 }
 
 - (void)pointerSpeedChanged:(UISlider *)slider {
@@ -183,45 +553,394 @@ static NSString *panelSideLabel(int side) {
     if (self.onPointerSpeed) self.onPointerSpeed(_pointerSpeed);
 }
 
-- (void)setDisplayMode:(int)mode {
-    _displayMode = mode;
-    [_table reloadData];
+- (void)buildDetails {
+    __weak IPDHostPicker *w = self;
+    [self link:IPDMenuIndicators value:^{ return w.statsShown ? T(@"On") : T(@"Off"); }];
+    [self link:IPDMenuDiagnostics value:nil];
+    [self link:IPDMenuLog value:nil];
+    [self link:IPDMenuAbout value:nil];
+    [self link:IPDMenuLicenses value:nil];
 }
 
-// Section 0's rows, in order: the timer, the panel's side, the pointer speed (a slider), the screen (when the
-// host can switch it), Disconnect (while connected).
-typedef NS_ENUM(int, PickerRow) { RowTimer, RowPanel, RowPointer, RowScreen, RowDisconnect };
+#pragma mark - the pages under them
 
-- (PickerRow)rowKind:(NSInteger)row {
-    if (row == 0) return RowTimer;
-    if (row == 1) return RowPanel;
-    if (row == 2) return RowPointer;
-    if (row == 3 && self.connected && self.displayMode >= 0) return RowScreen;
-    return RowDisconnect;
+- (void)buildPage {
+    switch (_page) {
+        case IPDMenuComputers: [self buildComputers]; break;
+        case IPDMenuManual: [self buildManual]; break;
+        case IPDMenuTrusted: [self buildTrusted]; break;
+        case IPDMenuQuality: [self buildQuality]; break;
+        case IPDMenuTimer: [self buildTimer]; break;
+        case IPDMenuPosition: [self buildPosition]; break;
+        case IPDMenuGestures: [self buildGestures]; break;
+        case IPDMenuIndicators: [self buildIndicators]; break;
+        case IPDMenuDiagnostics: [self buildDiagnostics]; break;
+        case IPDMenuLog:
+            [self section:T(@"Latest events first")];
+            for (NSArray<NSString *> *e in _events) [self info:e[1] value:^{ return e[0]; }];
+            if (!_events.count) [self info:T(@"Nothing yet") value:nil];
+            break;
+        case IPDMenuAbout: [self buildAbout]; break;
+        case IPDMenuLicenses:
+            [self section:T(@"Components")];
+            [self info:@"ShowMyScreen" value:^{ return @"MIT"; }];
+            [self info:@"Opus" value:^{ return @"BSD 3-Clause"; }];
+            [self info:@"Monocypher" value:^{ return @"BSD 2-Clause / CC0"; }];
+            break;
+        default: break;
+    }
 }
 
-- (void)sleepTapped {
-    self.sleepMinutes = ipd_sleep_next_choice(self.sleepMinutes);
-    self.message = self.sleepMinutes
-        ? [NSString stringWithFormat:NSLocalizedString(@"After %@ the iPad asks whether to go on; with no answer in %d s it disconnects and may lock.", nil), sleepLabel(self.sleepMinutes), IPD_SLEEP_WARN_S]
-        : NSLocalizedString(@"Disconnect timer off.", nil);
-    if (self.onSleepTimer) self.onSleepTimer(self.sleepMinutes);
+- (void)buildComputers {
+    __weak IPDHostPicker *w = self;
+    [self section:self.connected ? T(@"Now connected") : T(@"Choose a computer")];
+    if (self.connected) {
+        [self info:self.connectedName ?: @"" value:^{ return [w transport]; }];
+        long port = 0;
+        NSString *ip = self.usb ? nil : [self sessionIP:&port];
+        if (self.usb) [self info:T(@"Cable") value:^{ return @"USB · usbmuxd"; }];
+        if (ip) {
+            [self info:T(@"Address") value:^{ return ip; }];
+            if (port) [self info:T(@"Host port") value:^{ return [NSString stringWithFormat:@"%ld", port]; }];
+        }
+    } else {
+        [self info:T(@"No broadcast") value:nil];
+    }
+    if (_message.length) [self note:_message];
+    [self section:T(@"Available computers")];
+    BOOL any = NO;
+    for (NSNetService *s in _services) {
+        if (self.connected && [s.name isEqualToString:self.connectedName]) continue;
+        any = YES;
+        NSString *ip = address(s);
+        NSString *state = s.TXTRecordData ? ([self isPaired:s] ? T(@"Paired") : T(@"New")) : @"";
+        IPDMenuRow *r = [self row:s.name value:^{ return state; } action:^{ [w pick:s]; }];
+        r.sub.text = ip ? [NSString stringWithFormat:@"%@ · Wi-Fi", ip] : @"Wi-Fi";
+        CGRect f = r.frame;
+        _y += 62 - f.size.height;
+        f.size.height = 62;
+        r.frame = f;
+    }
+    if (!any) [self info:T(@"Searching for computers…") value:nil].title.textColor = ipdRGB(0xbcbcbc);
+    [self row:T(@"Connect by address") value:nil action:^{ [w go:IPDMenuManual]; }].more = YES;
+    [self section:T(@"Connection")];
+    [self toggle:T(@"Connect automatically") on:^{ return w.autoReturn; } action:^{
+        IPDHostPicker *s = w;
+        s.autoReturn = !s.autoReturn;
+        if (s.onAutoReturn) s.onAutoReturn(s.autoReturn);
+    }];
+    [self link:IPDMenuTrusted value:nil];
+    if (self.connected)
+        [self row:T(@"Disconnect") value:nil action:^{ IPDHostPicker *s = w; if (s.onDisconnect) s.onDisconnect(); }].title.textColor = ipdRGB(0xff6b62);
+    [self note:self.connected ? T(@"After you disconnect, pick a computer to return to the broadcast.") : T(@"Connect a cable for the lowest latency.")];
 }
 
-- (void)keyboardTapped {
-    if (self.onKeyboard) self.onKeyboard();
+- (void)pick:(NSNetService *)s {
+    _pending = nil; // an earlier pick still being resolved is off
+    self.message = [NSString stringWithFormat:T(@"Connecting to %@…"), s.name];
+    if (s.hostName && s.port > 0) {
+        if (self.onConnect) self.onConnect(s.hostName, (uint16_t)s.port, s.name, YES);
+    } else {
+        _pending = s;
+        [self checkChoosing];
+        s.delegate = self;
+        [s resolveWithTimeout:5];
+    }
+}
+
+- (UITextField *)field:(NSString *)title text:(NSString *)text hint:(NSString *)hint {
+    IPDMenuRow *r = [self row:title value:nil action:nil];
+    UITextField *f = [[UITextField alloc] initWithFrame:CGRectMake(0, 0, 270, 44)];
+    f.font = [UIFont systemFontOfSize:19];
+    f.textColor = UIColor.whiteColor;
+    f.tintColor = ipdRGB(IPD_BLUE);
+    f.textAlignment = NSTextAlignmentRight;
+    f.text = text;
+    if (hint) f.attributedPlaceholder = [[NSAttributedString alloc] initWithString:hint attributes:@{NSForegroundColorAttributeName: ipdRGB(0x8794a6)}];
+    f.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    f.keyboardAppearance = UIKeyboardAppearanceDark;
+    f.autocorrectionType = UITextAutocorrectionTypeNo;
+    f.returnKeyType = UIReturnKeyGo;
+    f.accessibilityLabel = title;
+    f.delegate = self;
+    r.control = f;
+    return f;
+}
+
+- (void)buildTrusted {
+    __weak IPDHostPicker *w = self;
+    [self section:T(@"Paired over Wi-Fi")];
+    NSDictionary<NSString *, NSString *> *all = [IPDSecure.shared trustedHosts];
+    NSArray<NSString *> *keys = [all keysSortedByValueUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    for (NSString *key in keys) {
+        NSString *name = all[key].length ? all[key] : [key substringToIndex:8];
+        [self row:name value:^{ return T(@"Forget"); } action:^{ IPDHostPicker *s = w; if (s.onForget) s.onForget(key, name); }]
+            .value.textColor = ipdRGB(0xff6b62);
+    }
+    if (!keys.count) [self info:T(@"No computers") value:nil];
+    [self note:T(@"The next connection will need pairing again.")];
+}
+
+- (void)buildQuality {
+    __weak IPDHostPicker *w = self;
+    [self section:T(@"Mode")];
+    [self choices:@[T(@"Full sharpness"), T(@"Balance"), T(@"Low latency")] chosen:^{ return (NSInteger)w.streamMode; } pick:^(NSInteger i) {
+        IPDHostPicker *s = w;
+        if ((NSInteger)s.streamMode == i) return;
+        s.streamMode = (IPDStreamMode)i;
+        if (s.onStreamMode) s.onStreamMode(s.streamMode);
+    }];
+    [self info:T(@"Stream size") value:^{ return [w streamSize] ?: @"—"; }];
+}
+
+- (void)buildTimer {
+    __weak IPDHostPicker *w = self;
+    NSMutableArray *names = [NSMutableArray array];
+    for (int i = 0; i < IPD_SLEEP_CHOICES; i++) [names addObject:[self timerName:ipd_sleep_choices[i]]];
+    [self section:T(@"Disconnect after")];
+    [self choices:names chosen:^{
+        for (int i = 0; i < IPD_SLEEP_CHOICES; i++) if (ipd_sleep_choices[i] == w.sleepMinutes) return (NSInteger)i;
+        return (NSInteger)-1;
+    } pick:^(NSInteger i) {
+        IPDHostPicker *s = w;
+        s.sleepMinutes = ipd_sleep_choices[i];
+        if (s.onSleepTimer) s.onSleepTimer(s.sleepMinutes);
+    }];
+    [self note:[NSString stringWithFormat:T(@"The iPad asks before it disconnects. There are %d seconds to go on with the session."), IPD_SLEEP_WARN_S]];
+}
+
+- (void)buildPosition {
+    __weak IPDHostPicker *w = self;
+    [self section:T(@"Show the panel")];
+    [self choices:[self sideNames] chosen:^{ return (NSInteger)w.panelSide + 1; } pick:^(NSInteger i) {
+        IPDHostPicker *s = w;
+        s.panelSide = (int)i - 1;
+        if (s.onPanelSide) s.onPanelSide(s.panelSide);
+    }];
+    [self note:T(@"The nearest edge is the one closest to the middle of the three touches. The panel appears at the middle of the side.")];
+}
+
+- (void)buildManual {
+    __weak IPDHostPicker *w = self;
+    [self section:T(@"Network address")];
+    _ip = [self field:@"IPv4" text:_ipDraft hint:@"192.168.1.10"];
+    _port = [self field:T(@"Port") text:_portDraft ?: [NSString stringWithFormat:@"%d", kHostPort] hint:nil];
+    [self row:T(@"Connect") value:nil action:^{ [w connectByAddress]; }].title.textColor = ipdRGB(IPD_BLUE);
+    _hint = [self note:T(@"The address is on the computer, in its network settings. The port is the host's own unless you changed it.")];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)f {
+    [self connectByAddress];
+    return NO;
+}
+
+- (void)connectByAddress {
+    char text[16];
+    uint16_t port;
+    bool badPort;
+    if (!ipd_address_parse(_ip.text.UTF8String, _port.text.UTF8String, text, &port, &badPort)) {
+        UITextField *bad = badPort ? _port : _ip;
+        bad.textColor = ipdRGB(0xff6b62);
+        [bad becomeFirstResponder];
+        NSString *problem = T(@"Check the address and the port (1–65535)");
+        _hint.text = problem;
+        _hint.textColor = ipdRGB(0xff6b62);
+        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, problem);
+        return;
+    }
+    NSString *ip = @(text);
+    [self endEditing:YES];
+    _pending = nil;
+    [_trail removeAllObjects];
+    _page = IPDMenuComputers;
+    _message = [NSString stringWithFormat:T(@"Connecting to %@…"), ip];
+    [self rebuild];
+    if (self.onConnect) self.onConnect(ip, port, ip, YES);
+}
+
+- (BOOL)textField:(UITextField *)f shouldChangeCharactersInRange:(NSRange)r replacementString:(NSString *)s {
+    f.textColor = UIColor.whiteColor;
+    _typedAt = NSDate.timeIntervalSinceReferenceDate;
+    [self checkChoosing];
+    return YES;
+}
+
+- (void)buildGestures {
+    __weak IPDHostPicker *w = self;
+    NSString *(^(^is)(NSString *))(void) = ^(NSString *t) { return ^{ return t; }; };
+    [self section:T(@"Control")];
+    [self info:T(@"Pointer") value:^{ return w.trackpad ? T(@"Trackpad") : T(@"Direct touch"); }];
+    [self info:T(@"View only") value:^{ return w.locked ? T(@"On") : T(@"Off"); }];
+    [self section:T(@"One finger")];
+    [self info:T(@"Tap") value:is(T(@"Left click"))];
+    [self info:T(@"Double tap") value:is(T(@"Double click"))];
+    [self info:T(@"Hold") value:is(T(@"Press the button and hold"))];
+    [self info:T(@"Move") value:^{ return w.trackpad ? T(@"Moves the pointer") : T(@"Drag"); }];
+    if (self.trackpad) [self info:T(@"Tap, then move") value:is(T(@"Drag"))];
+    [self section:T(@"Two fingers")];
+    [self info:T(@"Tap") value:is(T(@"Right click"))];
+    [self info:T(@"Move") value:is(T(@"Scroll"))];
+    [self info:T(@"Pinch") value:is(T(@"Zoom of the picture"))];
+    [self section:T(@"Three fingers")];
+    [self info:T(@"Tap") value:is(T(@"Switches the sound"))];
+    [self info:T(@"Hold for 0.8 s") value:is(T(@"Control panel"))];
+    [self info:T(@"Swipe") value:is(T(@"Desktops"))];
+}
+
+- (void)buildIndicators {
+    __weak IPDHostPicker *w = self;
+    void (^item)(NSString *, IPDOverlayItems) = ^(NSString *title, IPDOverlayItems bit) {
+        [self toggle:title on:^{ return (BOOL)((w.overlayItems & bit) != 0); } action:^{
+            IPDHostPicker *s = w;
+            s.overlayItems ^= bit;
+            if (s.onOverlayItems) s.onOverlayItems(s.overlayItems);
+        }];
+    };
+    [self section:T(@"Over the picture")];
+    [self toggle:T(@"Show indicators") on:^{ return w.statsShown; } action:^{
+        IPDHostPicker *s = w;
+        s.statsShown = !s.statsShown;
+        if (s.onStats) s.onStats(s.statsShown);
+    }];
+    [self section:T(@"Broadcast")];
+    item(T(@"Frame rate"), IPDOverlayFps);
+    item(T(@"Latency"), IPDOverlayLatency);
+    item(T(@"Resolution"), IPDOverlaySize);
+    item(T(@"Bitrate"), IPDOverlayBitrate);
+    item(T(@"Connection type"), IPDOverlayLink);
+    [self section:T(@"Device")];
+    item(T(@"Battery"), IPDOverlayBattery);
+    item(T(@"Timer"), IPDOverlayTimer);
+    [self section:T(@"Preview")];
+    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, _y, kWidth, 52)];
+    box.backgroundColor = ipdRGB(0x33465b);
+    [_body addSubview:box];
+    _preview = [self label:12 weight:UIFontWeightRegular color:UIColor.whiteColor in:box];
+    _preview.frame = CGRectMake(15, 0, kWidth - 30, 52);
+    _y += 52;
+    [self note:T(@"The countdown shows while the timer is on.")];
+}
+
+- (void)buildDiagnostics {
+    __weak IPDHostPicker *w = self;
+    // a value of the statistics line, a dash until there is one
+    NSString *(^(^now)(NSString *(^)(IPDStatsLine)))(void) = ^(NSString *(^text)(IPDStatsLine)) {
+        return ^NSString *{ IPDHostPicker *s = w; return s && s->_haveNow ? text(s->_now) : @"—"; };
+    };
+    [self section:T(@"Connection")];
+    [self info:T(@"Transport") value:^{ return [w transport]; }];
+    [self info:@"RTT" value:now(^(IPDStatsLine s) { return [NSString stringWithFormat:T(@"%@ ms"), tenths(s.rtt)]; })];
+    [self section:T(@"Video")];
+    [self info:T(@"Codec") value:^{ return @"H.264"; }];
+    [self info:T(@"Resolution") value:^{ return [w streamSize] ?: @"—"; }];
+    [self info:T(@"Frame rate") value:now(^(IPDStatsLine s) { return [NSString stringWithFormat:@"%d fps", s.fps]; })];
+    [self info:T(@"Bitrate") value:now(^(IPDStatsLine s) { return [NSString stringWithFormat:T(@"%@ / %d Mbit/s"), tenths(s.mbps), (int)s.target]; })];
+    [self section:T(@"Performance")];
+    [self info:T(@"Latency") value:now(^(IPDStatsLine s) { return [NSString stringWithFormat:T(@"%@ ms"), tenths(s.latency)]; })];
+    [self info:T(@"Latency p95") value:now(^(IPDStatsLine s) { return [NSString stringWithFormat:T(@"%@ ms"), tenths(s.p95)]; })];
+    [self info:T(@"Capture and encoding") value:now(^(IPDStatsLine s) { return [NSString stringWithFormat:T(@"%@ ms"), tenths(s.encode)]; })];
+    [self info:T(@"Dropped frames") value:now(^(IPDStatsLine s) { return [NSString stringWithFormat:@"%d", s.dropped]; })];
+    [self link:IPDMenuLog value:nil];
+}
+
+// When the app's signature ends: only an app signed with a developer's profile carries one.
+static NSString *signedUntil(void) {
+    NSString *path = [NSBundle.mainBundle pathForResource:@"embedded" ofType:@"mobileprovision"];
+    NSData *d = path ? [NSData dataWithContentsOfFile:path] : nil;
+    if (!d) return nil;
+    NSRange a = [d rangeOfData:[@"<?xml" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:NSMakeRange(0, d.length)];
+    NSRange b = [d rangeOfData:[@"</plist>" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:NSMakeRange(0, d.length)];
+    if (a.location == NSNotFound || b.location == NSNotFound || b.location < a.location) return nil;
+    NSDictionary *p = [NSPropertyListSerialization propertyListWithData:[d subdataWithRange:NSMakeRange(a.location, NSMaxRange(b) - a.location)] options:0 format:NULL error:NULL];
+    NSDate *end = [p isKindOfClass:NSDictionary.class] ? p[@"ExpirationDate"] : nil;
+    return [end isKindOfClass:NSDate.class] ? [NSDateFormatter localizedStringFromDate:end dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterNoStyle] : nil;
+}
+
+- (void)buildAbout {
+    char machine[32] = "";
+    size_t len = sizeof machine;
+    if (sysctlbyname("hw.machine", machine, &len, NULL, 0) != 0) machine[0] = 0;
+    machine[sizeof machine - 1] = 0;
+    NSString *model = @(machine), *until = signedUntil();
+    [self section:@"ShowMyScreen"];
+    [self info:T(@"App version") value:^{ return [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"—"; }];
+    [self info:T(@"Protocol version") value:^{ return [NSString stringWithFormat:@"%d", IPD_PROTOCOL_VERSION]; }];
+    if (until) [self info:T(@"Signed until") value:^{ return until; }];
+    [self section:T(@"Device")];
+    [self info:T(@"Model") value:^{ return [model hasPrefix:@"iPad3,"] && [model substringFromIndex:6].intValue >= 4 ? [@"iPad 4 · " stringByAppendingString:model] : model; }];
+    [self info:T(@"iOS version") value:^{ return UIDevice.currentDevice.systemVersion; }];
+    [self section:T(@"Project")];
+    [self link:IPDMenuLicenses value:nil];
+    [self row:@"GitHub ↗" value:nil action:^{
+        [UIApplication.sharedApplication openURL:[NSURL URLWithString:@"https://github.com/Jlucblu/ShowMyScreen"]];
+    }].title.textColor = ipdRGB(IPD_BLUE);
+}
+
+#pragma mark - state
+
+- (void)addEvent:(NSString *)text {
+    if (!text.length) return;
+    NSString *time = [NSDateFormatter localizedStringFromDate:[NSDate date] dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterMediumStyle];
+    [_events insertObject:@[time, text] atIndex:0];
+    if (_events.count > 100) [_events removeLastObject];
+    if (_page == IPDMenuLog) [self rebuild];
+}
+
+- (void)setMessage:(NSString *)message {
+    if (message == _message || [message isEqualToString:_message]) return;
+    _message = [message copy];
+    if (self.hidden) return;
+    if (_page == IPDMenuHome && _message.length) [self go:IPDMenuComputers];
+    else if (_page == IPDMenuComputers) { _stale = YES; [self computersChanged]; }
 }
 
 - (void)setConnected:(BOOL)connected {
+    if (connected == _connected) return;
     _connected = connected;
-    _keyboardButton.hidden = !connected;
-    [_table reloadData];
+    [_trail removeAllObjects];
+    if (!connected && _page == IPDMenuManual && !self.hidden) [_trail addObject:@(IPDMenuComputers)]; // an address is being typed: it stays
+    else _page = connected ? IPDMenuHome : IPDMenuComputers;
+    [self rebuild];
 }
 
-- (void)setConnectedName:(NSString *)name {
-    _connectedName = [name copy];
-    [_table reloadData];
+- (void)setConnectedName:(NSString *)name { _connectedName = [name copy]; [self computersChanged]; }
+- (void)setUsb:(BOOL)usb { _usb = usb; [self computersChanged]; }
+
+- (void)setStatsLine:(NSString *)line {
+    _statsLine = [line copy];
+    _haveNow = ipd_stats_parse(line.UTF8String, &_now);
+    [self refresh];
 }
+
+- (void)setRate:(int)mbit steps:(NSArray<NSNumber *> *)steps autoBars:(int)autoBars {
+    BOOL other = !_rate != !mbit; // the card comes or goes
+    _rate = mbit;
+    _rateSteps = steps;
+    _rateBars = autoBars;
+    if (other) [self rebuildHome]; else [self refresh];
+}
+
+// The broadcast tab's settings came or went; the other tabs (a slider may be moving there) do not show them.
+- (void)rebuildHome { if (_page == IPDMenuHome && _tab == 0) [self rebuild]; }
+
+- (void)setAudioMode:(int)mode {
+    BOOL other = (_audioMode < 0) != (mode < 0);
+    _audioMode = mode;
+    if (other) [self rebuildHome]; else [self refresh];
+}
+
+- (void)setDisplayMode:(int)mode {
+    BOOL other = (_displayMode < 0) != (mode < 0);
+    _displayMode = mode;
+    if (other) [self rebuildHome]; else [self refresh];
+}
+
+- (void)setStreamMode:(IPDStreamMode)mode { _streamMode = mode; [self refresh]; }
+- (void)setSleepMinutes:(int)minutes { _sleepMinutes = minutes; [self refresh]; }
+- (void)setPanelSide:(int)side { _panelSide = side < IPD_SIDE_NEAREST || side > IPD_SIDE_LEFT ? IPD_SIDE_NEAREST : side; [self refresh]; }
+- (void)setTrackpad:(BOOL)on { _trackpad = on; [self refresh]; }
+- (void)setLocked:(BOOL)locked { _locked = locked; [self refresh]; }
+- (void)setStatsShown:(BOOL)shown { _statsShown = shown; [self refresh]; }
 
 #pragma mark - Bonjour
 
@@ -230,6 +949,16 @@ typedef NS_ENUM(int, PickerRow) { RowTimer, RowPanel, RowPointer, RowScreen, Row
 - (void)setHidden:(BOOL)hidden {
     if (hidden == self.hidden) return;
     [super setHidden:hidden];
+    if (hidden) {
+        [self endEditing:YES];
+        [_trail removeAllObjects];
+        if (self.connected) { _message = nil; _page = IPDMenuHome; }
+        [self checkChoosing];
+    } else {
+        // something to say about a connection, or no session: the computers
+        if (!self.connected || _message.length) _page = IPDMenuComputers;
+        [self rebuild];
+    }
     if (!self.foreground) return;
     if (hidden) [self stopBrowsing];
     else [self startBrowsing];
@@ -248,38 +977,41 @@ typedef NS_ENUM(int, PickerRow) { RowTimer, RowPanel, RowPointer, RowScreen, Row
     for (NSNetService *s in _services) [s stop];
     [_services removeAllObjects];
     _pending = nil;
-    [_table reloadData];
+    [self computersChanged];
 }
 
 - (void)netServiceBrowser:(NSNetServiceBrowser *)b didFindService:(NSNetService *)s moreComing:(BOOL)more {
     // the same computer is reported once per network interface: list it once
-    for (NSNetService *x in _services) if ([x.name isEqualToString:s.name]) { if (!more) [_table reloadData]; return; }
+    for (NSNetService *x in _services) if ([x.name isEqualToString:s.name]) { if (!more) [self computersChanged]; return; }
     [_services addObject:s];
     s.delegate = self;
     [s resolveWithTimeout:5]; // brings the TXT record (paired or not) and the address
-    if (!more) [_table reloadData];
+    if (!more) [self computersChanged];
 }
 
 - (void)netServiceBrowser:(NSNetServiceBrowser *)b didRemoveService:(NSNetService *)s moreComing:(BOOL)more {
     [_services removeObject:s];
-    if (!more) [_table reloadData];
+    if (!more) [self computersChanged];
 }
 
 - (void)netServiceDidResolveAddress:(NSNetService *)s {
-    [_table reloadData];
-    BOOL autoPick = !self.connected && self.autoConnectName && [s.name isEqualToString:self.autoConnectName];
+    [self computersChanged];
+    BOOL autoPick = !self.connected && !self.choosing && self.autoConnectName && [s.name isEqualToString:self.autoConnectName];
     if (s == _pending || autoPick) {
         BOOL byUser = s == _pending;
-        _pending = nil;
+        if (byUser) _pending = nil;
         if (autoPick) self.autoConnectName = nil; // once
         if (self.onConnect) self.onConnect(s.hostName, (uint16_t)s.port, s.name, byUser);
+        [self checkChoosing];
     }
 }
 
 - (void)netService:(NSNetService *)s didNotResolve:(NSDictionary *)err {
     if (s == _pending) {
         _pending = nil;
-        self.message = [NSString stringWithFormat:NSLocalizedString(@"Could not reach %@.", nil), s.name];
+        [self checkChoosing];
+        self.message = [NSString stringWithFormat:T(@"Could not reach %@."), s.name];
+        [self addEvent:self.message];
     }
 }
 
@@ -291,113 +1023,23 @@ typedef NS_ENUM(int, PickerRow) { RowTimer, RowPanel, RowPointer, RowScreen, Row
     return idHex && [IPDSecure.shared isTrustedKeyPrefix:idHex];
 }
 
-- (void)autoConnectIfVisible {
-    if (!self.autoConnectName || self.connected) return;
+- (BOOL)autoConnectIfVisible {
+    if (!self.autoConnectName || self.connected) return NO;
     for (NSNetService *s in _services) {
         if (![s.name isEqualToString:self.autoConnectName]) continue;
         if (s.hostName && s.port > 0) {
             self.autoConnectName = nil;
             if (self.onConnect) self.onConnect(s.hostName, (uint16_t)s.port, s.name, NO);
+            return YES;
         } else {
             // listed but never resolved (a resolve that failed is not retried by itself): try again; it
             // connects from netServiceDidResolveAddress
             s.delegate = self;
             [s resolveWithTimeout:5];
         }
-        return;
+        return NO;
     }
-}
-
-#pragma mark - table
-
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 2; }
-
-- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return self.connected ? (self.displayMode >= 0 ? 5 : 4) : 3;
-    return MAX((NSInteger)_services.count, 1);
-}
-
-- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
-    PickerRow kind = ip.section == 0 ? [self rowKind:ip.row] : RowDisconnect;
-    NSString *identifier = kind == RowPointer ? @"pointer" : @"c";
-    UITableViewCell *c = [t dequeueReusableCellWithIdentifier:identifier] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:identifier];
-    c.backgroundColor = UIColor.clearColor;
-    c.textLabel.font = [UIFont systemFontOfSize:19];
-    c.detailTextLabel.textColor = UIColor.grayColor;
-    c.selectionStyle = UITableViewCellSelectionStyleDefault;
-    if (ip.section == 0 && kind == RowTimer) {
-        c.textLabel.text = NSLocalizedString(@"Disconnect timer", nil);
-        c.textLabel.textColor = UIColor.whiteColor;
-        c.detailTextLabel.text = sleepLabel(self.sleepMinutes);
-        c.detailTextLabel.textColor = self.sleepMinutes ? [UIColor colorWithRed:0.3 green:0.85 blue:0.45 alpha:1] : UIColor.grayColor;
-    } else if (ip.section == 0 && kind == RowPanel) {
-        c.textLabel.text = NSLocalizedString(@"Panel position", nil);
-        c.textLabel.textColor = UIColor.whiteColor;
-        c.detailTextLabel.text = panelSideLabel(self.panelSide);
-    } else if (kind == RowPointer) {
-        c.textLabel.text = NSLocalizedString(@"Pointer speed", nil);
-        c.textLabel.textColor = UIColor.whiteColor;
-        c.accessoryView = _pointerSlider;
-        c.selectionStyle = UITableViewCellSelectionStyleNone;
-    } else if (ip.section == 0 && kind == RowScreen) {
-        c.textLabel.text = NSLocalizedString(@"Screen", nil);
-        c.textLabel.textColor = UIColor.whiteColor;
-        c.detailTextLabel.text = self.displayMode == 1 ? NSLocalizedString(@"Mirroring", nil) : NSLocalizedString(@"Second display", nil);
-    } else if (ip.section == 0) {
-        c.textLabel.text = NSLocalizedString(@"Disconnect", nil);
-        c.textLabel.textColor = [UIColor colorWithRed:1 green:0.4 blue:0.4 alpha:1];
-        c.detailTextLabel.text = nil;
-    } else if (_services.count == 0) {
-        c.textLabel.text = NSLocalizedString(@"Searching for computers…", nil);
-        c.textLabel.textColor = UIColor.grayColor;
-        c.detailTextLabel.text = nil;
-        c.selectionStyle = UITableViewCellSelectionStyleNone;
-    } else {
-        NSNetService *s = _services[ip.row];
-        c.textLabel.text = s.name;
-        c.textLabel.textColor = UIColor.whiteColor;
-        if (self.connected && [s.name isEqualToString:self.connectedName]) {
-            c.detailTextLabel.text = NSLocalizedString(@"Connected", nil);
-            c.detailTextLabel.textColor = [UIColor colorWithRed:0.3 green:0.85 blue:0.45 alpha:1];
-        } else {
-            c.detailTextLabel.text = s.TXTRecordData ? ([self isPaired:s] ? NSLocalizedString(@"Paired", nil) : NSLocalizedString(@"New", nil)) : nil;
-        }
-    }
-    return c;
-}
-
-- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
-    [t deselectRowAtIndexPath:ip animated:YES];
-    PickerRow kind = ip.section == 0 ? [self rowKind:ip.row] : RowDisconnect;
-    if (kind == RowPointer) return;
-    if (ip.section == 0 && kind == RowTimer) {
-        [self sleepTapped];
-        return;
-    }
-    if (ip.section == 0 && kind == RowScreen) {
-        if (self.onDisplayMode) self.onDisplayMode(self.displayMode == 1 ? 0 : 1); // the host answers; the row follows
-        return;
-    }
-    if (ip.section == 0 && kind == RowPanel) {
-        self.panelSide = self.panelSide >= IPD_SIDE_LEFT ? IPD_SIDE_NEAREST : self.panelSide + 1;
-        self.message = NSLocalizedString(@"The panel opens with a three-finger hold.", nil);
-        if (self.onPanelSide) self.onPanelSide(self.panelSide);
-        return;
-    }
-    if (ip.section == 0) {
-        if (self.onDisconnect) self.onDisconnect();
-        return;
-    }
-    if (ip.row >= (NSInteger)_services.count) return;
-    NSNetService *s = _services[ip.row];
-    self.message = [NSString stringWithFormat:NSLocalizedString(@"Connecting to %@…", nil), s.name];
-    if (s.hostName && s.port > 0) {
-        if (self.onConnect) self.onConnect(s.hostName, (uint16_t)s.port, s.name, YES);
-    } else {
-        _pending = s;
-        s.delegate = self;
-        [s resolveWithTimeout:5];
-    }
+    return NO;
 }
 
 @end

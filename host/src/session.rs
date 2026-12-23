@@ -703,12 +703,71 @@ fn mode_size(full: (u32, u32), mode: u8) -> (u32, u32) {
     }
 }
 
-/// The stream's current size, shared by the reader (STREAM_MODE changes it) and the writer (CONFIG over TCP).
+/// The largest size inside `within` with a mirrored screen's shape: the bars of a screen of another shape are not
+/// sent, the client draws them (its layer fits any picture whole). Whole macroblocks where that keeps the shape.
+fn mirrored_size(within: (u32, u32), screen: Option<(f64, f64)>) -> (u32, u32) {
+    let (w, h) = (within.0 as f64, within.1 as f64);
+    let Some((sw, sh)) = screen.filter(|s| s.0 > 0.0 && s.1 > 0.0) else { return within };
+    let round = |v: f64, most: u32| {
+        let whole = (v / 16.0).round() * 16.0;
+        let v = if (whole - v).abs() <= v * 0.004 { whole } else { (v / 2.0).round() * 2.0 };
+        (v as u32).clamp(16, most)
+    };
+    let k = (w / sw).min(h / sh);
+    (round(sw * k, within.0), round(sh * k, within.1))
+}
+
+/// The stream's current size, shared by the reader (STREAM_MODE changes it), the thread that follows the mirrored
+/// screen's shape (follow_shape) and the writer (CONFIG over TCP).
 struct StreamSize {
     full: (u32, u32),
+    /// the client's stream mode (mode_size)
+    mode: AtomicU8,
+    /// one change at a time; never taken by the writer, which must go on taking frames during a change
+    changing: Mutex<()>,
     cur: Mutex<(u32, u32)>,
     /// set by the reader when the size changed: the writer waits for the new keyframe
     changed: AtomicBool,
+}
+
+impl StreamSize {
+    fn want(&self, stream: &dyn Stream) -> (u32, u32) {
+        mirrored_size(mode_size(self.full, self.mode.load(Ordering::SeqCst)), stream.mirror_shape())
+    }
+
+    /// Brings the running stream to the size it should have now. Returns that size and whether it is in effect.
+    fn apply(&self, stream: &dyn Stream) -> ((u32, u32), bool) {
+        let _one = self.changing.lock().unwrap();
+        let want = self.want(stream);
+        let cur = *self.cur.lock().unwrap();
+        // the writer learns of the change before the new encoder makes its keyframe: told after, it
+        // could pass that keyframe and then wait for another that never comes (a frozen picture), or
+        // forget the new SPS/PPS that came just before (a keyframe decoded with the old ones: green
+        // garbage until the next change; both seen 2026-12-22 with quick taps)
+        let applied = want == cur || {
+            *self.cur.lock().unwrap() = want;
+            self.changed.store(true, Ordering::SeqCst);
+            let ok = stream.resize(want.0, want.1);
+            if !ok {
+                *self.cur.lock().unwrap() = cur;
+                stream.request_keyframe(); // the writer waits for one: the old size's then
+            }
+            ok
+        };
+        (want, applied)
+    }
+}
+
+/// Resizes the stream when the writer says the mirrored screen's shape may have changed; ends with the writer.
+/// Not on the writer's own thread: the encoder may wait for room in the queue the writer empties.
+fn follow_shape(size: &StreamSize, stream: &dyn Stream, asked: Receiver<()>) {
+    while asked.recv().is_ok() {
+        let before = *size.cur.lock().unwrap();
+        let ((w, h), ok) = size.apply(stream);
+        if (w, h) != before {
+            eprintln!("{} stream: {w}x{h}{}", wall_clock(), if ok { ", the shape of the screen shown" } else { " refused, the size stays" });
+        }
+    }
 }
 
 fn low_latency_size(w: u32, h: u32) -> (u32, u32) {
@@ -814,7 +873,9 @@ pub fn run(
     }
     let (shape, mut params) = options.for_client(&hello);
     let full = (params.width, params.height);
-    (params.width, params.height) = mode_size(full, if hello.balanced { 1 } else if hello.low_latency { 2 } else { 0 });
+    let mode = if hello.balanced { 1 } else if hello.low_latency { 2 } else { 0 };
+    let mirrored = DISPLAY_SWITCH.get().then(crate::platform::mirror_shape).flatten();
+    (params.width, params.height) = mirrored_size(mode_size(full, mode), mirrored);
 
     // without the permission the capture fails only after the virtual display was made (the computer's
     // screens rearrange each time): tell the iPad why and end here
@@ -858,6 +919,7 @@ pub fn run(
     }
     let (tx, rx) = sync_channel(queue_depth(link));
     pipe.sink.attach(tx);
+    pipe.stream.set_view(hello.width as u32, hello.height as u32);
     pipe.stream.request_keyframe(); // a reused pipeline re-sends its last image as a keyframe
     let (sink, stream): (&Sink, &dyn Stream) = (&pipe.sink, &*pipe.stream);
     eprintln!(
@@ -890,7 +952,7 @@ pub fn run(
         up_key,
         peer: peer_addr,
         input: pointer,
-        size: StreamSize { full, cur: Mutex::new((params.width, params.height)), changed: AtomicBool::new(false) },
+        size: StreamSize { full, mode: AtomicU8::new(mode), changing: Mutex::new(()), cur: Mutex::new((params.width, params.height)), changed: AtomicBool::new(false) },
         rate: RateAsk::default(),
     };
     let alive = AtomicBool::new(true);
@@ -914,13 +976,16 @@ pub fn run(
         });
         let inp = sc.spawn(|| input_loop(&media, &stats, &writer, &alive));
         let post = sc.spawn(|| crate::input::post(pointer_rx, stream, &alive));
-        let res = writer_loop(&writer, rx, sink, stream, &stats, &alive, &params, &media.size, &media.rate, hello.russian, &udp, wifi_kbps, &audio, &mut audio_seen);
+        let (reshape, asked) = sync_channel(1);
+        let shape = sc.spawn(|| follow_shape(&media.size, stream, asked));
+        let res = writer_loop(&writer, rx, sink, stream, &stats, &alive, &params, &media.size, reshape, &media.rate, hello.russian, &udp, wifi_kbps, &audio, &mut audio_seen);
         alive.store(false, Ordering::SeqCst);
         writer.lock().unwrap().conn.shutdown_conn();
         let rres = rd.join().unwrap_or_else(|_| bail!("reader thread panicked"));
         let ares = au.join().unwrap_or_else(|_| bail!("audio thread panicked"));
         let _ = inp.join();
         let _ = post.join();
+        let _ = shape.join();
         res.and(rres).and(ares)
     });
     INPUT_LOCK.end_session(lock_session);
@@ -1152,6 +1217,7 @@ fn writer_loop(
     alive: &AtomicBool,
     p: &StreamParams,
     size: &StreamSize,
+    reshape: SyncSender<()>,
     rate_ask: &RateAsk,
     client_ru: bool,
     udp: &Mutex<Option<UdpTx>>,
@@ -1182,6 +1248,7 @@ fn writer_loop(
     let mut display_seen = u64::MAX; // the display mode is applied on the first pass
     let mut next_mirror = 0u64;
     let mut moved = false; // the last look found another screen to mirror
+    let mut misfit = false; // ... or a stream of another shape than the screen shown
     let mut lock_seen = u64::MAX; // the input lock is reported on the first pass
     while alive.load(Ordering::SeqCst) {
         let now = now_us();
@@ -1208,6 +1275,7 @@ fn writer_loop(
             eprintln!("{} display: {}{}", wall_clock(), if m { "mirroring the computer's screen" } else { "second display" },
                 if m != want { " (the switch failed)" } else { "" });
             send(w, h2c::DISPLAY_MODE, &[&[m as u8]])?;
+            let _ = reshape.try_send(()); // full: a look is due anyway
         }
         if now >= next_mirror && asleep == Some(false) {
             // the mirrored screen was unplugged (the main one takes its place) or the chosen one is back;
@@ -1219,6 +1287,12 @@ fn writer_loop(
                 stream.set_mirror(true);
             }
             moved = m && !moved;
+            // the mirrored screen's resolution changed, or it is another one now
+            let odd = size.want(stream) != *size.cur.lock().unwrap();
+            if odd && misfit {
+                let _ = reshape.try_send(());
+            }
+            misfit = odd && !misfit;
         }
         if rate_ask.changed.swap(false, Ordering::SeqCst) {
             let want = rate_ask.want.load(Ordering::SeqCst);
@@ -1553,22 +1627,8 @@ fn reader_loop(
             }
             c2h::STREAM_MODE if !p.is_empty() => {
                 // the session, its sound and input go on: only the stream changes size (decided 2026-12-21)
-                let want = mode_size(media.size.full, p[0]);
-                let cur = *media.size.cur.lock().unwrap();
-                // the writer learns of the change before the new encoder makes its keyframe: told after, it
-                // could pass that keyframe and then wait for another that never comes (a frozen picture), or
-                // forget the new SPS/PPS that came just before (a keyframe decoded with the old ones: green
-                // garbage until the next change; both seen 2026-12-22 with quick taps)
-                let applied = want == cur || {
-                    *media.size.cur.lock().unwrap() = want;
-                    media.size.changed.store(true, Ordering::SeqCst);
-                    let ok = stream.resize(want.0, want.1);
-                    if !ok {
-                        *media.size.cur.lock().unwrap() = cur;
-                        stream.request_keyframe(); // the writer waits for one: the old size's then
-                    }
-                    ok
-                };
+                media.size.mode.store(p[0], Ordering::SeqCst);
+                let (want, applied) = media.size.apply(stream);
                 eprintln!("stream mode {}: {}x{} {}", p[0], want.0, want.1, if applied { "in place" } else { "needs a new session" });
                 send(w, h2c::STREAM_MODE, &[&[p[0], applied as u8]])?;
             }
@@ -1678,6 +1738,19 @@ mod tests {
         assert_eq!(mode_size(full, 1), (1408, 1056)); // balance
         assert_eq!(mode_size(full, 2), (1280, 960)); // low latency
         assert_eq!(mode_size(full, 9), (1664, 1248)); // unknown: full
+    }
+
+    #[test]
+    fn a_mirrored_screen_is_sent_without_bars() {
+        let mac = Some((1440.0, 900.0));
+        assert_eq!(mirrored_size((1664, 1248), mac), (1664, 1040));
+        assert_eq!(mirrored_size((1408, 1056), mac), (1408, 880)); // balance
+        assert_eq!(mirrored_size((1280, 960), mac), (1280, 800)); // low latency
+        assert_eq!(mirrored_size((1664, 1248), Some((1920.0, 1080.0))), (1664, 936)); // not whole macroblocks: exact
+        assert_eq!(mirrored_size((1664, 1248), Some((900.0, 1440.0))), (780, 1248)); // on its side
+        assert_eq!(mirrored_size((1664, 1248), Some((1024.0, 768.0))), (1664, 1248)); // the iPad's own shape
+        assert_eq!(mirrored_size((1664, 1248), None), (1664, 1248)); // the second display
+        assert_eq!(mirrored_size((1664, 1248), Some((0.0, 0.0))), (1664, 1248)); // no screen
     }
 
     #[test]

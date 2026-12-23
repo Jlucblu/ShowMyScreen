@@ -136,4 +136,19 @@ static NSString *hexString(const uint8_t *b, size_t n) {
     [_lock unlock];
 }
 
+- (NSDictionary<NSString *, NSString *> *)trustedHosts {
+    [_lock lock];
+    NSDictionary *d = [NSUserDefaults.standardUserDefaults dictionaryForKey:kTrustedKey] ?: @{};
+    [_lock unlock];
+    return d;
+}
+
+- (void)forgetKey:(NSString *)hexKey {
+    [_lock lock];
+    NSMutableDictionary *d = [[NSUserDefaults.standardUserDefaults dictionaryForKey:kTrustedKey] mutableCopy];
+    [d removeObjectForKey:hexKey];
+    if (d) [NSUserDefaults.standardUserDefaults setObject:d forKey:kTrustedKey];
+    [_lock unlock];
+}
+
 @end

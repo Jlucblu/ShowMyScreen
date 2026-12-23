@@ -4,6 +4,7 @@
 #import <AVFoundation/AVFoundation.h>
 
 #define IPD_DEFAULT_PORT 47800
+#define IPD_PROTOCOL_VERSION 2 // PROTOCOL.md
 
 typedef NS_ENUM(uint8_t, IPDPointerAction) { IPDPointerMove = 0, IPDPointerDown = 1, IPDPointerUp = 2 };
 typedef NS_ENUM(uint8_t, IPDMouseButton) { IPDMouseLeft = 0, IPDMouseRight = 1, IPDMouseMiddle = 2 };
@@ -92,6 +93,15 @@ typedef NS_ENUM(uint8_t, IPDStreamMode) { IPDStreamQuality = 0, IPDStreamBalance
 @property (nonatomic, readonly) BOOL connected;
 // Bonjour id (first 8 bytes of the key, hex) of the computer the session runs with; nil without one.
 @property (nonatomic, readonly) NSString *sessionHostId;
+// Its IPv4 address over the network; nil without a session, over the cable or over IPv6. port: the computer's
+// own, 0 if it dialed the iPad.
+- (NSString *)sessionAddress:(uint16_t *)port;
+// An automatic return by a remembered address: only to the computer with this id (sessionHostId).
+- (void)returnToHost:(NSString *)host port:(uint16_t)port expecting:(NSString *)hostId;
+// Automatic dials under way must not start a session any more (a pick does this by itself).
+- (void)cancelAutomaticDials;
+// The same for all dials, picks too: another computer is being picked.
+- (void)cancelDials;
 // A diagnostic line for the host's log (kept until a session runs if there is none).
 - (void)log:(NSString *)line;
 // Mouse events; x, y are screen fractions 0..1. Safe to call from any thread.

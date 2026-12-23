@@ -2,11 +2,37 @@
 
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
+### 2026-12-23
+- **Version 0.3.0** for the host and the iPad app.
+- **A new menu (client).** Three tabs: Broadcast (stream mode, bitrate, sound output, screen, timer), Control
+  (trackpad, view only, pointer speed, panel position, gestures) and Details. New in it: connecting by an address,
+  automatic connection as a switch, the list of trusted computers with Forget, each indicator over the picture on
+  its own with a preview, diagnostics, a connection log (kept while the app runs), about and licenses. A hold on the
+  panel's gear, trackpad, speedometer or statistics button opens its page. The line over the picture is shorter: link, size, fps,
+  bitrate, latency; the rest is in Diagnostics. `make menu-preview` renders the pages on the Mac. Not yet tried on the iPad.
+- **Connecting: the last pick counts (client).** Dials are numbered, so an older one or the automatic return cannot
+  overtake a newer pick or end a session that started meanwhile; a declined pairing is reported; a failed switch
+  keeps the running session's disconnect timer. The last computer is remembered with its address, for networks
+  where Bonjour does not reach.
+- **"auto" is one choice for the cable and Wi-Fi (client).** Chosen on one link, it is on after a change to the other
+  too; leaving it leaves it on both, and each link has its own step again. The button's bars are the automatic
+  steps of the link: five over Wi-Fi, one over the cable (40 Mbit/s, the
+  decoder's limit), all with round ends now. Checked on the iPad 4: on over changes both ways, off after leaving it.
+- **A new statistics icon (client):** outlined bars with round ends; on, they are blue with the blue faintly inside.
+
 ### 2026-12-22
+- **Mirroring without bars in the picture (macOS host).** The stream takes the shape of the mirrored screen
+  (1440×900: 1664×1040 instead of 1664×1248; balance 1408×880, low latency 1280×800), the iPad draws the bars.
+  As sharp as before with 17 % fewer pixels to decode; the bars cost almost no bitrate, so that hardly changes.
+  Touches are mapped by the iPad's own shape. It follows a change of the screen or its resolution. No new
+  client needed; the Linux host still sends the bars. Tried on the iPad 4 over Wi-Fi: switching both ways,
+  touches in the corners, the three stream sizes, reconnecting while mirroring. Known: at a switch the picture
+  looks squeezed for a moment (the new size arrives before the other screen's first frame). Not tried: the
+  cable, a change of the Mac's resolution.
 - **Trackpad: tap, then at once move, to select text or drag (client).** Only a long press then a move did it.
   The move goes on with the tap's own press, so text is selected by letters, not by words as after a double
   click; for that a tap in trackpad mode is released 0.2 s later. Two taps are still a double click. Direct
-  touch is unchanged. Not tried on the device yet.
+  touch is unchanged. Checked on the iPad 4.
 - **An automatic bitrate cap (host and client).** After the highest step the panel's bitrate button offers "auto":
   the cap follows the link. Over Wi-Fi it starts at 8 Mbit/s and goes up to 11, 14, 17 and 20 when the picture
   fills it and the link was calm for 10 s; a step that brings a queue or lost frames is taken back and tried
@@ -14,7 +40,9 @@ What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
   goes lower, as before). Over the cable it is 40, what the decoder takes. The size of the picture is not
   touched; the defaults stay 20 and 8. In the logs so far 5 % of the seconds were bad at 8, 20 % at 14, 35 % at
   20. An automatic mode by the decoder's load (R4 033) is dropped: an estimate over ~16 hours of moving video in
-  the logs found no overloaded second. Not tried on the device yet.
+  the logs found no overloaded second. The button shows "auto" over five bars, lit up to the cap's step (all over
+  the cable). Tried on the iPad 4 over Wi-Fi, ten minutes of video: 8 → 20 in three minutes of a filled stream,
+  back to 14 when the link got worse, up again; latency 5-9 ms at every step.
 - **A menu in the top bar (Linux host),** the same as on the Mac: the state, Show on iPad, where the sound plays,
   second display or mirroring (with several screens, a list of them), Block Input from iPad, Quit; in Russian or
   English, as the desktop. It is a StatusNotifierItem: Ubuntu, KDE and others show it as they are, plain GNOME needs

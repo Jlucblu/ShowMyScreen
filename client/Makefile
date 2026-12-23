@@ -8,7 +8,7 @@ COMMON_SRC := common/IPDClient.m common/IPDAudioPlayer.m common/IPDSecure.m comm
               common/IPDInput.c common/IPDAudioDecode.c common/IPDJitter.c common/IPDDial.c common/IPDUdpWatch.c common/IPDLayerWatch.c common/IPDStallWatch.c common/IPDDevice.c common/IPDCompat.m $(MONO)/monocypher.c
 DEPS       := $(COMMON_SRC) $(wildcard common/*.h) $(MONO)/monocypher.h
 IOS_SRC    := ios/main.m ios/IPDTouchMouse.m ios/IPDHostPicker.m ios/IPDKeyboard.m \
-              ios/IPDIcons.c ios/IPDSleepTimer.c ios/IPDCharKeys.c ios/IPDZoom.c ios/IPDPanel.c ios/IPDPower.c ios/IPDPowerRead.c ios/IPDFloatingPanel.m
+              ios/IPDIcons.c ios/IPDSleepTimer.c ios/IPDCharKeys.c ios/IPDZoom.c ios/IPDPanel.c ios/IPDPower.c ios/IPDPowerRead.c ios/IPDFloatingPanel.m ios/IPDStatsLine.c ios/IPDMenuViews.m ios/IPDAddress.c
 APP     := $(BUILD)/ios/Payload/IPadDisplay.app
 
 all: ios viewer
@@ -88,6 +88,21 @@ icons-preview: ios/IPDIcons.c ios/IPDIcons.h tests/icons_preview.c
 	xcrun clang -std=c11 -Wall -Wextra -Iios tests/icons_preview.c ios/IPDIcons.c -framework CoreGraphics -framework CoreText -framework ImageIO -framework CoreFoundation -o $(BUILD)/icons_preview
 	$(BUILD)/icons_preview $(BUILD)/icons.png
 
+# --- the menu's pages rendered on the Mac by the same code (Mac Catalyst): build/menu-*.png ---
+LANG_UI  ?= ru
+CATALYST := -target $(shell uname -m)-apple-ios15.0-macabi -isysroot $(shell xcrun --sdk macosx --show-sdk-path) -iframework $(shell xcrun --sdk macosx --show-sdk-path)/System/iOSSupport/System/Library/Frameworks
+PREVIEW  := $(BUILD)/MenuPreview.app/Contents
+PREVIEW_SRC := tools/menu_preview.m ios/IPDHostPicker.m ios/IPDMenuViews.m ios/IPDStatsLine.c ios/IPDAddress.c ios/IPDSleepTimer.c ios/IPDIcons.c common/IPDSecure.m
+menu-preview: $(PREVIEW_SRC) $(wildcard ios/*.h) ios/ru.lproj/Localizable.strings ios/en.lproj/Localizable.strings
+	@mkdir -p $(PREVIEW)/MacOS $(PREVIEW)/Resources $(BUILD)/preview-home
+	cp -R ios/ru.lproj ios/en.lproj $(PREVIEW)/Resources/
+	plutil -replace CFBundleIdentifier -string local.ipad-display.menu-preview -o $(PREVIEW)/Info.plist ios/Info.plist
+	plutil -replace CFBundleExecutable -string preview $(PREVIEW)/Info.plist
+	plutil -remove UIRequiredDeviceCapabilities $(PREVIEW)/Info.plist
+	$(CC) $(CATALYST) -fobjc-arc -g -Wall -Wno-deprecated-declarations -Icommon -Iios -I$(MONO) $(PREVIEW_SRC) $(MONO)/monocypher.c -o $(PREVIEW)/MacOS/preview -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreText -framework QuartzCore
+	codesign -s - -f $(BUILD)/MenuPreview.app
+	CFFIXED_USER_HOME=$(abspath $(BUILD))/preview-home OUT=$(abspath $(BUILD)) $(PREVIEW)/MacOS/preview -AppleLanguages "($(LANG_UI))" -AppleLocale $(LANG_UI)
+
 # --- test receiver for the Mac ---
 viewer: $(BUILD)/ipd-viewer
 
@@ -99,7 +114,7 @@ $(BUILD)/ipd-viewer: macos-viewer/main.m $(DEPS) $(BUILD)/mac/libopus.a
 # --- tests (on the Mac, under AddressSanitizer + UBSan; ASan reports exit with 86) ---
 TEST_FLAGS := -std=c11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Icommon -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 
-test: $(BUILD)/test_power $(BUILD)/test_compat $(BUILD)/test_device $(BUILD)/test_decodestats $(BUILD)/test_layerwatch $(BUILD)/test_stallwatch $(BUILD)/test_udpwatch $(BUILD)/test_charkeys $(BUILD)/test_reassembly $(BUILD)/test_input $(BUILD)/test_seal $(BUILD)/test_audio $(BUILD)/test_jitter $(BUILD)/test_icons $(BUILD)/test_dial $(BUILD)/test_sleep $(BUILD)/test_zoom $(BUILD)/test_panel
+test: $(BUILD)/test_statsline $(BUILD)/test_address $(BUILD)/test_trusted $(BUILD)/test_power $(BUILD)/test_compat $(BUILD)/test_device $(BUILD)/test_decodestats $(BUILD)/test_layerwatch $(BUILD)/test_stallwatch $(BUILD)/test_udpwatch $(BUILD)/test_charkeys $(BUILD)/test_reassembly $(BUILD)/test_input $(BUILD)/test_seal $(BUILD)/test_audio $(BUILD)/test_jitter $(BUILD)/test_icons $(BUILD)/test_dial $(BUILD)/test_sleep $(BUILD)/test_zoom $(BUILD)/test_panel
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_reassembly $(T)
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_input
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_audio
@@ -108,6 +123,9 @@ test: $(BUILD)/test_power $(BUILD)/test_compat $(BUILD)/test_device $(BUILD)/tes
 	$(BUILD)/test_compat
 	$(BUILD)/test_icons
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_dial
+	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_statsline
+	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_address
+	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_trusted
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_power
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_device
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_sleep
@@ -119,6 +137,14 @@ test: $(BUILD)/test_power $(BUILD)/test_compat $(BUILD)/test_device $(BUILD)/tes
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_zoom
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_panel
 
+$(BUILD)/test_address: tests/test_address.c ios/IPDAddress.c ios/IPDAddress.h
+	@mkdir -p $(BUILD)
+	$(CC) -O1 -g -Wall -Iios tests/test_address.c ios/IPDAddress.c -o $@
+
+$(BUILD)/test_trusted: tests/test_trusted.m common/IPDSecure.m common/IPDSecure.h
+	@mkdir -p $(BUILD)
+	$(CC) -fobjc-arc -O1 -g -Wall -Icommon -I$(MONO) tests/test_trusted.m common/IPDSecure.m $(MONO)/monocypher.c -framework Foundation -o $@
+
 $(BUILD)/test_seal: tests/test_seal.m common/IPDSecure.m common/IPDSecure.h
 	@mkdir -p $(BUILD)
 	$(CC) -fobjc-arc -O1 -g -Wall -Icommon -I$(MONO) tests/test_seal.m common/IPDSecure.m $(MONO)/monocypher.c -framework Foundation -o $@
@@ -126,6 +152,10 @@ $(BUILD)/test_seal: tests/test_seal.m common/IPDSecure.m common/IPDSecure.h
 $(BUILD)/test_audio: tests/test_audio.c common/IPDAudioDecode.c common/IPDAudioDecode.h $(BUILD)/mac/libopus.a
 	@mkdir -p $(BUILD)
 	$(CC) $(TEST_FLAGS) -I$(OPUS)/include tests/test_audio.c common/IPDAudioDecode.c $(BUILD)/mac/libopus.a -o $@
+
+$(BUILD)/test_statsline: tests/test_statsline.c ios/IPDStatsLine.c ios/IPDStatsLine.h
+	@mkdir -p $(BUILD)
+	$(CC) $(TEST_FLAGS) -Iios tests/test_statsline.c ios/IPDStatsLine.c -o $@
 
 $(BUILD)/test_power: tests/test_power.c ios/IPDPower.c ios/IPDPower.h
 	@mkdir -p $(BUILD)
@@ -194,4 +224,4 @@ $(BUILD)/test_reassembly: tests/test_reassembly.c common/IPDReassembly.c common/
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all ios viewer clean install-ssh test icons-preview decode-bench
+.PHONY: all ios viewer clean install-ssh test icons-preview menu-preview decode-bench

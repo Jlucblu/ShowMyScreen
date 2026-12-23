@@ -6,13 +6,9 @@
 static int failures;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
 
-static void choices_cycle_and_wrap(void) {
-    CHECK(ipd_sleep_next_choice(0) == 15);
-    CHECK(ipd_sleep_next_choice(15) == 30);
-    CHECK(ipd_sleep_next_choice(30) == 60);
-    CHECK(ipd_sleep_next_choice(60) == 120);
-    CHECK(ipd_sleep_next_choice(120) == 0);
-    CHECK(ipd_sleep_next_choice(7) == 0); // an unknown saved value turns the timer off
+static void the_choices_start_with_off_and_grow(void) {
+    CHECK(ipd_sleep_choices[0] == 0);
+    for (int i = 1; i < IPD_SLEEP_CHOICES; i++) CHECK(ipd_sleep_choices[i] > ipd_sleep_choices[i - 1]);
 }
 
 static void off_never_warns(void) {
@@ -60,7 +56,7 @@ static void formats_the_time_left(void) {
 
 int main(void) {
     formats_the_time_left();
-    choices_cycle_and_wrap();
+    the_choices_start_with_off_and_grow();
     off_never_warns();
     waits_until_the_time_is_up();
     counts_down_sixty_seconds();

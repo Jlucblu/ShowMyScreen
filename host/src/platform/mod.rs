@@ -227,6 +227,13 @@ pub trait Stream: Send + Sync + crate::keys::Keys {
     fn set_mirror(&self, _on: bool) -> bool {
         false
     }
+    /// Mirroring: the size of the screen shown, for its shape. None: the second display, or a platform that sends
+    /// the bars in the picture.
+    fn mirror_shape(&self) -> Option<(f64, f64)> {
+        None
+    }
+    /// The client's screen in pixels: it fits the picture whole into it, and its touches are fractions of it.
+    fn set_view(&self, _width: u32, _height: u32) {}
     /// Whether mirroring should show another screen than it does: the one it shows was unplugged, or the
     /// chosen one is back. set_mirror(true) then moves to it.
     fn mirror_moved(&self) -> bool {
@@ -331,6 +338,17 @@ pub fn capture_allowed() -> bool {
     return macos::capture_allowed();
     #[cfg(not(target_os = "macos"))]
     true
+}
+
+/// The size of the screen mirroring would show now, before there is a stream (see Stream::mirror_shape).
+pub fn mirror_shape() -> Option<(f64, f64)> {
+    if testing() {
+        return Some(test_picture::SCREEN);
+    }
+    #[cfg(target_os = "macos")]
+    return macos::mirror_shape();
+    #[cfg(not(target_os = "macos"))]
+    None
 }
 
 /// The display cannot be created right now but can be later (Linux: GNOME inhibits screencast sessions

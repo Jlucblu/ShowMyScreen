@@ -11,6 +11,12 @@ int ipd_rate_tap(int now, int automatic, const int *steps, int n) {
     return ipd_rate_next(now, steps, n);
 }
 
+int ipd_rate_want(bool shared, int automatic, int own, int now, const int *steps, int n) {
+    if (shared && automatic >= 0) return automatic == 1 ? 0 : IPD_RATE_AUTO;
+    for (int i = 0; i < n; i++) if (steps[i] == own) return own == now && automatic != 1 ? 0 : own;
+    return 0;
+}
+
 int ipd_panel_nearest_side(float x, float y, float w, float h) {
     const float d[4] = {y, w - x, h - y, x};
     int best = 0;

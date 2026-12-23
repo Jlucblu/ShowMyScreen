@@ -85,16 +85,21 @@ After that the pair reconnects without asking. Network traffic is encrypted (X25
 **Gestures:** tap — click (double tap — double click) · drag — drag · long press — hold the left button · two-finger tap — right click ·
 two-finger pan — scroll · three-finger tap — switch sound between iPad and computer · three-finger hold — the floating panel (or the list of computers when not connected) · three-finger swipe — like the trackpad: ←/→ desktops, ↑ Mission Control, ↓ App Exposé · pinch — zoom the iPad's own picture (the computer's screen does not change).
 
-**Floating panel** (it fades after 6 s untouched): menu (computers, panel position, pointer speed, mirroring,
-disconnect) · keyboard · stream mode — the speedometer: full sharpness (needle left), balance (top), low
+**Floating panel** (it fades after 6 s untouched): menu (a hold: the computers) · keyboard · stream mode — the speedometer: full sharpness (needle left), balance (top), low
 latency (right); a tap moves it on, the session and its sound go on · bitrate cap — 8, 20 or 40 Mbit/s
-(over Wi-Fi 8, 14 or 20; each link keeps its own) · statistics · trackpad (the finger
+(over Wi-Fi 8, 14 or 20; each link keeps its own; or auto, for both links: the cap follows the link) · statistics · trackpad (the finger
 moves the cursor from where it is, as on a Mac trackpad; a tap and at once a move selects text or drags) · input lock (view only; the computer's menu has
 **Block Input from iPad** too, which the iPad cannot lift) · disconnect.
-**Mirroring** (menu → Mirroring, or the computer's menu): the iPad shows the computer's own screen instead of a second display:
+**Menu** (the panel's gear): *Broadcast* — stream mode, bitrate, sound output, screen, disconnect timer; *Control* — trackpad,
+view only, pointer speed, panel position, the gestures; *Details* — which indicators to show over the picture, diagnostics, connection
+log, about. A tap on the computer's name opens the computers: the ones found, connecting by address, automatic
+connection, trusted computers (Forget: it has to pair again), disconnect. A hold on the panel's trackpad, speedometer or
+statistics button opens its page.
+
+**Mirroring** (menu → Screen, or the computer's menu): the iPad shows the computer's own screen instead of a second display:
 the main one, or with several screens the one picked in the computer's menu. Kept across restarts of the host.
 
-**Keyboard:** menu → Keyboard. Text is typed as characters; the bar adds Esc, Tab, arrows and one-shot
+**Keyboard:** the panel's keyboard button. Text is typed as characters; the bar adds Esc, Tab, arrows and one-shot
 modifiers by position, the same on every computer: **ctrl**, **⊞ (⌥)** — Win/Super on Windows and Linux,
 Option on a Mac — and **alt (⌘)** — Alt on Windows and Linux, Command on a Mac.
 

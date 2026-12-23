@@ -535,6 +535,7 @@ static const int kRestartFailures = 30;
                 return;
             }
             SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+            size_t cw = self->_cfg.width, ch = self->_cfg.height;
             SCStream *st = [[SCStream alloc] initWithFilter:filter configuration:self->_cfg delegate:self];
             NSError *addErr = nil;
             if (![st addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:self->_q error:&addErr]) {
@@ -555,6 +556,11 @@ static const int kRestartFailures = 30;
                         return;
                     }
                     fprintf(stderr, "capture restarted\n");
+                    if (cw != self->_cfg.width || ch != self->_cfg.height) { // resized while it was starting
+                        [st updateConfiguration:self->_cfg completionHandler:^(NSError *x) {
+                            if (x) fprintf(stderr, "capture reconfiguration: %s\n", x.localizedDescription.UTF8String);
+                        }];
+                    }
                     self->_restarting = NO;
                     atomic_store(&self->_forceKey, true); // the client needs a fresh keyframe
                 });

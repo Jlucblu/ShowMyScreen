@@ -2,6 +2,7 @@
 #import "IPDIcons.h"
 #import "IPDPanel.h"
 #import "IPDCompat.h"
+#import "IPDHostPicker.h" // IPDMenuPage
 
 static const CGFloat kIcon = 31; // pt, as in the sketch
 
@@ -73,6 +74,10 @@ static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
         UIColor *red = [UIColor colorWithRed:1 green:0x50 / 255.0 blue:0x48 / 255.0 alpha:1];
         UIButton *off = [self button:icon(^(CGContextRef c, CGFloat s) { ipd_icon_power(c, s, red.CGColor); }) action:@selector(disconnectTapped)];
         _all = @[menu, kb, _pad, _speed, _rate, _stats, _lock, off];
+        [self hold:menu page:IPDMenuComputers];
+        [self hold:_pad page:IPDMenuControls];
+        [self hold:_speed page:IPDMenuQuality];
+        [self hold:_stats page:IPDMenuDiagnostics];
         _buttons = [self present];
     }
     return self;
@@ -82,13 +87,13 @@ static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
     return [_all filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(UIButton *b, NSDictionary *_) { return !b.hidden; }]];
 }
 
-- (void)setRate:(int)mbit steps:(NSArray<NSNumber *> *)steps automatic:(BOOL)automatic {
+- (void)setRate:(int)mbit steps:(NSArray<NSNumber *> *)steps autoBars:(int)autoBars {
     BOOL had = !_rate.hidden;
     _rate.hidden = mbit <= 0;
     if (mbit > 0) [_rate setImage:icon(^(CGContextRef c, CGFloat s) {
         int v[3], n = 0;
         for (NSNumber *x in steps) if (n < 3) v[n++] = x.intValue;
-        ipd_icon_rate(c, s, UIColor.whiteColor.CGColor, mbit, v, n, automatic);
+        ipd_icon_rate(c, s, UIColor.whiteColor.CGColor, mbit, v, n, autoBars);
     }) forState:UIControlStateNormal];
     if (had == !_rate.hidden) return;
     _buttons = [self present];
@@ -115,6 +120,17 @@ static UIImage *icon(void (^draw)(CGContextRef c, CGFloat s)) {
     [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:b];
     return b;
+}
+
+- (void)hold:(UIButton *)b page:(IPDMenuPage)page {
+    UILongPressGestureRecognizer *g = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(held:)];
+    g.minimumPressDuration = 0.65;
+    b.tag = page;
+    [b addGestureRecognizer:g]; // it cancels the button's own tap
+}
+
+- (void)held:(UILongPressGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan && self.onHold) self.onHold(g.view.tag);
 }
 
 // A light press highlight: the circle grows in from 80 % and fades out after release.

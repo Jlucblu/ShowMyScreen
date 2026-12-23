@@ -246,6 +246,20 @@ fn mirror_target() -> u32 {
     super::pick_screen(&mirror_screens(), &crate::session::DISPLAY_SWITCH.screen())
 }
 
+/// A screen's size in points; None: no such screen (now).
+fn screen_size(id: u32) -> Option<(f64, f64)> {
+    if id == 0 {
+        return None;
+    }
+    let (mut w, mut h) = (0.0, 0.0);
+    unsafe { ipd_mac_display_size(id, &mut w, &mut h) };
+    (w > 0.0 && h > 0.0).then_some((w, h))
+}
+
+pub fn mirror_shape() -> Option<(f64, f64)> {
+    screen_size(mirror_target())
+}
+
 /// Which screens a pipeline uses, shared by the display and its stream: mirroring removes the virtual
 /// display (virt 0) and captures the computer's screen (mirror), its end makes a new virtual display.
 #[derive(Default)]
@@ -309,7 +323,7 @@ impl Display for MacDisplay {
             handle: h,
             ctx,
             screens: self.screens.clone(),
-            size: (AtomicU32::new(p.width), AtomicU32::new(p.height)),
+            view: (AtomicU32::new(p.width), AtomicU32::new(p.height)), // until set_view
         }))
     }
     fn describe(&self) -> String {
@@ -321,8 +335,8 @@ struct MacStream {
     handle: *mut c_void,
     ctx: *mut c_void,
     screens: Arc<Screens>,
-    /// the stream's size now (resize changes it): where the bars of a mirrored screen are
-    size: (AtomicU32, AtomicU32),
+    /// the client's screen: touches are fractions of it, a mirrored screen is fitted whole into it
+    view: (AtomicU32, AtomicU32),
 }
 
 fn codes(action: PointerAction, button: MouseButton) -> (i32, i32) {
@@ -348,7 +362,7 @@ impl MacStream {
         }
         let (mut w, mut h) = (0.0, 0.0);
         unsafe { ipd_mac_display_size(m, &mut w, &mut h) };
-        let (sw, sh) = (self.size.0.load(Ordering::SeqCst), self.size.1.load(Ordering::SeqCst));
+        let (sw, sh) = (self.view.0.load(Ordering::SeqCst), self.view.1.load(Ordering::SeqCst));
         let (x, y) = super::letterbox(x, y, sw, sh, w, h);
         (m, x, y)
     }
@@ -375,12 +389,11 @@ impl Stream for MacStream {
         unsafe { ipd_mac_stream_set_bitrate(self.handle, kbps) }
     }
     fn resize(&self, width: u32, height: u32) -> bool {
-        let ok = unsafe { ipd_mac_stream_resize(self.handle, width, height) != 0 };
-        if ok {
-            self.size.0.store(width, Ordering::SeqCst);
-            self.size.1.store(height, Ordering::SeqCst);
-        }
-        ok
+        unsafe { ipd_mac_stream_resize(self.handle, width, height) != 0 }
+    }
+    fn set_view(&self, width: u32, height: u32) {
+        self.view.0.store(width, Ordering::SeqCst);
+        self.view.1.store(height, Ordering::SeqCst);
     }
     fn pointer(&self, action: PointerAction, button: MouseButton, x: f64, y: f64) {
         let (a, b) = codes(action, button);
@@ -479,6 +492,9 @@ impl Stream for MacStream {
             s.mirror.store(0, Ordering::SeqCst);
             false
         }
+    }
+    fn mirror_shape(&self) -> Option<(f64, f64)> {
+        screen_size(self.screens.mirror.load(Ordering::SeqCst))
     }
     fn mirror_moved(&self) -> bool {
         let m = self.screens.mirror.load(Ordering::SeqCst);

@@ -17,11 +17,16 @@ static NSString *const kStatsHiddenKey = @"statsHidden";
 static NSString *const kLowLatencyKey = @"lowLatency"; // before the stream modes: YES = low latency
 static NSString *const kStreamRateKey = @"streamRate";   // the bitrate cap chosen for the cable, Mbit/s (none: the host's own)
 static NSString *const kStreamRateWifiKey = @"streamRateWifi"; // and for Wi-Fi
+static NSString *const kStreamRateAutoKey = @"streamRateAuto"; // automatic: one choice for both links, above the two
 static NSString *const kStreamModeKey = @"streamMode";   // IPDStreamMode
 static NSString *const kTrackpadKey = @"trackpad";       // BOOL: one finger moves the cursor as on a trackpad
 static NSString *const kPointerSpeedKey = @"pointerSpeed"; // float: 0 slow, 1 fast
 static NSString *const kSleepMinutesKey = @"sleepMinutes"; // the disconnect timer, 0 = off
 static NSString *const kLastHostKey = @"ipd.lastHost"; // Bonjour name of the last Wi-Fi computer
+static NSString *const kLastHostIdKey = @"lastHostId"; // the start of that computer's key (sessionHostId)
+static NSString *const kLastAddressKey = @"lastAddress"; // [ip, port] the iPad reached it at: for where Bonjour does not
+static NSString *const kAutoReturnKey = @"autoReturn"; // BOOL, default YES: back to the last computer by itself
+static NSString *const kOverlayItemsKey = @"overlayItems"; // IPDOverlayItems, default all
 static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's side: -1 nearest edge, 0…3 top, right, bottom, left
 
 @interface IPDVideoView : UIView
@@ -39,6 +44,8 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     IPDKeyboard *_keyboard;
     NSNetService *_advert; // announces this iPad as _ipad-display._tcp
     NSString *_lastStatus; // what the client last reported, to tell it apart from our own messages
+    BOOL _autoReturn;       // return to the last computer by itself (the menu)
+    BOOL _sleepAnew;        // a computer was picked: the disconnect timer's period starts with its session
     BOOL _userDisconnected; // "Disconnect" was tapped: no automatic return until a new session
     BOOL _autoPending;      // an automatic connection is scheduled
     NSTimer *_retry;
@@ -47,6 +54,7 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     UILabel *_stats;
     NSString *_statsText;   // the host's last statistics line
     BOOL _statsHidden;      // the user turned the overlay off (remembered)
+    IPDOverlayItems _overlayItems; // what it shows
     IPDTouchMouse *_mouse;
     UILabel *_toast;
     NSString *_modeToast;   // shown once the session restarted by the low-latency switch is back
@@ -151,10 +159,21 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     _displayMode = -1;
 
     _picker = [[IPDHostPicker alloc] initWithFrame:CGRectMake(0, 0, 560, 440)];
-    _picker.autoConnectName = [NSUserDefaults.standardUserDefaults stringForKey:kLastHostKey];
+    _autoReturn = _picker.autoReturn = [ud objectForKey:kAutoReturnKey] ? [ud boolForKey:kAutoReturnKey] : YES;
+    _picker.onAutoReturn = ^(BOOL on) { [weakSelf setAutoReturn:on]; };
+    _picker.onChoosing = ^{ [weakSelf choosingChanged]; };
+    _picker.autoConnectName = [self returnName];
+    _picker.onForget = ^(NSString *key, NSString *name) { [weakSelf forget:key name:name]; };
     _picker.onConnect = ^(NSString *host, uint16_t port, NSString *name, BOOL byUser) { [weakSelf connectTo:host port:port name:name byUser:byUser]; };
-    _picker.onDisconnect = ^{ [weakSelf disconnect]; };
-    _picker.onKeyboard = ^{ [weakSelf showKeyboard]; };
+    _picker.onDisconnect = ^{ [weakSelf panelDisconnect]; };
+    _picker.onRate = ^{ [weakSelf panelNextRate]; };
+    _picker.onAudioMode = ^{ [weakSelf cycleAudioMode]; };
+    _picker.trackpad = _mouse.trackpad;
+    _picker.onTrackpad = ^(BOOL on) { [weakSelf setTrackpad:on]; };
+    _picker.onLock = ^{ [weakSelf panelLock]; };
+    _overlayItems = _picker.overlayItems = [ud objectForKey:kOverlayItemsKey] ? (IPDOverlayItems)[ud integerForKey:kOverlayItemsKey] & IPDOverlayAll : IPDOverlayAll;
+    _picker.onOverlayItems = ^(IPDOverlayItems items) { [weakSelf setOverlayItems:items]; };
+    _picker.overlayPreview = ^{ return [weakSelf overlayPreview]; };
     _picker.statsShown = !_statsHidden;
     _picker.onStats = ^(BOOL shown) { [weakSelf setStatsShown:shown]; };
     _picker.streamMode = _client.streamMode;
@@ -214,6 +233,7 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     _panel.trackpad = _mouse.trackpad;
     _panel.onTrackpad = ^{ IPDViewController *s = weakSelf; [s setTrackpad:!s->_mouse.trackpad]; };
     _panel.onLock = ^{ [weakSelf panelLock]; };
+    _panel.onHold = ^(NSInteger page) { [weakSelf showMenuPage:(IPDMenuPage)page]; };
     [self.view addSubview:_panel];
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(keyboardFrameWillChange:) name:UIKeyboardWillChangeFrameNotification object:nil];
@@ -245,7 +265,7 @@ static NSString *const kPanelSideKey = @"panelSide";   // the floating panel's s
     if (at) {
         t[@"at"] = [at dataUsingEncoding:NSUTF8StringEncoding];
         t[@"atn"] = [(_picker.connectedName ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
-    } else if (!_userDisconnected && !_userConnecting) {
+    } else if (_autoReturn && !_userDisconnected && !_userConnecting && !_picker.choosing) {
         t[@"auto"] = [@"1" dataUsingEncoding:NSUTF8StringEncoding];
     }
     [_advert setTXTRecordData:[NSNetService dataFromTXTRecordDictionary:t]];
@@ -295,7 +315,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     if (_client.connected && _hostAsleep) [self goDark];
     // back from the lock screen: look for computers again and return to the last one
     if (!_client.connected) {
-        _picker.autoConnectName = [NSUserDefaults.standardUserDefaults stringForKey:kLastHostKey];
+        _picker.autoConnectName = [self returnName];
         // the session ended while in the background, where the client reports no status: the picker
         // still thought it was connected, which blocks the automatic return (and left a black screen)
         [self ipdClientStatusChanged:NSLocalizedString(@"Waiting for host…", nil)];
@@ -318,6 +338,8 @@ static const NSTimeInterval kBackgroundGrace = 30;
         CGFloat visible = screenH - covered;
         CGFloat target = visible * 0.4; // put the touched spot in the upper part of what is left
         shift = MIN(covered, MAX(0, _mouse.lastTouch.y - target));
+        // the menu's own fields (an address typed in): the page above the keyboard, its title still on screen
+        if (!_picker.hidden) shift = MAX(0, MIN(CGRectGetMaxY(_picker.frame) + 12 - visible, CGRectGetMinY(_picker.frame) - 12));
     }
     NSTimeInterval d = [n.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
     [UIView animateWithDuration:d animations:^{ self.view.transform = CGAffineTransformMakeTranslation(0, -shift); }];
@@ -363,9 +385,17 @@ static const NSTimeInterval kBackgroundGrace = 30;
     for (NSNumber *x in _rateSteps) if (n < 3) steps[n++] = x.intValue;
     if (!_rate || !n) return;
     int next = ipd_rate_tap(_rate, _rateAuto, steps, n);
-    [NSUserDefaults.standardUserDefaults setInteger:next forKey:_rateWifi ? kStreamRateWifiKey : kStreamRateKey];
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if (next != IPD_RATE_AUTO) [d setInteger:next forKey:_rateWifi ? kStreamRateWifiKey : kStreamRateKey]; // the step comes back after automatic
+    if (_rateAuto >= 0) [d setBool:next == IPD_RATE_AUTO forKey:kStreamRateAutoKey]; // a host without it does not end it
     _rateAsked = YES;
     [_client sendStreamRate:(uint8_t)next];
+}
+
+// A toast for a choice: the open menu shows it by itself.
+- (void)showChoice:(NSString *)text {
+    [_picker addEvent:text];
+    if (_picker.hidden) [self showToast:text];
 }
 
 - (void)ipdClientStreamRate:(int)mbit steps:(NSArray<NSNumber *> *)steps wifi:(BOOL)wifi automatic:(int)automatic {
@@ -374,19 +404,35 @@ static const NSTimeInterval kBackgroundGrace = 30;
     _rateSteps = steps;
     _rateWifi = wifi;
     _rateAuto = automatic;
-    [_panel setRate:mbit steps:steps automatic:automatic == 1];
-    if (_rateAsked) [self showToast:automatic == 1 ? NSLocalizedString(@"Stream: automatic", nil) : [NSString stringWithFormat:NSLocalizedString(@"Stream: up to %d Mbit/s", nil), mbit]];
+    int bars = automatic != 1 ? 0 : wifi ? IPD_AUTO_BARS_WIFI : IPD_AUTO_BARS_CABLE;
+    [_panel setRate:mbit steps:steps autoBars:bars];
+    [_picker setRate:mbit steps:steps autoBars:bars];
+    if (_rateAsked) [self showChoice:automatic == 1 ? NSLocalizedString(@"Stream: automatic", nil) : [NSString stringWithFormat:NSLocalizedString(@"Stream: up to %d Mbit/s", nil), mbit]];
     _rateAsked = NO;
-    // a new session starts with the host's own cap: the one chosen for this link goes out once
-    int want = (int)[NSUserDefaults.standardUserDefaults integerForKey:wifi ? kStreamRateWifiKey : kStreamRateKey];
-    if (first && want != mbit && ([steps containsObject:@(want)] || (want == IPD_RATE_AUTO && automatic >= 0))) [_client sendStreamRate:(uint8_t)want];
+    if (!first) return;
+    // a new session starts with the host's own cap: the user's choice goes out once
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    for (NSString *key in @[kStreamRateKey, kStreamRateWifiKey]) { // automatic was kept per link before 2026-12-23
+        if ([d integerForKey:key] != IPD_RATE_AUTO) continue;
+        [d setBool:YES forKey:kStreamRateAutoKey];
+        [d removeObjectForKey:key];
+    }
+    int v[3], n = 0;
+    for (NSNumber *x in steps) if (n < 3) v[n++] = x.intValue;
+    int want = ipd_rate_want([d boolForKey:kStreamRateAutoKey], automatic, (int)[d integerForKey:wifi ? kStreamRateWifiKey : kStreamRateKey], mbit, v, n);
+    if (want) [_client sendStreamRate:(uint8_t)want];
 }
 
 - (void)setTrackpad:(BOOL)on {
+    if (_panel.locked) { // from the menu: the switch goes back
+        [self showToast:NSLocalizedString(@"Turn view only off first", nil)];
+        return;
+    }
     _mouse.trackpad = on;
     _panel.trackpad = on;
+    _picker.trackpad = on;
     [NSUserDefaults.standardUserDefaults setBool:on forKey:kTrackpadKey];
-    [self showToast:on ? NSLocalizedString(@"Trackpad", nil) : NSLocalizedString(@"Direct touch", nil)];
+    [self showChoice:on ? NSLocalizedString(@"Trackpad", nil) : NSLocalizedString(@"Direct touch", nil)];
 }
 
 #pragma mark - view only
@@ -400,7 +446,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     _lockMine = !_lockMine;
     [self sendLock];
     [self applyLock];
-    [self showToast:_lockMine ? NSLocalizedString(@"Input blocked", nil) : NSLocalizedString(@"Input on", nil)];
+    [self showChoice:_lockMine ? NSLocalizedString(@"Input blocked", nil) : NSLocalizedString(@"Input on", nil)];
 }
 
 - (void)sendLock {
@@ -412,6 +458,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     BOOL locked = _lockMine || _lockHost;
     _client.inputLocked = locked;
     _panel.locked = locked;
+    _picker.locked = locked;
     if (locked && _keyboard.shown) [_keyboard hide];
 }
 
@@ -433,7 +480,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     BOOL show = _displayMode >= 0 && mode != _displayMode; // not on connect, only when it changes
     _displayMode = mode;
     _picker.displayMode = mode;
-    if (show) [self showToast:mode == 1 ? NSLocalizedString(@"Screen: mirroring", nil) : NSLocalizedString(@"Screen: second display", nil)];
+    if (show) [self showChoice:mode == 1 ? NSLocalizedString(@"Screen: mirroring", nil) : NSLocalizedString(@"Screen: second display", nil)];
 }
 
 - (void)panelDisconnect {
@@ -447,6 +494,11 @@ static const NSTimeInterval kBackgroundGrace = 30;
         [s disconnect];
     }]];
     [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)showMenuPage:(IPDMenuPage)page {
+    [self showPicker];
+    [_picker openPage:page];
 }
 
 - (void)showPicker {
@@ -471,23 +523,110 @@ static const NSTimeInterval kBackgroundGrace = 30;
 // The user picked a computer and its connection is still under way: the automatic return to the last
 // one waits, or it would take the iPad elsewhere first. Bounded: not every failure of a pick is reported.
 - (BOOL)userPickPending {
+    if (_picker.choosing) return YES;
     return _userConnecting && _userPickedAt && -_userPickedAt.timeIntervalSinceNow < 20;
 }
 
+// The computer to return to by itself; nil: the user turned that off.
+- (NSString *)returnName {
+    return _autoReturn ? [NSUserDefaults.standardUserDefaults stringForKey:kLastHostKey] : nil;
+}
+
+- (void)setAutoReturn:(BOOL)on {
+    _autoReturn = on;
+    if (!on) [_client cancelAutomaticDials];
+    [NSUserDefaults.standardUserDefaults setBool:on forKey:kAutoReturnKey];
+    if (!on) _picker.autoConnectName = nil;
+    [self updateAdvert]; // the computer may knock by itself, or not
+    if (on) [self tryAutoReturn];
+}
+
+- (void)forget:(NSString *)key name:(NSString *)name {
+    // the running session rests on the pairing over Wi-Fi only: the cable needs none and goes on
+    NSString *now = _picker.usb ? nil : _client.sessionHostId;
+    NSString *text = now.length && [key hasPrefix:now] ? [NSString stringWithFormat:NSLocalizedString(@"%@ · the session will end", nil), name] : name;
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"Forget this computer?", nil) message:text preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Cancel", nil) style:UIAlertActionStyleCancel handler:nil]];
+    __weak IPDViewController *weakSelf = self;
+    [a addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Forget", nil) style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+        IPDViewController *s = weakSelf;
+        if (!s) return;
+        [IPDSecure.shared forgetKey:key];
+        [s->_picker addEvent:[NSString stringWithFormat:NSLocalizedString(@"Pairing removed · %@", nil), name]];
+        // nothing to return to by itself any more, if it was the last one
+        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+        NSString *last = [ud stringForKey:kLastHostIdKey];
+        if (last.length ? [key hasPrefix:last] : [name isEqualToString:[ud stringForKey:kLastHostKey]]) {
+            for (NSString *k in @[kLastHostKey, kLastHostIdKey, kLastAddressKey]) [ud removeObjectForKey:k];
+            s->_picker.autoConnectName = nil;
+            [s->_client cancelAutomaticDials];
+        }
+        NSString *at = s->_picker.usb ? nil : s->_client.sessionHostId;
+        if (at.length && [key hasPrefix:at]) [s disconnect];
+        else [s updateAdvert];
+        [s->_picker reloadPage];
+    }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)choosingChanged {
+    if (_picker.resolving) { // the pick before it, still being dialed, is off
+        [_client cancelDials];
+        _userConnecting = NO;
+        _sleepAnew = NO;
+    } else if (_picker.choosing) {
+        [_client cancelAutomaticDials];
+    }
+    [self updateAdvert];
+}
+
 - (void)tryAutoReturn {
-    NSString *last = [NSUserDefaults.standardUserDefaults stringForKey:kLastHostKey];
+    [_picker checkChoosing]; // an address page left open: over after a while
+    NSString *last = [self returnName];
     if (_client.connected || _userDisconnected || _autoPending || !last || self.userPickPending) return;
     if (_lastAutoAttempt && -_lastAutoAttempt.timeIntervalSinceNow < 6) return; // one attempt at a time (setup takes seconds)
     if (_autoHoldUntil.timeIntervalSinceNow > 0) return; // the computer said it cannot show its screen yet
     _lastAutoAttempt = [NSDate date];
     _picker.autoConnectName = last;
-    [_picker autoConnectIfVisible];
+    if ([_picker autoConnectIfVisible]) return;
+    // not announced or not resolved here (another subnet): the address it was reached at
+    NSArray *at = [NSUserDefaults.standardUserDefaults arrayForKey:kLastAddressKey];
+    if (at.count == 2) [self returnTo:[at[0] description] port:(uint16_t)[at[1] intValue] name:last remembered:YES];
+}
+
+// What belongs to one session. Also on connecting: a switch may not report the end of the one before.
+- (void)resetSession {
+    _displayMode = -1; // the next computer says whether it can switch
+    _rate = 0; // and whether it has the bitrate cap
+    _rateSteps = nil;
+    _rateAsked = NO;
+    [_panel setRate:0 steps:nil autoBars:0];
+    [_picker setRate:0 steps:nil autoBars:0];
+    _audioModeKnown = NO;
+    _picker.audioMode = -1;
+    _picker.statsLine = nil;
+    _picker.displayMode = -1;
+    _lockHost = NO; // the next computer says whether it holds a lock
+    [self applyLock];
 }
 
 - (void)ipdClientConnectedTo:(NSString *)host usb:(BOOL)usb {
     // remember the computer whichever way we reached it: the cable's computer is the one to return to
-    [NSUserDefaults.standardUserDefaults setObject:host forKey:kLastHostKey];
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    uint16_t port = 0;
+    NSString *hostId = _client.sessionHostId, *ip = usb ? nil : [_client sessionAddress:&port];
+    // the address goes with the computer: renewed by a dial, kept if this computer came by itself or by cable
+    if (ip && port) [ud setObject:@[ip, @(port)] forKey:kLastAddressKey];
+    else if (!hostId || ![hostId isEqualToString:[ud stringForKey:kLastHostIdKey]]) [ud removeObjectForKey:kLastAddressKey];
+    [ud setObject:host forKey:kLastHostKey];
+    if (hostId) [ud setObject:hostId forKey:kLastHostIdKey];
+    else [ud removeObjectForKey:kLastHostIdKey];
+    [self resetSession];
+    _picker.hostAddress = ip;
+    _picker.hostPort = port;
+    _picker.usb = usb;
     _picker.connectedName = host;
+    [_picker addEvent:[NSString stringWithFormat:@"%@ · %@", host, usb ? @"USB" : @"Wi-Fi"]];
     _autoHoldUntil = nil;
     _userDisconnected = NO;
     _userConnecting = NO;
@@ -545,31 +684,35 @@ static const NSTimeInterval kBackgroundGrace = 30;
     });
 }
 
+// Automatic return to the last computer. remembered: by the address it had, so only if it is still that computer.
+- (void)returnTo:(NSString *)host port:(uint16_t)port name:(NSString *)name remembered:(BOOL)remembered {
+    // give the cable a moment to reconnect first
+    if (_autoPending) return;
+    if (_autoHoldUntil.timeIntervalSinceNow > 0) return; // that computer cannot show its screen yet (Bonjour finds it again and again)
+    _autoPending = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        self->_autoPending = NO;
+        if (self->_lastAutoConnect && -self->_lastAutoConnect.timeIntervalSinceNow < 5) return; // one at a time
+        if ([name isEqualToString:[self returnName]] && !self->_client.connected && !self->_userDisconnected && !self.userPickPending) {
+            self->_lastAutoConnect = [NSDate date];
+            [self->_client log:[NSString stringWithFormat:@"automatic return to %@", name]];
+            NSString *hostId = [NSUserDefaults.standardUserDefaults stringForKey:kLastHostIdKey];
+            if (!remembered) [self->_client connectToHost:host port:port byUser:NO];
+            else if (hostId) [self->_client returnToHost:host port:port expecting:hostId];
+        }
+    });
+}
+
 - (void)connectTo:(NSString *)host port:(uint16_t)port name:(NSString *)name byUser:(BOOL)byUser {
-    if (!byUser) {
-        // automatic return to the last computer: give the cable a moment to reconnect first
-        if (_autoPending) return;
-        if (_autoHoldUntil.timeIntervalSinceNow > 0) return; // that computer cannot show its screen yet (Bonjour finds it again and again)
-        _autoPending = YES;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            self->_autoPending = NO;
-            if (self->_lastAutoConnect && -self->_lastAutoConnect.timeIntervalSinceNow < 5) return; // one at a time
-            if (!self->_client.connected && !self->_userDisconnected && !self.userPickPending) {
-                self->_lastAutoConnect = [NSDate date];
-                [self->_client log:[NSString stringWithFormat:@"automatic return to %@", name]];
-                [self->_client connectToHost:host port:port byUser:NO];
-            }
-        });
-        return;
-    }
+    if (!byUser) { [self returnTo:host port:port name:name remembered:NO]; return; }
     _userDisconnected = NO;
     _userConnecting = YES;
     _userPickedAt = [NSDate date];
     _picker.autoConnectName = nil; // a pending automatic return must not overtake the pick
-    _sleepFrom = nil; // starts with the session
-    [self updateAdvert];
-    [NSUserDefaults.standardUserDefaults setObject:name forKey:kLastHostKey];
+    _sleepAnew = YES; // until then the running session keeps its own
+    [self updateAdvert]; // the last computer stays the one to return to until this one answers
     _picker.message = [NSString stringWithFormat:NSLocalizedString(@"Connecting to %@…", nil), name];
+    [_picker addEvent:_picker.message];
     [_client connectToHost:host port:port byUser:YES];
 }
 
@@ -579,6 +722,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     _sleepFrom = nil;
     [self updateAdvert];
     _picker.autoConnectName = nil;
+    [_client cancelAutomaticDials];
     [_client disconnect];
 }
 
@@ -590,8 +734,10 @@ static const NSTimeInterval kBackgroundGrace = 30;
 
 - (void)ipdClientConnectFailed:(NSString *)reason {
     _userConnecting = NO;
+    _sleepAnew = NO;
     [self updateAdvert];
     _picker.message = reason;
+    [_picker addEvent:reason];
     [self showPicker];
 }
 
@@ -688,7 +834,8 @@ static const NSTimeInterval kBackgroundGrace = 30;
     BOOL show = _audioModeKnown && mode != _audioMode; // not on connect, only when it changes
     _audioMode = mode;
     _audioModeKnown = YES;
-    if (show) [self showToast:[self audioModeName:mode]];
+    _picker.audioMode = mode;
+    if (show) [self showChoice:[self audioModeName:mode]];
 }
 
 - (NSString *)audioModeName:(uint8_t)mode {
@@ -747,22 +894,19 @@ static const NSTimeInterval kBackgroundGrace = 30;
         // ...but not after a long gap (the computer slept for the night): an old period would end the new
         // session at once
         if (_sleepFrom && _sessionEndedAt && -_sessionEndedAt.timeIntervalSinceNow > 120) _sleepFrom = nil;
-        if (!_sleepFrom) _sleepFrom = [NSDate date];
+        if (!_sleepFrom || _sleepAnew) _sleepFrom = [NSDate date];
+        _sleepAnew = NO;
         _sessionEndedAt = nil;
         _restartUntil = nil;
         [self armSleepTimer];
         return;
     }
-    if (_picker.connected) _sessionEndedAt = [NSDate date];
+    if (_picker.connected) {
+        _sessionEndedAt = [NSDate date];
+        [_picker addEvent:NSLocalizedString(@"Session ended", nil)];
+    }
     _picker.connected = NO;
-    _displayMode = -1; // the next computer says whether it can switch
-    _rate = 0; // and whether it has the bitrate cap
-    _rateSteps = nil;
-    _rateAsked = NO;
-    [_panel setRate:0 steps:nil automatic:NO];
-    _picker.displayMode = -1;
-    _lockHost = NO; // the next computer says whether it holds a lock
-    [self applyLock];
+    [self resetSession];
     [_panel hide];
     _picker.connectedName = nil;
     [self armSleepTimer]; // no session: off, and the countdown alert goes away
@@ -791,6 +935,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
 - (void)ipdClientStats:(NSString *)stats {
     _statsText = stats.length ? stats : nil;
     [self showStats];
+    _picker.statsLine = _statsText;
 }
 
 // The stream size is fixed for a session: a change starts it over with the same computer (the virtual
@@ -801,7 +946,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     if (_client.connected) {
         // the session and its sound go on, the host changes the stream's size (an older host: a new session,
         // and the picture is kept meanwhile)
-        [self showToast:mode == IPDStreamLowLatency ? NSLocalizedString(@"Mode: low latency", nil)
+        [self showChoice:mode == IPDStreamLowLatency ? NSLocalizedString(@"Mode: low latency", nil)
                       : mode == IPDStreamBalanced   ? NSLocalizedString(@"Mode: balance", nil)
                                                     : NSLocalizedString(@"Mode: full sharpness", nil)];
         _restartUntil = [NSDate dateWithTimeIntervalSinceNow:5];
@@ -814,6 +959,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
 - (void)setSleepMinutes:(int)minutes {
     _sleepMinutes = minutes;
     [NSUserDefaults.standardUserDefaults setInteger:minutes forKey:kSleepMinutesKey];
+    [_picker addEvent:minutes > 0 ? [NSString stringWithFormat:NSLocalizedString(@"Timer: %d min", nil), minutes] : NSLocalizedString(@"Timer: off", nil)];
     _sleepFrom = _client.connected ? [NSDate date] : nil; // without a session the period starts with the next one
     [self armSleepTimer];
 }
@@ -897,6 +1043,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
 
 - (void)setStatsShown:(BOOL)shown {
     _statsHidden = !shown;
+    [_picker addEvent:shown ? NSLocalizedString(@"Indicators on", nil) : NSLocalizedString(@"Indicators off", nil)];
     _panel.statsShown = shown;
     _picker.statsShown = shown;
     [NSUserDefaults.standardUserDefaults setBool:_statsHidden forKey:kStatsHiddenKey];
@@ -926,9 +1073,24 @@ static const NSTimeInterval kBackgroundGrace = 30;
     return [NSAttributedString attributedStringWithAttachment:att];
 }
 
+- (void)setOverlayItems:(IPDOverlayItems)items {
+    _overlayItems = items;
+    [NSUserDefaults.standardUserDefaults setInteger:(NSInteger)items forKey:kOverlayItemsKey];
+    [self showStats];
+}
+
+// Both corners in one line, for the menu's page about them.
+- (NSAttributedString *)overlayPreview {
+    NSMutableAttributedString *s = [[NSMutableAttributedString alloc] initWithAttributedString:_stats.attributedText ?: [NSAttributedString new]];
+    if (s.length && _corner.attributedText.length) [s appendAttributedString:[[NSAttributedString alloc] initWithString:@"   " attributes:[self overlayAttributes]]];
+    if (_corner.attributedText.length) [s appendAttributedString:_corner.attributedText];
+    return s.length ? s : [[NSAttributedString alloc] initWithString:NSLocalizedString(@"All indicators are hidden", nil) attributes:[self overlayAttributes]];
+}
+
 - (void)showStats {
     NSDictionary *a = [self overlayAttributes];
-    _stats.attributedText = _statsText ? [[NSAttributedString alloc] initWithString:_statsText attributes:a] : nil;
+    NSString *line = _statsText ? [IPDHostPicker overlayLine:_statsText items:_overlayItems] : nil;
+    _stats.attributedText = line ? [[NSAttributedString alloc] initWithString:line attributes:a] : nil;
     [self showCorner];
 }
 
@@ -964,7 +1126,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
     // until the alert, then the alert's own countdown
     int left = 0;
     IPDSleepPhase phase = _sleepFrom ? ipd_sleep_phase(_sleepMinutes, _sleepFrom.timeIntervalSinceReferenceDate, NSDate.timeIntervalSinceReferenceDate, &left) : IPD_SLEEP_OFF;
-    if (phase == IPD_SLEEP_WAITING || phase == IPD_SLEEP_WARNING) {
+    if ((_overlayItems & IPDOverlayTimer) && (phase == IPD_SLEEP_WAITING || phase == IPD_SLEEP_WARNING)) {
         char t[16];
         ipd_sleep_format(left, t, sizeof t);
         [s appendAttributedString:[self overlayIcon:^(CGContextRef c, CGFloat w, CGFloat h) { ipd_icon_timer(c, w, color); } w:12 h:12]];
@@ -973,7 +1135,8 @@ static const NSTimeInterval kBackgroundGrace = 30;
     UIDevice *d = UIDevice.currentDevice;
     BOOL charging = [self charges];
     double level = d.batteryState == UIDeviceBatteryStateUnknown ? -1 : d.batteryLevel;
-    [s appendAttributedString:[self overlayIcon:^(CGContextRef c, CGFloat w, CGFloat h) { ipd_icon_battery(c, w, h, color, level, charging); } w:22 h:11]];
+    if (_overlayItems & IPDOverlayBattery)
+        [s appendAttributedString:[self overlayIcon:^(CGContextRef c, CGFloat w, CGFloat h) { ipd_icon_battery(c, w, h, color, level, charging); } w:22 h:11]];
     _corner.attributedText = s;
     [self.view setNeedsLayout];
 }

@@ -7,8 +7,9 @@
 
 typedef enum { IPD_SLEEP_OFF, IPD_SLEEP_WAITING, IPD_SLEEP_WARNING, IPD_SLEEP_EXPIRED } IPDSleepPhase;
 
-// The next choice in the menu, in minutes: off (0) → 15 → 30 → 60 → 120 → off.
-int ipd_sleep_next_choice(int minutes);
+// The menu's choices in minutes: off (0), 15, 30, 60, 120.
+#define IPD_SLEEP_CHOICES 5
+extern const int ipd_sleep_choices[IPD_SLEEP_CHOICES];
 
 // Where the timer stands `now` (seconds) for a period started at `from`. secondsLeft: until the warning
 // while waiting (at least 1), until the end while warning (rounded up, 60..1), 0 otherwise.

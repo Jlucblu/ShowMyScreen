@@ -26,7 +26,8 @@ On the other machines:
   at a session's end, float audio → 16-bit, Bonjour through mdns-sd, Windows socket error codes. Not
   built on Windows yet.
 - **Linux after the 2026-12-20 common-code changes**: the live session is done but for a drop mid-drag and a
-  dead cable handing over to Wi-Fi. Level with the macOS host: the log and
+  dead cable handing over to Wi-Fi. Level with the macOS host: mirroring without the bars in the
+  picture (Stream::mirror_shape and set_view, see macos.rs); the log and
   opening at login in the menu, pairing confirmed in a window (now in the terminal);
   recovery frames instead of keyframes (the next item, 3). Then the review's
   findings in the Linux adapter: appsrc `leaky-type=upstream` drops the new frame; fps not capped by the
@@ -59,6 +60,12 @@ On the other machines:
 
 ## Later
 
+- **Portrait mode:** the iPad held upright shows an upright second display (768×1024 points, a 1248×1664 stream).
+  First whether the iPad 4's decoder takes that shape at 60 fps (decode-bench on an upright sample): the same
+  number of pixels, not tried. Then the client: the app turning, the panel, the keyboard, touches and gestures.
+  The protocol: a turn during a session, today the screen's size comes only in HELLO. The host: a display of the
+  other shape without ending the session, mind the pause between removing and making one (the WindowServer crash).
+  Mirroring upright: the same picture, smaller. Linux as well.
 - **Client:** iOS 11+ too: a universal build (armv7, armv7s, arm64), a simulator build, iPhone support and an
   adaptive UI (safe areas).
 - **Linux:** a dependency check at start-up (GNOME/Wayland, Mutter APIs, PipeWire, GStreamer elements,

@@ -3,6 +3,8 @@
 // (client/tests/test_panel.c).
 #pragma once
 
+#include <stdbool.h>
+
 #define IPD_PANEL_THICK 64   // pt across the panel
 #define IPD_PANEL_BUTTON 55  // pt per button along it (plus 8 pt at each end)
 #define IPD_PANEL_MARGIN 12  // pt from the screen's edges
@@ -18,6 +20,10 @@ int ipd_rate_next(int now, const int *steps, int n);
 // What a tap on the button asks for: the steps in turn, then automatic, then the lowest again. automatic: 1 on,
 // 0 off, -1 the host has no such mode.
 int ipd_rate_tap(int now, int automatic, const int *steps, int n);
+// What a new session asks the host for, 0: nothing, its own cap stays. shared: the user chose automatic, on
+// whichever link; it goes for both. Otherwise (or if the host has no such mode, automatic -1) the step chosen for
+// this link, 0: none.
+int ipd_rate_want(bool shared, int automatic, int own, int now, const int *steps, int n);
 
 // The side whose edge is closest to x, y on a w × h screen (a tie: top, right, bottom, left in that order).
 int ipd_panel_nearest_side(float x, float y, float w, float h);

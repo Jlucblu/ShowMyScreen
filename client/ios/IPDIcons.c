@@ -12,24 +12,32 @@ static void roundRect(CGContextRef c, CGRect r, CGFloat radius) {
     CGPathRelease(p);
 }
 
-static void statsBars(CGContextRef c, CGFloat s, CGColorRef color, const CGFloat heights[3]) {
-    CGContextSetFillColorWithColor(c, color);
-    const CGFloat bw = 0.2 * s, bottom = 0.88 * s;
-    for (int i = 0; i < 3; i++) {
-        CGFloat x = (0.1 + 0.3 * i) * s, hh = heights[i] * s;
-        roundRect(c, CGRectMake(x, bottom - hh, bw, hh), 0.04 * s);
+// Three outlined bars with round ends; fill: how much of the colour goes inside them.
+static void statsBars(CGContextRef c, CGFloat s, CGColorRef color, const CGFloat heights[3], CGFloat fill) {
+    const CGFloat bw = 0.22 * s, lw = 0.06 * s, bottom = 0.9 * s;
+    CGRect bars[3];
+    for (int i = 0; i < 3; i++) bars[i] = CGRectMake((0.09 + 0.3 * i) * s, bottom - heights[i] * s, bw, heights[i] * s);
+    if (fill > 0) {
+        CGColorRef inside = CGColorCreateCopyWithAlpha(color, CGColorGetAlpha(color) * fill);
+        CGContextSetFillColorWithColor(c, inside);
+        for (int i = 0; i < 3; i++) roundRect(c, CGRectInset(bars[i], lw, lw), bw); // round ends: clamped to half the width
+        CGContextFillPath(c);
+        CGColorRelease(inside);
     }
-    CGContextFillPath(c);
+    CGContextSetStrokeColorWithColor(c, color);
+    CGContextSetLineWidth(c, lw);
+    for (int i = 0; i < 3; i++) roundRect(c, CGRectInset(bars[i], lw / 2, lw / 2), bw);
+    CGContextStrokePath(c);
 }
 
 void ipd_icon_stats(CGContextRef c, CGFloat s, CGColorRef color) {
     static const CGFloat rising[3] = {0.36, 0.58, 0.8};
-    statsBars(c, s, color, rising);
+    statsBars(c, s, color, rising, 0);
 }
 
 void ipd_icon_stats_on(CGContextRef c, CGFloat s, CGColorRef color) {
     static const CGFloat peak[3] = {0.36, 0.8, 0.58}; // the middle and right bars swapped
-    statsBars(c, s, color, peak);
+    statsBars(c, s, color, peak, 0.35);
 }
 
 void ipd_icon_keyboard(CGContextRef c, CGFloat s, CGColorRef color) {
@@ -68,8 +76,16 @@ static void draw_text(CGContextRef c, CFStringRef text, CGFloat size, CGFloat cx
     CFRelease(font);
 }
 
-void ipd_icon_rate(CGContextRef c, CGFloat s, CGColorRef color, int mbit, const int *steps, int n, bool automatic) {
+int ipd_auto_bars(int mbit, const int *steps, int n, int bars) {
+    int lo = steps[0], hi = steps[n - 1];
+    if (mbit >= hi) return bars;
+    if (mbit <= lo) return 1;
+    return 1 + ((mbit - lo) * (bars - 1) + (hi - lo) / 2) / (hi - lo);
+}
+
+void ipd_icon_rate(CGContextRef c, CGFloat s, CGColorRef color, int mbit, const int *steps, int n, int autoBars) {
     CGContextSetFillColorWithColor(c, color);
+    const bool automatic = autoBars > 0;
     if (automatic) {
         draw_text(c, CFSTR("auto"), 0.4 * s, 0.5 * s, 0.56 * s);
     } else {
@@ -78,15 +94,20 @@ void ipd_icon_rate(CGContextRef c, CGFloat s, CGColorRef color, int mbit, const 
         CFRelease(num);
     }
     CGColorRef faint = CGColorCreateCopyWithAlpha(color, CGColorGetAlpha(color) * 0.35);
-    const CGFloat w = 0.24 * s, gap = 0.06 * s, h = 0.09 * s, y = 0.76 * s, x0 = 0.5 * s - (n * w + (n - 1) * gap) / 2;
-    for (int i = 0; i < n; i++) {
-        CGContextSetFillColorWithColor(c, steps[i] <= mbit ? color : faint);
-        CGContextFillRect(c, CGRectMake(x0 + i * (w + gap), y, w, h));
+    int bars = automatic ? autoBars : n, lit = 0;
+    if (automatic) lit = ipd_auto_bars(mbit, steps, n, bars);
+    else while (lit < n && steps[lit] <= mbit) lit++;
+    const CGFloat gap = (automatic ? 0.05 : 0.06) * s, w = automatic ? (0.86 * s - (bars - 1) * gap) / bars : 0.24 * s;
+    const CGFloat h = 0.09 * s, y = 0.76 * s, x0 = 0.5 * s - (bars * w + (bars - 1) * gap) / 2;
+    for (int i = 0; i < bars; i++) {
+        CGContextSetFillColorWithColor(c, i < lit ? color : faint);
+        roundRect(c, CGRectMake(x0 + i * (w + gap), y, w, h), h); // round ends
+        CGContextFillPath(c);
     }
     CGColorRelease(faint);
 }
 
-void ipd_icon_speed(CGContextRef c, CGFloat s, CGColorRef color, int position) {
+void ipd_icon_speed(CGContextRef c, CGFloat s, CGColorRef color, double position) {
     CGFloat cx = 0.5 * s, cy = 0.64 * s, r = 0.4 * s, lw = 0.07 * s;
     CGContextSetStrokeColorWithColor(c, color);
     CGContextSetFillColorWithColor(c, color);
@@ -104,12 +125,11 @@ void ipd_icon_speed(CGContextRef c, CGFloat s, CGColorRef color, int position) {
     CGContextSetLineWidth(c, lw * 0.7);
     CGContextStrokePath(c);
     // the needle, on the tick of the position (out of range: clamped)
-    int p = position < 0 ? 0 : position > 2 ? 2 : position;
+    double p = position < 0 ? 0 : position > 2 ? 2 : position;
     double a = M_PI + 0.35 + p * (M_PI - 0.7) / 2;
     // its trail, a comet's tail: full by the needle, narrowing towards the rim and fading to nothing at its
     // end. The further right, the longer: short at the first tick, long at the second, longest at the third.
-    static const double trail[3] = {0.4, 1.35, 2.3};
-    double len = trail[p], ro = r * 0.9;
+    double len = 0.4 + 0.95 * p, ro = r * 0.9;
     const int steps = 24;
     CGContextSaveGState(c);
     // the shape: the rim from the needle back to the end, then an inner edge that rises from the rim at
@@ -262,5 +282,46 @@ void ipd_icon_power(CGContextRef c, CGFloat s, CGColorRef color) {
     CGContextStrokePath(c);
     // y-down: growing angles go clockwise, through the bottom — from the right of the gap to its left
     CGContextAddArc(c, 16 * k, 17 * k, 12 * k, -0.994, 4.136, 0);
+    CGContextStrokePath(c);
+}
+
+// the sketch's 24-unit grid, lines 1.8 units wide with round ends; returns the unit
+static CGFloat menuPen(CGContextRef c, CGFloat s, CGColorRef color) {
+    const CGFloat k = s / 24;
+    CGContextSetStrokeColorWithColor(c, color);
+    CGContextSetLineWidth(c, 1.8 * k);
+    CGContextSetLineCap(c, kCGLineCapRound);
+    CGContextSetLineJoin(c, kCGLineJoinRound);
+    return k;
+}
+
+void ipd_icon_sound(CGContextRef c, CGFloat s, CGColorRef color) {
+    const CGFloat k = menuPen(c, s, color);
+    const CGPoint cone[] = {{3 * k, 14 * k}, {7 * k, 14 * k}, {12 * k, 18 * k}, {12 * k, 6 * k}, {7 * k, 10 * k}, {3 * k, 10 * k}};
+    CGContextAddLines(c, cone, 6);
+    CGContextClosePath(c);
+    CGContextMoveToPoint(c, 16 * k, 9 * k);
+    CGContextAddQuadCurveToPoint(c, 19 * k, 12 * k, 16 * k, 15 * k);
+    CGContextMoveToPoint(c, 19 * k, 6 * k);
+    CGContextAddQuadCurveToPoint(c, 25 * k, 12 * k, 19 * k, 18 * k);
+    CGContextStrokePath(c);
+}
+
+void ipd_icon_display(CGContextRef c, CGFloat s, CGColorRef color) {
+    const CGFloat k = menuPen(c, s, color);
+    CGContextAddRect(c, CGRectMake(3 * k, 4 * k, 18 * k, 13 * k));
+    CGContextMoveToPoint(c, 8 * k, 21 * k);
+    CGContextAddLineToPoint(c, 16 * k, 21 * k);
+    CGContextMoveToPoint(c, 12 * k, 17 * k);
+    CGContextAddLineToPoint(c, 12 * k, 21 * k);
+    CGContextStrokePath(c);
+}
+
+void ipd_icon_clock(CGContextRef c, CGFloat s, CGColorRef color) {
+    const CGFloat k = menuPen(c, s, color);
+    CGContextAddEllipseInRect(c, CGRectMake(3 * k, 3 * k, 18 * k, 18 * k));
+    CGContextMoveToPoint(c, 12 * k, 7 * k);
+    CGContextAddLineToPoint(c, 12 * k, 13 * k);
+    CGContextAddLineToPoint(c, 16 * k, 15 * k);
     CGContextStrokePath(c);
 }

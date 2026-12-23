@@ -51,6 +51,15 @@ static void t_rate_steps(void) {
     CHECK(ipd_rate_tap(8, 0, wifi, 3) == 14 && ipd_rate_tap(20, 0, wifi, 3) == IPD_RATE_AUTO);
     CHECK(ipd_rate_tap(11, 1, wifi, 3) == 8 && ipd_rate_tap(40, 1, cable, 3) == 8);
     CHECK(ipd_rate_tap(20, -1, wifi, 3) == 8); // a host without the mode
+    // automatic is for both links, whatever step each had
+    CHECK(ipd_rate_want(true, 0, 14, 8, wifi, 3) == IPD_RATE_AUTO && ipd_rate_want(true, 0, 20, 20, cable, 3) == IPD_RATE_AUTO);
+    CHECK(ipd_rate_want(true, 1, 14, 8, wifi, 3) == 0); // already on
+    CHECK(ipd_rate_want(true, -1, 14, 8, wifi, 3) == 14); // a host without the mode: the link's own step
+    // off: each link has its own step
+    CHECK(ipd_rate_want(false, 0, 14, 8, wifi, 3) == 14 && ipd_rate_want(false, 0, 8, 20, cable, 3) == 8);
+    CHECK(ipd_rate_want(false, 0, 8, 8, wifi, 3) == 0);  // the host's own is the same
+    CHECK(ipd_rate_want(false, 0, 0, 8, wifi, 3) == 0);  // nothing chosen
+    CHECK(ipd_rate_want(false, 0, 40, 8, wifi, 3) == 0); // no such step here
 }
 
 int main(void) {

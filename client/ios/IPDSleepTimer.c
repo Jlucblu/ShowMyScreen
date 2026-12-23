@@ -2,13 +2,7 @@
 #include <math.h>
 #include <stdio.h>
 
-int ipd_sleep_next_choice(int minutes) {
-    static const int choices[] = {0, 15, 30, 60, 120};
-    const int n = sizeof choices / sizeof choices[0];
-    for (int i = 0; i < n; i++)
-        if (choices[i] == minutes) return choices[(i + 1) % n];
-    return 0;
-}
+const int ipd_sleep_choices[IPD_SLEEP_CHOICES] = {0, 15, 30, 60, 120};
 
 IPDSleepPhase ipd_sleep_phase(int minutes, double from, double now, int *secondsLeft) {
     *secondsLeft = 0;

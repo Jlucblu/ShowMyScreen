@@ -5,7 +5,7 @@
 
 int main(int argc, char **argv) {
     const char *out = argc > 1 ? argv[1] : "icons.png";
-    const int W = 1300, H = 200, S = 4; // drawn at 4x: 28 pt icons are 112 px
+    const int W = 1300, H = 320, S = 4; // drawn at 4x: 28 pt icons are 112 px
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef c = CGBitmapContextCreate(NULL, W * S, H * S, 8, 0, cs, kCGImageAlphaPremultipliedLast);
     CGContextSetRGBFillColor(c, 0.12, 0.12, 0.12, 1); // the picker's background
@@ -43,16 +43,20 @@ int main(int argc, char **argv) {
     AT(560, 80, ipd_icon_speed(c, 100, white, 1));
     // the bitrate cap: over the cable 8, 20, 40; over Wi-Fi 14 of 8, 14, 20
     const int cable[] = {8, 20, 40}, wifi[] = {8, 14, 20};
-    AT(700, 80, ipd_icon_rate(c, 100, white, 8, cable, 3, false));
-    AT(820, 80, ipd_icon_rate(c, 100, white, 20, cable, 3, false));
-    AT(940, 80, ipd_icon_rate(c, 100, white, 40, cable, 3, false));
-    AT(1060, 80, ipd_icon_rate(c, 100, white, 14, wifi, 3, false));
-    AT(860, 20, ipd_icon_rate(c, 31, white, 8, cable, 3, false));
-    AT(904, 20, ipd_icon_rate(c, 31, white, 20, cable, 3, false));
-    AT(948, 20, ipd_icon_rate(c, 31, white, 40, cable, 3, false));
-    AT(992, 20, ipd_icon_rate(c, 31, white, 14, wifi, 3, false));
-    AT(1080, 20, ipd_icon_rate(c, 31, white, 11, wifi, 3, true));
-    AT(1180, 80, ipd_icon_rate(c, 100, white, 11, wifi, 3, true));
+    AT(20, 200, ipd_icon_stats_on(c, 100, CGColorCreateGenericRGB(0x62 / 255.0, 0xb8 / 255.0, 1, 1)));
+    AT(140, 200, ipd_icon_stats(c, 100, white));
+    AT(700, 80, ipd_icon_rate(c, 100, white, 8, cable, 3, 0));
+    AT(820, 80, ipd_icon_rate(c, 100, white, 20, cable, 3, 0));
+    AT(940, 80, ipd_icon_rate(c, 100, white, 40, cable, 3, 0));
+    AT(1060, 80, ipd_icon_rate(c, 100, white, 14, wifi, 3, 0));
+    AT(860, 20, ipd_icon_rate(c, 31, white, 8, cable, 3, 0));
+    AT(904, 20, ipd_icon_rate(c, 31, white, 20, cable, 3, 0));
+    AT(948, 20, ipd_icon_rate(c, 31, white, 40, cable, 3, 0));
+    AT(992, 20, ipd_icon_rate(c, 31, white, 14, wifi, 3, 0));
+    AT(1080, 20, ipd_icon_rate(c, 31, white, 11, wifi, 3, IPD_AUTO_BARS_WIFI));
+    AT(1180, 80, ipd_icon_rate(c, 100, white, 11, wifi, 3, IPD_AUTO_BARS_WIFI));
+    AT(1120, 20, ipd_icon_rate(c, 31, white, 40, cable, 3, IPD_AUTO_BARS_CABLE));
+    AT(1300, 80, ipd_icon_rate(c, 100, white, 40, cable, 3, IPD_AUTO_BARS_CABLE));
     AT(1036, 20, ipd_icon_speed(c, 31, white, 0));
     CGImageRef img = CGBitmapContextCreateImage(c);
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)out, (CFIndex)strlen(out), false);

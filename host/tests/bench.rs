@@ -353,10 +353,12 @@ fn mirroring_is_kept_across_a_restart_of_the_host() {
     let v = b.verdict(b.probe(b.port, &["--seconds", "5", "--display-mode", "1"]));
     v.good(60);
     assert!(v.all.contains("DISPLAY_MODE mirroring"), "{}", v.all);
+    assert!(v.all.contains("stream: 1664x1040, the shape of the screen shown"), "changed in the session: {}", v.all);
     b.restart("mirror");
     let v = b.verdict(b.probe(b.port, &["--seconds", "5"]));
     v.good(60);
     assert!(v.all.contains("DISPLAY_MODE mirroring") && !v.all.contains("DISPLAY_MODE second"), "{}", v.all);
+    assert!(v.all.contains("stream: 1664x1040 @"), "the shape of the screen from the start: {}", v.all);
     b.verdict(b.probe(b.port, &["--seconds", "3", "--display-mode", "0"]));
     b.restart("mirror");
     let v = b.verdict(b.probe(b.port, &["--seconds", "5"]));

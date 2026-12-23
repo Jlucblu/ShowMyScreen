@@ -36,4 +36,7 @@ size_t ipd_seal_datagram(const uint8_t key[32], uint64_t seq, const uint8_t *bod
 - (void)trustKey:(const uint8_t[32])pk name:(NSString *)name;
 // Whether any trusted key starts with these hex digits (the id computers announce over Bonjour).
 - (BOOL)isTrustedKeyPrefix:(NSString *)hexPrefix;
+// The trusted computers: hex key → name; and one of them forgotten (it has to pair again).
+- (NSDictionary<NSString *, NSString *> *)trustedHosts;
+- (void)forgetKey:(NSString *)hexKey;
 @end
