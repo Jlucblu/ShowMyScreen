@@ -73,6 +73,7 @@ typedef NS_ENUM(NSInteger, IPDMenuPage) {
 // A computer is being picked (an address typed in, a pick being resolved): no automatic return meanwhile.
 @property (nonatomic, readonly) BOOL choosing;
 @property (nonatomic, readonly) BOOL resolving; // a computer is picked, its address being looked up
+- (void)dropPick;                               // the user disconnected: that pick, and what is said about it, is off
 @property (nonatomic, copy) void (^onChoosing)(void); // it changed
 - (void)checkChoosing;                          // it also ends with time: tells if it has
 

@@ -299,6 +299,19 @@ fn a_cable_session_runs_in_the_clear() {
     assert!(v.all.contains("link: plain (USB)") && v.all.contains("capture started"), "{}", v.all);
 }
 
+/// iOS sometimes loses a connection right after the cable goes in: nothing comes, and the next one works.
+#[test]
+fn a_silent_cable_connection_is_given_up_within_a_second() {
+    let b = Bench::start("silent");
+    let mut lost = TcpStream::connect(("127.0.0.1", b.cable)).unwrap();
+    lost.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let t = Instant::now();
+    assert_eq!(lost.read(&mut [0u8; 1]).unwrap(), 0, "the host closes it");
+    assert!((Duration::from_millis(800)..Duration::from_secs(3)).contains(&t.elapsed()), "after {:?}", t.elapsed());
+    b.wait_for("said nothing on the new connection");
+    b.verdict(b.probe(b.cable, &["--usb", "--seconds", "3"])).good(30);
+}
+
 #[test]
 fn the_cable_takes_over_from_wifi_and_wifi_does_not_from_the_cable() {
     let b = Bench::start("takeover");

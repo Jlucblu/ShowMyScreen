@@ -258,6 +258,11 @@ impl Rx {
     }
 }
 
+/// The code as the log gets it: only where no window shows it, a log being kept and passed on.
+fn for_log(code: &str) -> &str {
+    if crate::platform::gui() && crate::platform::CODE_ON_SCREEN { "on this screen" } else { code }
+}
+
 /// Shows the pairing code when the iPad's answer takes longer than an iPad that knows this computer needs;
 /// dropped (the answer is here), it takes the code off the screen.
 struct CodeOnScreen {
@@ -273,13 +278,13 @@ impl CodeOnScreen {
             if wait.recv_timeout(Duration::from_secs(1)) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 return;
             }
-            eprintln!("'{peer}' waits for the code: {code}");
+            eprintln!("'{peer}' waits for the code: {}", for_log(&code));
             if !crate::platform::gui() {
                 return;
             }
-            crate::platform::show_pairing_code(&peer, &code);
+            let window = crate::platform::show_pairing_code(&peer, &code);
             let _ = wait.recv();
-            crate::platform::hide_pairing_code();
+            crate::platform::hide_pairing_code(window);
         });
         CodeOnScreen { answered: Some(answered), shower: Some(shower) }
     }
@@ -457,12 +462,13 @@ impl Security {
             eprintln!("another pairing request is waiting for an answer");
             return false;
         };
-        eprintln!("pairing request from '{peer}' — code {:03} {:03}; type it in on the iPad", code / 1000, code % 1000);
+        let code = format!("{:03} {:03}", code / 1000, code % 1000);
+        eprintln!("pairing request from '{peer}' — code {}; type it in on the iPad", for_log(&code));
         if self.auto_pair {
             return true;
         }
         if crate::platform::gui() {
-            let ok = crate::platform::ask_pairing(peer, &format!("{:03} {:03}", code / 1000, code % 1000));
+            let ok = crate::platform::ask_pairing(peer, &code);
             eprintln!("pairing with '{peer}' {}", if ok { "accepted" } else { "declined" });
             return ok;
         }

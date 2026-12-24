@@ -52,15 +52,6 @@ pub fn run_app() -> ! {
     run_main_loop()
 }
 
-/// Pairing is confirmed in the terminal (secure.rs) when there is no GUI.
-pub fn ask_pairing(_peer: &str, _code: &str) -> bool {
-    false
-}
-
-/// The code for an iPad that waits for it, on the screen until hide_pairing_code (GUI only; it is in the log too).
-pub fn show_pairing_code(_peer: &str, _code: &str) {}
-pub fn hide_pairing_code() {}
-
 // ---------- power: blanked screens, waking them, the lid ----------
 // GNOME blanks the screens (DisplayConfig PowerSaveMode != 0, the screen shield active) before it
 // locks, and logind announces a suspend; the lid state comes from logind too. Polled every 0.5 s on

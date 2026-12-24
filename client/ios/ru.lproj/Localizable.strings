@@ -4,7 +4,7 @@
 "Sound: iPad" = "Звук: iPad";
 "New computer" = "Новый компьютер";
 "Type in the code “%@” shows.\n\nNo code there? Update ShowMyScreen on the computer." = "Введите код, который показывает «%@».\n\nКода там нет? Обновите ShowMyScreen на компьютере.";
-"Incorrect code. Check it and try again." = "Неверный код. Проверьте его и введите ещё раз.";
+"Incorrect code. Attempts left: %d." = "Неверный код. Осталось попыток: %d.";
 "Cancel" = "Отмена";
 "Connect a cable for the lowest latency." = "Подключите кабель — так задержка минимальна.";
 "Disconnect" = "Отключиться";

@@ -18,15 +18,16 @@ typedef NS_ENUM(uint8_t, IPDMouseButton) { IPDMouseLeft = 0, IPDMouseRight = 1, 
 - (void)ipdClientAudioMode:(uint8_t)mode;
 // A computer the device has not paired with wants to connect over the network. Show the code and
 // call reply once; without this method such connections are refused.
-- (void)ipdClientPairingRequestFrom:(NSString *)host code:(NSString *)code reply:(void (^)(BOOL accept))reply;
+// These three return the question shown, which ipdClientPromptFinished: names later: several may be open at once.
+- (id)ipdClientPairingRequestFrom:(NSString *)host code:(NSString *)code reply:(void (^)(BOOL accept))reply;
 // Another computer was connected by cable while a session runs: switch to it or keep charging only.
 // No answer within 30 s keeps the current session; without this method the cable is ignored.
-- (void)ipdClientSwitchRequestFrom:(NSString *)host reply:(void (^)(BOOL switchNow))reply;
+- (id)ipdClientSwitchRequestFrom:(NSString *)host reply:(void (^)(BOOL switchNow))reply;
 // Another computer knocked over Wi-Fi while a session runs: switch to it or stay.
 // No answer within 30 s stays; without this method such knocks are refused.
-- (void)ipdClientKnockFrom:(NSString *)host reply:(void (^)(BOOL switchNow))reply;
-// A pairing or switch prompt is over (answered, timed out or the connection dropped): dismiss it.
-- (void)ipdClientPromptFinished;
+- (id)ipdClientKnockFrom:(NSString *)host reply:(void (^)(BOOL switchNow))reply;
+// This question is over (answered or timed out): dismiss it, and no other.
+- (void)ipdClientPromptFinished:(id)question;
 // The computer's screens went to sleep (YES) or woke (NO); sent at the start of every session.
 - (void)ipdClientHostAsleep:(BOOL)asleep;
 // What the iPad shows: 0 the computer's second display, 1 the computer's own screen (mirroring). Only from
@@ -78,12 +79,9 @@ typedef NS_ENUM(uint8_t, IPDStreamMode) { IPDStreamQuality = 0, IPDStreamBalance
 // Connect to a computer over Wi-Fi. byUser: picked in the menu — ends the current session once
 // paired; otherwise (automatic return to the last computer) it never replaces a running session.
 - (void)connectToHost:(NSString *)host port:(uint16_t)port byUser:(BOOL)byUser;
-// End the current session. Over the cable the computer's immediate redial is refused (BUSY), so the
+// End the current session, and drop every dial under way. Over the cable the computer's immediate redial is refused (BUSY), so the
 // session stays ended until the cable is plugged in again or the iPad picks that computer over Wi-Fi.
 - (void)disconnect;
-// Starts the session with the same computer over again (a new HELLO, e.g. after streamMode changed):
-// over Wi-Fi it dials the computer again, over USB the computer dials back by itself.
-- (void)restartSession;
 // A new stream mode: in the running session the host changes the stream's size in place (the session and its
 // sound go on); a host that cannot, or does not answer within 1.5 s, gets a new session. Without a session
 // the next HELLO carries it.

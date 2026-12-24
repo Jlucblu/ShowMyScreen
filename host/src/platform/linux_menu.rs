@@ -1,7 +1,7 @@
 //! The host's menu in the desktop's top bar: a StatusNotifierItem with a com.canonical.dbusmenu menu, which
 //! Ubuntu, KDE, Xfce and others show without anything of ours installed (plain GNOME needs the AppIndicator
 //! extension; without a tray the host just runs without the menu). The same items as in the macOS menu.
-use super::{Found, Status};
+use super::{linux_app, Found, Status};
 use crate::protocol::AudioMode;
 use crate::session::{AUDIO_SWITCH, DISPLAY_SWITCH, INPUT_LOCK};
 use anyhow::Result;
@@ -28,6 +28,8 @@ enum Act {
     Mirror,
     MirrorScreen(String),
     BlockInput,
+    OpenLog,
+    Login,
     Quit,
 }
 
@@ -103,6 +105,10 @@ struct View {
     screens: Vec<Screen>,
     /// InputLock::flags
     lock: u8,
+    /// the log goes to a file
+    log: bool,
+    /// started at login
+    login: bool,
 }
 
 /// Status, kept.
@@ -165,7 +171,7 @@ fn build(v: &View, ru: bool) -> Vec<Item> {
     if v.lock == 1 {
         block += &t(" (locked on the iPad)", " (заблокирован на iPad)");
     }
-    vec![
+    let mut items = vec![
         Item::new("status", status_text(&v.status, ru)).enabled(false),
         line(1),
         show_on,
@@ -180,8 +186,14 @@ fn build(v: &View, ru: bool) -> Vec<Item> {
         line(4),
         Item::new("block", block).act(Act::BlockInput).mark(Mark::Check(v.lock != 0)),
         line(5),
-        Item::new("quit", t("Quit ShowMyScreen", "Завершить ShowMyScreen")).act(Act::Quit),
-    ]
+    ];
+    if v.log {
+        items.push(Item::new("log", t("Open Log", "Открыть журнал")).act(Act::OpenLog));
+    }
+    items.push(Item::new("login", t("Open at Login", "Открывать при входе")).act(Act::Login).mark(Mark::Check(v.login)));
+    items.push(line(6));
+    items.push(Item::new("quit", t("Quit ShowMyScreen", "Завершить ShowMyScreen")).act(Act::Quit));
+    items
 }
 
 /// iPads from their announcements, by name. `paired`: whether the device of this id is.
@@ -205,6 +217,11 @@ fn ipads(found: &[Found], my_id: &str, paired: impl Fn(&str) -> bool) -> Vec<Ipa
 /// The desktop's language, from the first of these that is set.
 fn is_russian(vars: [Option<String>; 3]) -> bool {
     vars.into_iter().flatten().find(|s| !s.is_empty()).is_some_and(|s| s.starts_with("ru"))
+}
+
+pub fn russian() -> bool {
+    let var = |n: &str| std::env::var(n).ok();
+    is_russian([var("LC_ALL"), var("LC_MESSAGES"), var("LANG")])
 }
 
 // ---------- state ----------
@@ -355,6 +372,8 @@ impl Menu {
             mirror: DISPLAY_SWITCH.get(),
             screens: super::linux::menu_screens(&self.conn),
             lock: INPUT_LOCK.flags(),
+            log: linux_app::has_log(),
+            login: linux_app::opens_at_login(),
         }
     }
     /// Brings the layout up to date and tells the desktop what changed.
@@ -391,6 +410,8 @@ impl Menu {
             Act::Mirror => DISPLAY_SWITCH.set(true),
             Act::MirrorScreen(key) => DISPLAY_SWITCH.set_screen(&key),
             Act::BlockInput => INPUT_LOCK.set_host(!INPUT_LOCK.locked()),
+            Act::OpenLog => linux_app::open_log(),
+            Act::Login => linux_app::toggle_login(),
             Act::Quit => {
                 eprintln!("quit from the menu");
                 super::mdns::quit();
@@ -534,10 +555,9 @@ fn run() -> Result<()> {
     let conn = Connection::session()?;
     let (look, looks) = sync_channel(1);
     let (tell, told) = sync_channel(16);
-    let var = |n: &str| std::env::var(n).ok();
     let menu = Arc::new(Menu {
         conn: conn.clone(),
-        ru: is_russian([var("LC_ALL"), var("LC_MESSAGES"), var("LANG")]),
+        ru: russian(),
         layout: Mutex::default(),
         found: Mutex::default(),
         connected: AtomicBool::new(false),
@@ -604,6 +624,7 @@ fn run() -> Result<()> {
 
 /// Puts the menu into the top bar; without one (no desktop, no tray) the host runs on as before.
 pub fn start() {
+    super::linux_pairing::start();
     if let Err(e) = run() {
         eprintln!("menu: {e:#}");
     }
@@ -614,7 +635,7 @@ mod tests {
     use super::*;
 
     fn view() -> View {
-        View { status: State::Waiting, ipads: vec![], audio: AudioMode::Ipad, mirror: false, screens: vec![], lock: 0 }
+        View { status: State::Waiting, ipads: vec![], audio: AudioMode::Ipad, mirror: false, screens: vec![], lock: 0, log: false, login: false }
     }
     fn screen(key: &str, shown: bool) -> Screen {
         Screen { key: key.into(), name: format!("{key} name"), shown }
@@ -652,6 +673,16 @@ mod tests {
         let label = |lock| item(&build(&View { lock, ..view() }, false), "block").clone();
         assert_eq!((label(0).mark, label(2).mark, label(1).mark), (Mark::Check(false), Mark::Check(true), Mark::Check(true)));
         assert!(label(1).label.contains("on the iPad") && !label(3).label.contains("on the iPad"));
+    }
+
+    #[test]
+    fn the_log_opens_only_when_it_is_a_file() {
+        let off = build(&view(), false);
+        assert!(!off.iter().any(|i| i.key == "log"));
+        assert_eq!(item(&off, "login").mark, Mark::Check(false));
+        let on = build(&View { log: true, login: true, ..view() }, true);
+        assert_eq!((item(&on, "log").act.clone(), item(&on, "log").label.as_str()), (Some(Act::OpenLog), "Открыть журнал"));
+        assert_eq!((item(&on, "login").act.clone(), &item(&on, "login").mark), (Some(Act::Login), &Mark::Check(true)));
     }
 
     #[test]

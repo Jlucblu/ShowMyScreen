@@ -36,9 +36,15 @@ pub fn ask_pairing(_peer: &str, _code: &str) -> bool {
     false
 }
 
-/// The code for an iPad that waits for it, on the screen until hide_pairing_code (GUI only; it is in the log too).
-pub fn show_pairing_code(_peer: &str, _code: &str) {}
-pub fn hide_pairing_code() {}
+/// Whether show_pairing_code and ask_pairing show the code; until they do, it goes to the log.
+pub const CODE_ON_SCREEN: bool = false;
+
+/// The code for an iPad that waits for it, on the screen until hide_pairing_code gets the number returned
+/// (GUI only). Several iPads may wait at once, each with a code of its own.
+pub fn show_pairing_code(_peer: &str, _code: &str) -> u32 {
+    0
+}
+pub fn hide_pairing_code(_window: u32) {}
 
 pub fn create_display(_o: &DisplayOptions) -> Result<Box<dyn Display>> {
     bail!("no host adapter for {} yet", std::env::consts::OS)

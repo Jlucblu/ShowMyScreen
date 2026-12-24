@@ -67,8 +67,8 @@ extern "C" {
     fn ipd_mac_capture_allowed() -> i32;
     fn ipd_mac_set_status(state: i32, device: *const c_char, link: *const c_char);
     fn ipd_mac_ask_pairing(peer: *const c_char, code: *const c_char) -> i32;
-    fn ipd_mac_show_code(peer: *const c_char, code: *const c_char);
-    fn ipd_mac_hide_code();
+    fn ipd_mac_show_code(window: u32, peer: *const c_char, code: *const c_char);
+    fn ipd_mac_hide_code(window: u32);
 }
 
 fn c(s: &str) -> std::ffi::CString {
@@ -208,13 +208,20 @@ pub fn ask_pairing(peer: &str, code: &str) -> bool {
     unsafe { ipd_mac_ask_pairing(c(peer).as_ptr(), c(code).as_ptr()) == 1 }
 }
 
-/// The code for an iPad that waits for it, in a window until hide_pairing_code; does not block.
-pub fn show_pairing_code(peer: &str, code: &str) {
-    unsafe { ipd_mac_show_code(c(peer).as_ptr(), c(code).as_ptr()) }
+/// show_pairing_code and ask_pairing show the code: it stays out of the log.
+pub const CODE_ON_SCREEN: bool = true;
+
+/// The code for an iPad that waits for it, in a window until hide_pairing_code gets the number returned; does
+/// not block. Several iPads may wait at once, each with a window of its own.
+pub fn show_pairing_code(peer: &str, code: &str) -> u32 {
+    static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let window = LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    unsafe { ipd_mac_show_code(window, c(peer).as_ptr(), c(code).as_ptr()) }
+    window
 }
 
-pub fn hide_pairing_code() {
-    unsafe { ipd_mac_hide_code() }
+pub fn hide_pairing_code(window: u32) {
+    unsafe { ipd_mac_hide_code(window) }
 }
 
 pub fn now_us() -> u64 {

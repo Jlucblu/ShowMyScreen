@@ -13,6 +13,7 @@ pub const MAX: Duration = Duration::from_secs(30);
 #[derive(Debug, Default)]
 pub struct Backoff {
     fails: u32,
+    silent: bool, // the last attempt met silence and was repeated at once
     until: Option<Instant>,
 }
 
@@ -33,6 +34,15 @@ impl Backoff {
         let pause = Duration::from_secs(1 << (self.fails - 1).min(5)).min(MAX);
         self.until = Some(now + pause);
         pause
+    }
+
+    /// The other side accepted and said nothing: the first time the next attempt goes out at once, after that
+    /// it is a failure like any other.
+    pub fn silent(&mut self, now: Instant, lasted: Duration) -> Duration {
+        if !std::mem::replace(&mut self.silent, true) {
+            return Duration::ZERO;
+        }
+        self.ended(now, lasted)
     }
 
     /// Forget the failures (the cable was unplugged, the permission was granted).
@@ -78,6 +88,20 @@ mod tests {
         assert_eq!(b.ended(t, SHORT), Duration::ZERO);
         assert!(b.ready(t));
         assert_eq!(b.ended(t, secs(1)), secs(1));
+    }
+
+    #[test]
+    fn silence_is_retried_at_once_but_only_once() {
+        let mut b = Backoff::default();
+        let t = Instant::now();
+        assert_eq!(b.silent(t, secs(1)), Duration::ZERO);
+        assert!(b.ready(t));
+        assert_eq!(b.silent(t, secs(1)), secs(1));
+        assert_eq!(b.silent(t, secs(1)), secs(2));
+        b.reset(); // the cable was out
+        assert_eq!(b.silent(t, secs(1)), Duration::ZERO);
+        b.ended(t, SHORT); // a real session
+        assert_eq!(b.silent(t, secs(1)), Duration::ZERO);
     }
 
     #[test]

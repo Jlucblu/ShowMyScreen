@@ -21,6 +21,23 @@ impl std::fmt::Display for Declined {
 
 impl std::error::Error for Declined {}
 
+/// Nothing came over a cable connection just opened. The iPad's app introduces itself within milliseconds; right after the
+/// cable goes in, iOS now and then loses a connection it has accepted ("AppleUSBDeviceMux: session structure lost" in
+/// usbmuxd's log, 3 times on 2026-12-23) and both ends would wait for each other. A new connection works.
+#[derive(Debug)]
+pub struct Silent;
+
+/// How long the iPad's first message over the cable may take.
+const FIRST_WORD: Duration = Duration::from_secs(1);
+
+impl std::fmt::Display for Silent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the iPad said nothing on the new connection")
+    }
+}
+
+impl std::error::Error for Silent {}
+
 /// The iPad left this session for another computer (picked by its user): over the cable, leave it alone
 /// until it is plugged in again.
 #[derive(Debug)]
@@ -810,7 +827,16 @@ pub fn run(
 
     // Over the network the client opens with the secure handshake; over USB it introduces itself
     // (IDENTITY) and then decides whether to take this computer or stay with the current one.
-    let (mut ty, mut payload) = read_msg(&mut *reader)?;
+    if link == Link::Usb {
+        reader.set_read_timeout_conn(Some(FIRST_WORD))?;
+    }
+    let (mut ty, mut payload) = read_msg(&mut *reader).map_err(|e| match e.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+        Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) if link == Link::Usb => Silent.into(),
+        _ => e,
+    })?;
+    if link == Link::Usb {
+        reader.set_read_timeout_conn(Some(Duration::from_secs(5)))?;
+    }
     let mut peer: Option<[u8; 32]> = None;
     let mut device = String::from("iPad");
     if ty == c2h::IDENTITY && link == Link::Usb {
@@ -1208,6 +1234,23 @@ fn audio_loop(rx: Receiver<AudioPacket>, w: &Mutex<Tx>, alive: &AtomicBool, udp:
     Ok(())
 }
 
+/// Runs a step that holds up the writer loop, with `ping` called `every` so often meanwhile (until it says false).
+fn kept_alive<T>(every: Duration, ping: impl Fn() -> bool + Send, step: impl FnOnce() -> T) -> T {
+    std::thread::scope(|s| {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        s.spawn(move || while wait.recv_timeout(every) == Err(RecvTimeoutError::Timeout) && ping() {});
+        let r = step();
+        drop(done);
+        r
+    })
+}
+
+/// Mirroring on or off. Leaving it makes the virtual display again, 2 s and more: without pings the iPad
+/// would take the cable for dead.
+fn switch_mirror(w: &Mutex<Tx>, stream: &dyn Stream, on: bool) -> bool {
+    kept_alive(Duration::from_millis(500), || send(w, h2c::PING, &[&now_us().to_be_bytes()]).is_ok(), || stream.set_mirror(on))
+}
+
 fn writer_loop(
     w: &Mutex<Tx>,
     rx: Receiver<Event>,
@@ -1271,7 +1314,7 @@ fn writer_loop(
         if stream.can_mirror() && stream.mirror_ready() && DISPLAY_SWITCH.changed(&mut display_seen) {
             // at the start and when switched on the iPad or in the computer's menu: apply, tell the iPad
             let want = DISPLAY_SWITCH.get();
-            let m = stream.set_mirror(want);
+            let m = switch_mirror(w, stream, want);
             eprintln!("{} display: {}{}", wall_clock(), if m { "mirroring the computer's screen" } else { "second display" },
                 if m != want { " (the switch failed)" } else { "" });
             send(w, h2c::DISPLAY_MODE, &[&[m as u8]])?;
@@ -1284,7 +1327,7 @@ fn writer_loop(
             let m = stream.mirror_moved();
             if m && moved {
                 eprintln!("{} display: the screens changed, mirroring another one", wall_clock());
-                stream.set_mirror(true);
+                switch_mirror(w, stream, true);
             }
             moved = m && !moved;
             // the mirrored screen's resolution changed, or it is another one now
@@ -1677,6 +1720,33 @@ fn reader_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The iPad gives a cable up after 2 s of silence; making the virtual display takes about as long.
+    #[test]
+    fn pings_go_on_during_a_long_step() {
+        let sent = std::sync::atomic::AtomicU32::new(0);
+        let every = Duration::from_millis(20);
+        let ping = || {
+            sent.fetch_add(1, Ordering::SeqCst);
+            true
+        };
+        let r = kept_alive(every, ping, || {
+            std::thread::sleep(Duration::from_millis(300));
+            7
+        });
+        assert_eq!(r, 7);
+        let n = sent.load(Ordering::SeqCst);
+        assert!((3..=15).contains(&n), "{n} pings in 300 ms");
+        // a short step sends nothing and does not wait for the next ping
+        let t = std::time::Instant::now();
+        kept_alive(Duration::from_secs(5), ping, || ());
+        assert!(t.elapsed() < Duration::from_secs(1));
+        assert_eq!(sent.load(Ordering::SeqCst), n);
+        // a dead link: one try, the step itself is finished
+        let tries = std::sync::atomic::AtomicU32::new(0);
+        kept_alive(every, || { tries.fetch_add(1, Ordering::SeqCst); false }, || std::thread::sleep(Duration::from_millis(200)));
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+    }
 
     /// Wi-Fi: 10 pings a second on a still screen (the radio must not doze), 4 while frames or audio flow.
     #[test]

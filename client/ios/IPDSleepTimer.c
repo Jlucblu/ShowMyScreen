@@ -8,9 +8,8 @@ const int ipd_sleep_choices[IPD_SLEEP_CHOICES] = {0, 2, 15, 30, 60, 120};
 const int ipd_sleep_choices[IPD_SLEEP_CHOICES] = {0, 15, 30, 60, 120};
 #endif
 
-int ipd_sleep_known(int minutes) {
-    for (int i = 0; i < IPD_SLEEP_CHOICES; i++) if (ipd_sleep_choices[i] == minutes) return minutes;
-    return 0;
+int ipd_sleep_kept(int minutes, int anew, double gap) {
+    return anew || gap > 120 ? 0 : minutes;
 }
 
 IPDSleepPhase ipd_sleep_phase(int minutes, double from, double now, int *secondsLeft) {
@@ -20,6 +19,11 @@ IPDSleepPhase ipd_sleep_phase(int minutes, double from, double now, int *seconds
     if (left <= 0) return IPD_SLEEP_EXPIRED;
     *secondsLeft = (int)ceil(left);
     return *secondsLeft > IPD_SLEEP_WARN_S ? IPD_SLEEP_WAITING : IPD_SLEEP_WARNING;
+}
+
+double ipd_sleep_tick(int minutes, double from, double now) {
+    double left = from + minutes * 60.0 - now;
+    return left - (ceil(left) - 1);
 }
 
 void ipd_sleep_format(int seconds, char *out, size_t n) {

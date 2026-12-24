@@ -363,21 +363,20 @@ int ipd_mac_ask_pairing(const char *peer, const char *code) {
 }
 
 // The code for an iPad that waits for it, although this computer has already agreed: a window that goes away
-// by itself once the iPad has answered. Sessions keep running behind it.
-static NSAlert *gCode;
+// by itself once the iPad has answered. Sessions keep running behind it. By number: several iPads may wait at once.
+static NSMutableDictionary<NSNumber *, NSAlert *> *gCodes;
 
-void ipd_mac_hide_code(void) {
+void ipd_mac_hide_code(uint32_t window) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        [gCode.window orderOut:nil];
-        gCode = nil;
+        [gCodes[@(window)].window orderOut:nil];
+        [gCodes removeObjectForKey:@(window)];
     });
 }
 
-void ipd_mac_show_code(const char *peer, const char *code) {
+void ipd_mac_show_code(uint32_t window, const char *peer, const char *code) {
     NSString *p = [NSString stringWithUTF8String:peer];
     NSString *c = [NSString stringWithUTF8String:code];
     dispatch_async(dispatch_get_main_queue(), ^{
-        [gCode.window orderOut:nil];
         NSAlert *a = [NSAlert new];
         a.messageText = [NSString stringWithFormat:T(@"Code for “%@”: %@", @"Код для «%@»: %@"), p, c];
         a.informativeText = T(@"Type it in on the iPad. The iPad asks for it because it does not know this computer.",
@@ -386,9 +385,12 @@ void ipd_mac_show_code(const char *peer, const char *code) {
         b.target = a.window; // not run modally: the button only puts the window away
         b.action = @selector(orderOut:);
         [a layout];
-        gCode = a;
         a.window.level = NSFloatingWindowLevel;
         [a.window center];
+        NSPoint at = a.window.frame.origin; // beside the ones already there
+        [a.window setFrameOrigin:NSMakePoint(at.x + 40 * gCodes.count, at.y - 40 * gCodes.count)];
+        if (!gCodes) gCodes = [NSMutableDictionary dictionary];
+        gCodes[@(window)] = a;
         [NSApp activateIgnoringOtherApps:YES];
         [a.window makeKeyAndOrderFront:nil];
     });

@@ -11,10 +11,16 @@ static void the_choices_start_with_off_and_grow(void) {
     for (int i = 1; i < IPD_SLEEP_CHOICES; i++) CHECK(ipd_sleep_choices[i] > ipd_sleep_choices[i - 1]);
 }
 
-static void a_choice_this_build_lacks_is_off(void) {
-    for (int i = 0; i < IPD_SLEEP_CHOICES; i++) CHECK(ipd_sleep_known(ipd_sleep_choices[i]) == ipd_sleep_choices[i]);
-    CHECK(ipd_sleep_known(2) == 0); // from a test build
-    CHECK(ipd_sleep_known(-15) == 0);
+static void a_new_session_starts_with_off(void) {
+    CHECK(ipd_sleep_kept(30, 1, 0) == 0);     // a computer was picked, or another one took over
+    CHECK(ipd_sleep_kept(30, 0, 121) == 0);   // back after a long time
+}
+
+static void a_short_break_keeps_the_timer(void) {
+    CHECK(ipd_sleep_kept(30, 0, 0) == 30);    // no break: the cable took over from Wi-Fi
+    CHECK(ipd_sleep_kept(30, 0, 5) == 30);    // the cable came out, on over Wi-Fi
+    CHECK(ipd_sleep_kept(30, 0, 120) == 30);
+    CHECK(ipd_sleep_kept(0, 0, 5) == 0);
 }
 
 static void off_never_warns(void) {
@@ -41,6 +47,21 @@ static void counts_down_the_last_minute(void) {
     CHECK(left == 1);
 }
 
+// Each look comes as the number changes, so the last ones are not skipped or late: 2, 1, the end.
+static void every_second_shows_its_number(void) {
+    int left = 0, expect = IPD_SLEEP_WARN_S;
+    double now = 1840.37; // the first look is late by a part of a second
+    while (ipd_sleep_phase(30, 100, now, &left) == IPD_SLEEP_WARNING) {
+        CHECK(left == expect);
+        expect--;
+        double wait = ipd_sleep_tick(30, 100, now);
+        CHECK(wait > 0 && wait <= 1);
+        now += wait + 0.004; // timers fire a little late
+    }
+    CHECK(expect == 0);
+    CHECK(now >= 1900 && now < 1900.01);
+}
+
 static void then_ends(void) {
     int left = 7;
     CHECK(ipd_sleep_phase(30, 100, 1900, &left) == IPD_SLEEP_EXPIRED);
@@ -63,10 +84,12 @@ static void formats_the_time_left(void) {
 int main(void) {
     formats_the_time_left();
     the_choices_start_with_off_and_grow();
-    a_choice_this_build_lacks_is_off();
+    a_new_session_starts_with_off();
+    a_short_break_keeps_the_timer();
     off_never_warns();
     waits_until_the_last_minute();
     counts_down_the_last_minute();
+    every_second_shows_its_number();
     then_ends();
     if (failures) { printf("test_sleep: %d failed\n", failures); return 1; }
     printf("test_sleep: all passed\n");

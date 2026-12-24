@@ -114,9 +114,13 @@ Uses Mutter's own D-Bus APIs (virtual monitor, input), PipeWire for capture and 
 ```sh
 sudo apt install libpipewire-0.3-dev libspa-0.2-dev libegl-dev libgles-dev gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-pipewire
 (cd host && cargo build --release)
-host/target/release/ipd-host --pair     # --pair: accept new iPads without asking in the terminal
+host/target/release/ipd-host
 ```
 
+The first time, a notification shows the code: type it in on the iPad and press **Pair** (without a notification
+service the terminal asks; `--pair` accepts new iPads without asking).
+**Open at Login** in the menu starts the host with the desktop from then on, with the options it runs with now; its log is
+then `~/.local/state/showmyscreen/host.log` (today's; one file a day, kept for 30 days), **Open Log** shows it. `--log-to-file` does the same by hand.
 The iPad's monitor appears to the right of the others at 200%; arrange it in Settings → Displays.
 If GNOME's text scaling is above 100%, the default size grows by it so apps get the same room as from a Mac.
 Three-finger swipes: ←/→ workspaces, ↑ overview, ↓ app grid.

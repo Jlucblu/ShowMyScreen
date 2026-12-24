@@ -56,7 +56,8 @@ Every message is `u32 BE length (type + payload)` · `u8 type` · payload. All i
 Over USB the link is not encrypted, but the iPad still learns which computer is on the cable: it sends
 IDENTITY first, the host answers with its own, and the iPad either goes on with HELLO or answers BUSY (it
 is in a session with another computer and its user did not switch; it may ask first, the host waits up to
-60 s).
+60 s). The first IDENTITY comes at once: a host that hears nothing for 1 s closes the connection and opens another
+(iOS sometimes loses one opened right after the cable went in).
 
 ## Secure channel (network connections)
 

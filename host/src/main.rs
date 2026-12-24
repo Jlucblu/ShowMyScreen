@@ -7,7 +7,7 @@ mod input;
 mod input_meter;
 mod keys;
 mod knock;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the app's log: macOS only for now
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the app's log: macOS and Linux
 mod logfiles;
 mod platform;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // capture pacing: macOS for now
@@ -71,6 +71,10 @@ struct Args {
     /// Do not announce this computer on the network: iPads do not list it and connect by its address
     #[arg(long)]
     no_bonjour: bool,
+    /// The log goes to ~/.local/state/showmyscreen/host.log (one file a day, a month kept), not to the terminal
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    log_to_file: bool,
     /// For tests (tests/bench.rs): a made-up picture instead of a display; answers only on 127.0.0.1:LISTEN
     /// and touches nothing of this computer (no display, sound, input, USB or Bonjour)
     #[arg(long, hide = true)]
@@ -101,6 +105,11 @@ fn main() -> Result<()> {
             println!("{}  id={}  {}", d.serial, d.id, d.connection_type);
         }
         return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if args.log_to_file {
+        platform::log_to_file()?;
+        eprintln!("--- ShowMyScreen Host {} started at {}", env!("CARGO_PKG_VERSION"), session::wall_clock());
     }
     if app {
         platform::start_app_mode()?;
@@ -320,10 +329,12 @@ fn usb_watch(args: &Args, hub: &hub::Hub, run_session: &dyn Fn(Box<dyn Conn>, hu
                                     no_permission = true;
                                 }
                                 result => {
+                                    let silent = matches!(&result, Err(e) if e.downcast_ref::<session::Silent>().is_some());
                                     if let Err(e) = result {
                                         eprintln!("USB session ended: {e:#}");
                                     }
-                                    let pause = backoff.ended(std::time::Instant::now(), lasted);
+                                    let now = std::time::Instant::now();
+                                    let pause = if silent { backoff.silent(now, lasted) } else { backoff.ended(now, lasted) };
                                     if !pause.is_zero() {
                                         eprintln!(
                                             "USB: the session lasted {:.1} s — next attempt in {} s",

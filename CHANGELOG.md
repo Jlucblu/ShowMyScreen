@@ -2,7 +2,44 @@
 
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
+### 2026-12-24
+- **The disconnect timer is off in a new session (client).** It was remembered, over a restart of the app too, and went on in every
+  session. Now it is off after Disconnect, a picked computer, another computer over the cable, a break of over 2 minutes
+  or a restart of the app. A short break by itself (cable to Wi-Fi, the computer's screens asleep) keeps it. Tried on the iPad 4.
+- **The countdown shows its last seconds (client).** The number changed up to a second late, so the session seemed to end at 2 s;
+  now it changes on the second and the session ends after 1. Tried on the iPad 4.
+
 ### 2026-12-23
+- **A dead cable is noticed after 2 s, not 5 (client, host).** When the cable fell silent, the iPad kept the still picture for 5 s before
+  it connected again or went over to Wi-Fi. The host now keeps pinging while it makes the virtual display (leaving mirroring takes it up
+  to 2.3 s), so the shorter wait does not end a good session. An older host with this client may drop the cable there once and
+  come back. Tried with the iPad 4 and the Mac: leaving mirroring twice keeps the session, a pulled cable is on Wi-Fi in 2 s.
+  A cable that falls silent while plugged in has not come up since.
+- **Open at Login and Open Log in the menu (Linux host),** as on the Mac. The first writes an autostart entry with the
+  options the host runs with now (but not `--pair`). With `--log-to-file`, which the entry has, the log is
+  `~/.local/state/showmyscreen/host.log`: one file a day, a month kept. Started from a terminal the host logs there as before.
+- **The pairing code on the screen (Linux host).** A notification of the desktop shows the code, with Pair and Cancel for a
+  new iPad, and stays until it is answered or no longer needed; the code is out of the log then. Before, a host without a
+  terminal could only refuse a new iPad or, with `--pair`, let in any. Without a notification service that has
+  buttons it is the log and the terminal as before. Tested against a stand-in service and in a separate GNOME; not with the iPad yet.
+- **The cable's first connection no longer hangs for 6 s (all hosts).** Right after the cable goes in, iOS sometimes loses a
+  connection it has just accepted (its driver says so in `usbmuxd`'s log, at each of the three hangs of the day), and both ends waited 5 s, then
+  paused for one more. The host now waits 1 s for the iPad's first message and connects again at once. Tried with the iPad 4 and
+  the Mac: the connection was lost once more, the next one took over by itself.
+- **Forgotten, overtaken and cancelled connections (client).** Found by the same review. A computer forgotten while it was
+  connecting no longer gets in without pairing. A pick replaced by another one asks no code and pairs with nobody, and
+  does not end the session of the newer pick; neither does a cable or a knock allowed to replace the one before. A change of
+  stream mode without an answer restarts only the session it was asked in. A question stays lit when the computer goes to sleep. Disconnect (the timer's too) also drops a computer still being reached.
+  A typed address that fails after the menu was closed is told on the address page. The rules are in
+  `IPDDialTicket.c`, with tests. Tried on the iPad 4: quick changes between the Mac and Linux end at the last pick, with no return by
+  itself. A computer connects in 10–130 ms, so a pick still being dialed is hard to catch by hand: that part rests on the tests.
+- **Questions one at a time (client, host).** Found by a review. Two questions on the iPad could close each other, or the
+  disconnect timer's window take a pairing question with it: now they queue, a question goes before the timer, and
+  a timeout closes only its own. An answer counts at the tap, not after the window has faded: "Continue" in the timer's last second,
+  a code typed in as the time runs out. A wrong code leaves the window open with an empty field and says how many attempts are left. On the Mac each iPad waiting for a code has its
+  own window, and the code stays out of the log there (on Linux the log is still the only place that shows it). Pasting into the
+  middle of an address leaves the caret after the paste. Tried on the iPad 4: three wrong codes with the attempts left, connecting
+  by address, the cable's question during another computer's session; the timer next to a question not yet.
 - **`--no-bonjour` (all hosts):** the computer does not announce itself, iPads do not list it and connect by its address.
   On the Mac: `open -a "ShowMyScreen Host" --args --no-bonjour`. Tried with the iPad 4 and the Mac: connecting by address, pairing
   with the code, the automatic return by the remembered address.

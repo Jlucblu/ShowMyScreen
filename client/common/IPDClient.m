@@ -11,6 +11,7 @@
 #import "IPDInput.h"
 #import "IPDAudioDecode.h"
 #import "IPDDial.h"
+#import "IPDDialTicket.h"
 #import <CoreMedia/CoreMedia.h>
 #include <sys/sysctl.h>
 #import <QuartzCore/QuartzCore.h>
@@ -95,7 +96,7 @@ static uint16_t socketPort(const struct sockaddr_storage *addr) {
     BOOL _ready, _secure;     // lock: the session is past the handshake / encrypted
     BOOL _sessionUSB;         // lock
     // Dials by their number: a newer pick, or the end of the automatic return, leaves the older ones without effect
-    NSUInteger _pick, _auto;  // lock
+    IPDDialState _dials;      // lock; which dials under way still count
     NSUInteger _session;      // lock: sessions so far; a restart is for the one it was asked in
     BOOL _sessionOutgoing;    // lock: this iPad dialed
     BOOL _hasSessionHost;     // lock
@@ -200,14 +201,13 @@ static uint16_t socketPort(const struct sockaddr_storage *addr) {
 
 - (void)cancelAutomaticDials {
     pthread_mutex_lock(&_lock);
-    _auto++;
+    ipd_dial_cancel_automatic(&_dials);
     pthread_mutex_unlock(&_lock);
 }
 
 - (void)cancelDials {
     pthread_mutex_lock(&_lock);
-    _auto++;
-    _pick++;
+    ipd_dial_cancel(&_dials);
     pthread_mutex_unlock(&_lock);
 }
 
@@ -454,6 +454,7 @@ static uint32_t clientMs(void) { return (uint32_t)(uint64_t)(nowSec() * 1000.0);
     pthread_mutex_lock(&_lock);
     // over the cable the computer dials back within a second: refuse that once (BUSY), and it leaves the
     // cable alone until it is plugged in again or the iPad picks it over Wi-Fi
+    ipd_dial_disconnected(&_dials); // a computer still being reached must not come up afterwards
     if (_fd >= 0 && _sessionUSB) _holdCableUntil = nowSec() + 3;
     if (_fd >= 0) shutdown(_fd, SHUT_RDWR);
     pthread_mutex_unlock(&_lock);
@@ -474,6 +475,7 @@ static uint32_t clientMs(void) { return (uint32_t)(uint64_t)(nowSec() * 1000.0);
     _streamMode = mode;
     pthread_mutex_lock(&_lock);
     BOOL live = _fd >= 0 && _ready;
+    const NSUInteger session = _session;
     pthread_mutex_unlock(&_lock);
     if (!live) return; // the next HELLO carries it
     // decided 2026-12-21: the session, its sound and input go on, only the host's stream changes size. An
@@ -485,20 +487,24 @@ static uint32_t clientMs(void) { return (uint32_t)(uint64_t)(nowSec() * 1000.0);
     [self log:[NSString stringWithFormat:@"stream mode %u asked in place", m]];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         if (ask != self->_modeAsk) return; // a later request has its own timer
-        if (!self->_modeAnswered) { [self log:@"stream mode: no answer from the host — a new session"]; [self restartSession]; }
+        if (!self->_modeAnswered) { [self log:@"stream mode: no answer from the host — a new session"]; [self restartSession:session]; }
     });
 }
 
-- (void)restartSession {
-    _modeAsk++; // main thread: the new HELLO carries the mode, no request is pending any more
+// session: the one it was asked in; another computer's, started since, is left alone.
+- (void)restartSession:(NSUInteger)session {
     pthread_mutex_lock(&_lock);
+    if (session != _session) {
+        pthread_mutex_unlock(&_lock);
+        return;
+    }
+    _modeAsk++; // main thread: the new HELLO carries the mode, no request is pending any more
     int fd = _fd;
     BOOL usb = _sessionUSB;
     if (fd >= 0) _keepPicture = YES; // the next session follows at once: no empty screen meanwhile
     struct sockaddr_storage peer;
     socklen_t pl = sizeof peer;
     BOOL known = fd >= 0 && !usb && getpeername(fd, (struct sockaddr *)&peer, &pl) == 0;
-    const NSUInteger session = _session;
     if (fd >= 0 && usb) shutdown(fd, SHUT_RDWR); // the computer dials the cable again within a second
     pthread_mutex_unlock(&_lock);
     if (!known) return;
@@ -598,7 +604,7 @@ static void tuneSocket(int fd) {
             if ([self isSuspended]) { close(fd); break; }
             tuneSocket(fd);
             [self logLater:@"connection accepted (cable or knock)"];
-            [ipdThread(^{ [self handleConnection:fd outgoing:NO byUser:NO number:0 restartOf:0 expecting:nil]; }) start];
+            [ipdThread(^{ [self handleConnection:fd ticket:NULL expecting:nil]; }) start];
         }
 
         pthread_mutex_lock(&_lock);
@@ -630,8 +636,7 @@ static void tuneSocket(int fd) {
         _dialsInFlight++;
     }
     pthread_mutex_lock(&_lock);
-    if (byUser && !session) { _pick++; _auto++; }
-    const NSUInteger number = byUser ? _pick : _auto;
+    const IPDDialTicket ticket = ipd_dial_ticket(&_dials, byUser, session);
     pthread_mutex_unlock(&_lock);
     [ipdThread(^{
         int err = 0;
@@ -639,7 +644,7 @@ static void tuneSocket(int fd) {
         @synchronized (self) { self->_dialsInFlight--; }
         if (fd < 0) {
             [self logLater:[NSString stringWithFormat:@"could not reach %@:%u (%s, %@)", host, port, strerror(err), byUser ? @"picked" : @"automatic"]];
-            if (byUser) [self failed:[NSString stringWithFormat:NSLocalizedString(@"Could not reach %@.", nil), host] pick:number];
+            if (byUser) [self failed:[NSString stringWithFormat:NSLocalizedString(@"Could not reach %@.", nil), host] pick:ticket.number];
             return;
         }
         tuneSocket(fd);
@@ -647,14 +652,14 @@ static void tuneSocket(int fd) {
         socklen_t ml = sizeof me;
         uint16_t lport = getsockname(fd, (struct sockaddr *)&me, &ml) == 0 ? socketPort(&me) : 0;
         [self logLater:[NSString stringWithFormat:@"dialed %@:%u from port %u (%@)", host, port, lport, byUser ? @"picked" : @"automatic"]];
-        [self handleConnection:fd outgoing:YES byUser:byUser number:number restartOf:session expecting:hostId];
+        [self handleConnection:fd ticket:&ticket expecting:hostId];
     }) start];
 }
 
 // The computer ended the running session.
 - (void)failed:(NSString *)reason {
     pthread_mutex_lock(&_lock);
-    NSUInteger now = _pick;
+    NSUInteger now = _dials.pick;
     pthread_mutex_unlock(&_lock);
     [self failed:reason pick:now];
 }
@@ -663,13 +668,15 @@ static void tuneSocket(int fd) {
 - (void)failed:(NSString *)reason pick:(NSUInteger)number {
     dispatch_async(dispatch_get_main_queue(), ^{
         pthread_mutex_lock(&self->_lock);
-        BOOL latest = number == self->_pick;
+        BOOL latest = number == self->_dials.pick;
         pthread_mutex_unlock(&self->_lock);
         if (latest && [self.delegate respondsToSelector:@selector(ipdClientConnectFailed:)]) [self.delegate ipdClientConnectFailed:reason];
     });
 }
 
 #pragma mark - connections
+
+typedef enum { IPDRefusedNot, IPDRefusedBackground, IPDRefusedForgotten, IPDRefusedOvertaken } IPDRefusal;
 
 static BOOL writeMsg(int fd, uint8_t type, const void *p, size_t n) {
     uint8_t *buf = malloc(n + 5);
@@ -715,32 +722,42 @@ static BOOL isLoopbackPeer(int fd) {
     return [(self.deviceName ?: @"iPad") dataUsingEncoding:NSUTF8StringEncoding];
 }
 
-// Runs a delegate prompt on the main thread and waits for the answer (NO after the timeout).
-- (BOOL)ask:(void (^)(void (^reply)(BOOL)))prompt timeout:(int)seconds {
+// Runs a delegate prompt on the main thread and waits for the answer (NO after the timeout, or once the dial it
+// is about no longer counts: the question goes away with it).
+- (BOOL)ask:(id (^)(void (^reply)(BOOL)))prompt timeout:(int)seconds ticket:(const IPDDialTicket *)ticket {
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block BOOL accepted = NO, answered = NO;
+    __block id question = nil;
     dispatch_async(dispatch_get_main_queue(), ^{
-        prompt(^(BOOL ok) {
+        question = prompt(^(BOOL ok) {
             if (answered) return;
             answered = YES;
             accepted = ok;
             dispatch_semaphore_signal(sem);
         });
     });
-    BOOL inTime = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)seconds * NSEC_PER_SEC)) == 0;
+    const double until = nowSec() + seconds;
+    BOOL inTime = NO;
+    while (!inTime && nowSec() < until && [self stillWanted:ticket])
+        inTime = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC)) == 0;
     dispatch_sync(dispatch_get_main_queue(), ^{
         answered = YES; // a late tap must not count
-        if ([self.delegate respondsToSelector:@selector(ipdClientPromptFinished)]) [self.delegate ipdClientPromptFinished];
+        if (question && [self.delegate respondsToSelector:@selector(ipdClientPromptFinished:)]) [self.delegate ipdClientPromptFinished:question];
+        question = nil; // a view: let go of on the main thread
     });
     return inTime && accepted;
 }
 
-- (void)handleConnection:(int)fd outgoing:(BOOL)outgoing byUser:(BOOL)byUser number:(NSUInteger)number restartOf:(NSUInteger)session expecting:(NSString *)hostId {
+// ticket: of a dial; NULL for a connection a computer made (cable or knock).
+- (void)handleConnection:(int)fd ticket:(const IPDDialTicket *)ticket expecting:(NSString *)hostId {
+    const BOOL outgoing = ticket != NULL, byUser = ticket && ticket->user;
+    const NSUInteger number = ticket ? ticket->number : 0;
     BOOL usb = !outgoing && isLoopbackPeer(fd);
     IPDCipher tx, rx;
     memset(&tx, 0, sizeof tx); memset(&rx, 0, sizeof rx);
     uint8_t hostKey[32] = {0};
     NSString *hostName = @"?";
+    NSUInteger asked = 0; // the session a computer that came by itself may replace
 
     if (usb) {
         // introduce ourselves and learn which computer this is
@@ -757,6 +774,7 @@ static BOOL isLoopbackPeer(int fd) {
         pthread_mutex_lock(&_lock);
         BOOL busy = _fd >= 0;
         BOOL same = _hasSessionHost && memcmp(_sessionHost, hostKey, 32) == 0;
+        asked = _session;
         BOOL hold = nowSec() < _holdCableUntil; // also while the ended session is still winding down
         if (hold) _holdCableUntil = 0; // once: a cable plugged in later connects
         pthread_mutex_unlock(&_lock);
@@ -768,9 +786,9 @@ static BOOL isLoopbackPeer(int fd) {
         }
         // the same computer over a cable just upgrades the link; another one asks first
         if (busy && !same) {
-            BOOL take = [self respondsToSwitch] && [self ask:^(void (^reply)(BOOL)) {
-                [self.delegate ipdClientSwitchRequestFrom:hostName reply:reply];
-            } timeout:30];
+            BOOL take = [self respondsToSwitch] && [self ask:^id(void (^reply)(BOOL)) {
+                return [self.delegate ipdClientSwitchRequestFrom:hostName reply:reply];
+            } timeout:30 ticket:NULL];
             if (!take) {
                 writeMsg(fd, C2H_BUSY, NULL, 0);
                 close(fd);
@@ -778,7 +796,7 @@ static BOOL isLoopbackPeer(int fd) {
             }
         }
     } else {
-        if (![self handshake:fd tx:&tx rx:&rx hostKey:hostKey hostName:&hostName expecting:hostId]) {
+        if (![self handshake:fd ticket:ticket tx:&tx rx:&rx hostKey:hostKey hostName:&hostName expecting:hostId]) {
             close(fd);
             if (byUser) [self failed:NSLocalizedString(@"Not connected: pairing was declined or the computer did not answer.", nil) pick:number];
             return;
@@ -786,14 +804,15 @@ static BOOL isLoopbackPeer(int fd) {
         pthread_mutex_lock(&_lock);
         BOOL busy = _fd >= 0;
         BOOL same = _hasSessionHost && memcmp(_sessionHost, hostKey, 32) == 0;
+        asked = _session;
         pthread_mutex_unlock(&_lock);
         // A computer picked in the menu replaces a running session. An automatic return to the last
         // computer never does (the cable may have just taken over). Another computer knocking asks
         // first; no answer within 30 s keeps the current one, and the knocker is told so (BUSY).
         if (!byUser && busy) {
-            BOOL take = !outgoing && !same && [self respondsToKnock] && [self ask:^(void (^reply)(BOOL)) {
-                [self.delegate ipdClientKnockFrom:hostName reply:reply];
-            } timeout:30];
+            BOOL take = !outgoing && !same && [self respondsToKnock] && [self ask:^id(void (^reply)(BOOL)) {
+                return [self.delegate ipdClientKnockFrom:hostName reply:reply];
+            } timeout:30 ticket:NULL];
             if (!take) {
                 [self log:[NSString stringWithFormat:@"not replacing the running session (%@)", outgoing ? @"automatic return" : same ? @"same computer" : @"declined"]];
                 if (!outgoing) writeSealed(fd, &tx, C2H_BUSY);
@@ -806,43 +825,26 @@ static BOOL isLoopbackPeer(int fd) {
         }
     }
 
-    // a dial that no longer counts leaves the running session alone
-    pthread_mutex_lock(&_lock);
-    BOOL wanted = !outgoing || [self stillWantedLocked:number byUser:byUser restartOf:session];
-    pthread_mutex_unlock(&_lock);
-    if (!wanted) {
-        [self dropped:fd tx:&tx rx:&rx];
-        return;
-    }
-
-    // leaving another computer for this one: tell it, so a cable host does not come straight back
-    // (it waits until the cable is plugged in again, as after "Charge only")
-    pthread_mutex_lock(&_lock);
-    BOOL leaving = _fd >= 0 && _ready && !(_hasSessionHost && memcmp(_sessionHost, hostKey, 32) == 0);
-    pthread_mutex_unlock(&_lock);
-    if (leaving) [self send:C2H_LEAVING payload:NULL length:0];
-
     // take over: end the current session (if any) and wait until it has cleaned up
     pthread_mutex_lock(&_lock);
-    if (_suspended) {
-        pthread_mutex_unlock(&_lock);
-        close(fd);
-        [self logLater:@"connection dropped: the app is in the background"];
-        if (byUser) [self failed:NSLocalizedString(@"Waiting for host…", nil) pick:number];
-        return;
-    }
     double waitFrom = nowSec();
-    // checked again in the hold of the lock that takes the session over: another one may have started, or a pick
-    // been made, since the check above. Once the old session is being ended this one starts whatever is picked
-    // meanwhile, or a pick that then fails would leave the iPad with neither.
-    wanted = !outgoing || [self stillWantedLocked:number byUser:byUser restartOf:session];
-    while (wanted && _fd >= 0) {
+    // A connection that no longer counts leaves the running session alone. Checked in the hold of the lock that takes
+    // the session over, and after every wait, which lets others in: the app may have gone to the background, the
+    // computer been forgotten, another session started.
+    IPDRefusal no = [self refusalLocked:ticket usb:usb key:hostKey asked:asked ending:0];
+    const NSUInteger ending = _session;
+    // leaving another computer for this one: tell it, so a cable host does not come straight back (it waits until the
+    // cable is plugged in again, as after "Charge only"); in the same hold, or a session started since would hear it
+    if (!no && _fd >= 0 && _ready && !(_hasSessionHost && memcmp(_sessionHost, hostKey, 32) == 0))
+        [self sendLocked:C2H_LEAVING payload:NULL length:0];
+    while (!no && _fd >= 0) {
         shutdown(_fd, SHUT_RDWR);
         pthread_cond_wait(&_cond, &_lock);
+        no = [self refusalLocked:ticket usb:usb key:hostKey asked:asked ending:ending];
     }
-    if (!wanted) {
+    if (no) {
         pthread_mutex_unlock(&_lock);
-        [self dropped:fd tx:&tx rx:&rx];
+        [self refuse:no fd:fd tx:&tx rx:&rx ticket:ticket];
         return;
     }
     double waited = nowSec() - waitFrom;
@@ -905,18 +907,40 @@ static BOOL isLoopbackPeer(int fd) {
     if (!suspended && !self.connected) [self status:NSLocalizedString(@"Waiting for host…", nil)];
 }
 
-// Holding _lock. An automatic dial counts while nothing cancelled it and no session runs; a pick until the next
-// one; a restart while no other session has started.
-- (BOOL)stillWantedLocked:(NSUInteger)number byUser:(BOOL)byUser restartOf:(NSUInteger)session {
-    if (session) return session == _session;
-    return byUser ? number == _pick : number == _auto && _fd < 0;
+// Holding _lock. A computer that came by itself has no ticket and is asked about elsewhere.
+- (BOOL)stillWantedLocked:(const IPDDialTicket *)ticket {
+    return !ticket || ipd_dial_wanted(ticket, &_dials, _session, _fd >= 0);
 }
 
-- (void)dropped:(int)fd tx:(IPDCipher *)tx rx:(IPDCipher *)rx {
+- (BOOL)stillWanted:(const IPDDialTicket *)ticket {
+    pthread_mutex_lock(&_lock);
+    BOOL wanted = [self stillWantedLocked:ticket];
+    pthread_mutex_unlock(&_lock);
+    return wanted;
+}
+
+// Holding _lock: why this connection may not start a session. ending: the session it already waits for to end, or 0.
+- (IPDRefusal)refusalLocked:(const IPDDialTicket *)ticket usb:(BOOL)usb key:(const uint8_t *)key asked:(NSUInteger)asked ending:(NSUInteger)ending {
+    if (_suspended) return IPDRefusedBackground;
+    const BOOL running = _fd >= 0;
+    const BOOL counts = !ticket ? ipd_arrival_goes_on(asked, _session, running, usb && _hasSessionHost && memcmp(_sessionHost, key, 32) == 0)
+                      : ending ? ipd_dial_goes_on(ticket, &_dials, ending, _session, running)
+                               : [self stillWantedLocked:ticket];
+    if (!counts) return IPDRefusedOvertaken;
+    // the pairing was checked at the start: Forget either is seen here or finds the session to end
+    return !usb && ![IPDSecure.shared trustedNameForKey:key] ? IPDRefusedForgotten : IPDRefusedNot;
+}
+
+- (void)refuse:(IPDRefusal)why fd:(int)fd tx:(IPDCipher *)tx rx:(IPDCipher *)rx ticket:(const IPDDialTicket *)ticket {
     ipd_cipher_wipe(tx);
     ipd_cipher_wipe(rx);
     close(fd);
-    [self log:@"dial dropped: another choice or session came first"];
+    [self logLater:why == IPDRefusedBackground ? @"connection dropped: the app is in the background"
+                 : why == IPDRefusedForgotten  ? @"connection dropped: the computer was forgotten meanwhile"
+                                               : @"connection dropped: another choice or session came first"];
+    if (why == IPDRefusedOvertaken || !ticket || !ticket->user) return;
+    [self failed:why == IPDRefusedBackground ? NSLocalizedString(@"Waiting for host…", nil)
+                                             : NSLocalizedString(@"Not connected: pairing was declined or the computer did not answer.", nil) pick:ticket->number];
 }
 
 - (BOOL)respondsToKnock {
@@ -929,7 +953,7 @@ static BOOL isLoopbackPeer(int fd) {
 
 // ---- secure handshake (network connections; see PROTOCOL.md) ----
 
-- (BOOL)handshake:(int)fd tx:(IPDCipher *)tx rx:(IPDCipher *)rx hostKey:(uint8_t[32])hs hostName:(NSString **)hostName expecting:(NSString *)hostId {
+- (BOOL)handshake:(int)fd ticket:(const IPDDialTicket *)ticket tx:(IPDCipher *)tx rx:(IPDCipher *)rx hostKey:(uint8_t[32])hs hostName:(NSString **)hostName expecting:(NSString *)hostId {
     struct timeval longWait = {120, 0}, normal = {5, 0}; // pairing waits for people on both sides
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &longWait, sizeof longWait);
 
@@ -943,7 +967,8 @@ static BOOL isLoopbackPeer(int fd) {
     [hello appendBytes:spk length:32];
     [hello appendBytes:epk length:32];
     [hello appendData:self.deviceNameData];
-    BOOL ok = writeMsg(fd, C2H_SEC_HELLO, hello.bytes, hello.length);
+    // a dial another choice has overtaken asks nothing, and pairs with nobody
+    BOOL ok = [self stillWanted:ticket] && writeMsg(fd, C2H_SEC_HELLO, hello.bytes, hello.length);
 
     uint8_t type = 0;
     NSData *h = ok ? readMsg(fd, &type) : nil;
@@ -999,10 +1024,11 @@ static BOOL isLoopbackPeer(int fd) {
         BOOL known = [IPDSecure.shared trustedNameForKey:hs] != nil;
         NSString *name = *hostName;
         NSString *codeText = [NSString stringWithFormat:@"%03u %03u", code / 1000, code % 1000];
-        BOOL accepted = known || ([self.delegate respondsToSelector:@selector(ipdClientPairingRequestFrom:code:reply:)] &&
-                                  [self ask:^(void (^reply)(BOOL)) {
-                                      [self.delegate ipdClientPairingRequestFrom:name code:codeText reply:reply];
-                                  } timeout:110]);
+        BOOL accepted = known || ([self stillWanted:ticket] && [self.delegate respondsToSelector:@selector(ipdClientPairingRequestFrom:code:reply:)] &&
+                                  [self ask:^id(void (^reply)(BOOL)) {
+                                      return [self.delegate ipdClientPairingRequestFrom:name code:codeText reply:reply];
+                                  } timeout:110 ticket:ticket]);
+        accepted = accepted && [self stillWanted:ticket];
         uint8_t msg[4 + 2 + 16];
         msg[4] = C2H_SEC_CONFIRM;
         msg[5] = accepted ? 1 : 0;
@@ -1014,7 +1040,12 @@ static BOOL isLoopbackPeer(int fd) {
         ok = ok && readFully(fd, reply, sizeof reply) && rd32(reply) == 18 && ipd_cipher_open(rx, reply + 4, 18) &&
              reply[4] == H2C_SEC_CONFIRM && reply[5] == 1;
         paired = ok && accepted;
-        if (paired && !known) [IPDSecure.shared trustKey:hs name:name];
+        if (paired && !known) {
+            pthread_mutex_lock(&_lock);
+            paired = [self stillWantedLocked:ticket];
+            if (paired) [IPDSecure.shared trustKey:hs name:name];
+            pthread_mutex_unlock(&_lock);
+        }
     }
     ipd_wipe(ssk, 32); ipd_wipe(esk, 32);
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &normal, sizeof normal);
@@ -1063,8 +1094,9 @@ static BOOL isLoopbackPeer(int fd) {
     if (secure) [self startUdpBeside:fd];
     [self flushPendingLog];
     // the host creates the virtual display and starts capture before it sends anything: allow
-    // a longer wait until the first video config, then go back to 5 s
-    struct timeval setup = {15, 0}, normal = {5, 0}, wifi = {15, 0}; // Wi-Fi drops out for seconds: ride it out
+    // a longer wait until the first video config. Then a cable silent for 2 s is dead: the host pings it
+    // twice a second, also while it makes a display (switch_mirror in session.rs)
+    struct timeval setup = {15, 0}, cable = {2, 0}, wifi = {15, 0}; // Wi-Fi drops out for seconds: ride it out
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &setup, sizeof setup);
     BOOL started = NO;
     double audioReportAt = nowSec() + 10; // over the cable: the UDP thread reports audio otherwise
@@ -1114,7 +1146,7 @@ static BOOL isLoopbackPeer(int fd) {
             switch (type) {
                 case H2C_CONFIG:
                     if (_udpMedia) break; // video comes over UDP now
-                    if (!started) { started = YES; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, secure ? &wifi : &normal, sizeof normal); }
+                    if (!started) { started = YES; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, secure ? &wifi : &cable, sizeof cable); }
                     pthread_mutex_lock(&_decodeLock);
                     [self handleConfig:pl length:plen];
                     pthread_mutex_unlock(&_decodeLock);
@@ -1184,7 +1216,8 @@ static BOOL isLoopbackPeer(int fd) {
                         _modeAnswered = YES;
                         if (!pl[1]) { // this host cannot change the size in place: a new session, as before
                             [self logLater:@"stream mode: the host needs a new session"];
-                            dispatch_async(dispatch_get_main_queue(), ^{ [self restartSession]; });
+                            const NSUInteger session = _session; // this one: the next starts after this thread is done
+                            dispatch_async(dispatch_get_main_queue(), ^{ [self restartSession:session]; });
                         }
                     }
                     break;

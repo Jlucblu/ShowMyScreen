@@ -2,6 +2,7 @@
 // reach the iPad: make menu-preview LANG_UI=ru → build/menu-*.png. The computers are made up.
 #import "IPDAlert.h"
 #import "IPDHostPicker.h"
+#import "IPDMenuViews.h"
 #import "IPDSecure.h"
 #import <arpa/inet.h>
 
@@ -137,6 +138,32 @@ static void draw(void) {
     [m goBack];
     [m fail:@"late"];
     if (m.message) { NSLog(@"by address: a late failure shows on the computers"); exit(1); }
+    // left and opened again before the answer: there it is
+    [m go:IPDMenuManual];
+    [m connectByAddress];
+    [m goBack];
+    [m go:IPDMenuManual];
+    [m fail:@"late"];
+    if (![((UILabel *)[m valueForKey:@"hint"]).text isEqual:@"late"]) { NSLog(@"by address: the failure is lost on the page opened again"); exit(1); }
+    [m goBack];
+    // asked for during a session and the menu closed: it opens on the address page, not on the computers
+    m.connected = YES;
+    [m go:IPDMenuComputers];
+    [m go:IPDMenuManual];
+    [m connectByAddress];
+    m.hidden = YES;
+    [m fail:@"late"];
+    m.hidden = NO;
+    if ([[m valueForKey:@"page"] integerValue] != IPDMenuManual || ![((UILabel *)[m valueForKey:@"hint"]).text isEqual:@"late"]) { NSLog(@"by address: a failure during a session goes to page %@", [m valueForKey:@"page"]); exit(1); }
+    [m goBack];
+    if (m.message) { NSLog(@"by address: the failure of a session's pick follows to the computers"); exit(1); }
+    // disconnected before the answer: nothing more is said about it
+    [m go:IPDMenuManual];
+    [m connectByAddress];
+    [m dropPick];
+    if (m.message) { NSLog(@"by address: a dropped pick is still told"); exit(1); }
+    m.connected = NO;
+    [m goBack];
     // a computer picked from the list: there
     m.message = [NSString stringWithFormat:NSLocalizedString(@"Connecting to %@…", nil), @"Mac mini"];
     [m fail:[NSString stringWithFormat:NSLocalizedString(@"Could not reach %@.", nil), @"Mac mini"]];
@@ -217,7 +244,7 @@ static void draw(void) {
 static void drawAlerts(void) {
     IPDAlert *(^show)(NSString *, NSString *, NSString *) = ^(NSString *name, NSString *title, NSString *text) {
         IPDAlert *a = [IPDAlert alertWithTitle:title message:text];
-        if ([name hasPrefix:@"code"]) { [a askCode]; if ([name hasSuffix:@"wrong"]) a.problem = NSLocalizedString(@"Incorrect code. Check it and try again.", nil); }
+        if ([name hasPrefix:@"code"]) { [a askCode]; if ([name hasSuffix:@"wrong"]) a.problem = [NSString stringWithFormat:NSLocalizedString(@"Incorrect code. Attempts left: %d.", nil), 2]; }
         if ([name isEqual:@"timer"]) {
             [a addButton:NSLocalizedString(@"Disconnect now", nil) kind:IPDAlertDanger action:nil];
             [a addButton:NSLocalizedString(@"Continue", nil) kind:IPDAlertMain action:nil];
@@ -228,8 +255,8 @@ static void drawAlerts(void) {
             [a addButton:NSLocalizedString(@"Cancel", nil) kind:IPDAlertPlain action:nil];
             [a addButton:NSLocalizedString([name isEqual:@"forget"] ? @"Forget" : @"Connect", nil) kind:[name isEqual:@"forget"] ? IPDAlertDanger : IPDAlertMain action:nil];
         }
-        a.view.frame = screen.bounds;
-        [screen addSubview:a.view];
+        [a askIn:screen];
+        a.alpha = 1;
         if ([name hasPrefix:@"code"]) {
             UITextField *f = [a valueForKey:@"code"];
             for (NSString *d in [name hasSuffix:@"wrong"] ? @[] : @[@"2", @"4", @"4", @"5"]) [f.delegate textField:f shouldChangeCharactersInRange:NSMakeRange(f.text.length, 0) replacementString:d];
@@ -248,7 +275,8 @@ static void drawAlerts(void) {
             }
         }
         shot([@"alert-" stringByAppendingString:name]);
-        [a.view removeFromSuperview];
+        [a close];
+        [a removeFromSuperview];
         return a;
     };
     show(@"timer", NSLocalizedString(@"Disconnect timer", nil), [NSString stringWithFormat:NSLocalizedString(@"The broadcast will be disconnected in %d s.", nil), 42]);
@@ -259,12 +287,74 @@ static void drawAlerts(void) {
     show(@"forget", NSLocalizedString(@"Forget this computer?", nil), [NSString stringWithFormat:@"MacBook Pro\n\n%@ %@", NSLocalizedString(@"The session over the cable will go on.", nil), NSLocalizedString(@"Connecting over Wi-Fi will need pairing again.", nil)]);
 }
 
+static void want(BOOL ok, NSString *what) { if (!ok) { NSLog(@"questions: %@", what); exit(1); } }
+
+// Several questions at once: one on screen, each closed by itself, answered at the tap.
+static void checkQuestions(void) {
+    __block int said = 0;
+    IPDAlert *(^make)(NSString *, int) = ^(NSString *title, int n) {
+        IPDAlert *a = [IPDAlert alertWithTitle:title message:nil];
+        [a addButton:@"No" kind:IPDAlertPlain action:^{ said = -n; }];
+        [a addButton:@"Yes" kind:IPDAlertMain action:^{ said = n; }];
+        return a;
+    };
+    void (^tap)(IPDAlert *, NSUInteger) = ^(IPDAlert *a, NSUInteger i) { [[a valueForKey:@"buttons"][i] sendActionsForControlEvents:UIControlEventTouchUpInside]; };
+    IPDAlert *timer = make(@"timer", 1), *a = make(@"a", 2), *b = make(@"b", 3);
+    timer.yields = YES;
+    [timer askIn:screen];
+    want(IPDAlert.shown == timer, @"the timer alone is shown");
+    [a askIn:screen];
+    [b askIn:screen];
+    want(IPDAlert.shown == a, @"a question goes before the timer");
+    tap(timer, 1);
+    want(!said, @"a tap on one that is fading out counts for nothing");
+    [timer close]; // the session ended meanwhile
+    want(IPDAlert.shown == a, @"the timer closed leaves the question above it");
+    [a close]; // timed out
+    want(IPDAlert.shown == b && !said, @"a's timeout closes a, not b");
+    tap(a, 1);
+    want(!said, @"a tap after the timeout counts for nothing");
+    tap(b, 0);
+    want(said == -3 && !IPDAlert.shown, @"the answer counts at the tap");
+
+    IPDAlert *code = make(@"code", 4);
+    [code askCode];
+    __weak IPDAlert *asked = code;
+    code.check = ^BOOL { if ([asked.typed isEqual:@"244 551"]) return YES; [asked askAgain:@"wrong"]; return NO; };
+    timer = make(@"timer", 1);
+    timer.yields = YES;
+    [timer askIn:screen];
+    [code askIn:screen];
+    IPDMaskField *f = [code valueForKey:@"code"];
+    said = 0;
+    [f change:NSMakeRange(0, 0) to:@"111111"];
+    tap(code, 1);
+    want(IPDAlert.shown == code && !said && !code.typed.length && code.problem.length, @"a wrong code keeps the question, its field empty");
+    [f change:NSMakeRange(0, 0) to:@"244551"];
+    [f change:NSMakeRange(1, 0) to:@"99"];
+    want([code.typed isEqual:@"244 551"], @"pasting into a full code changes nothing");
+    tap(code, 1);
+    want(said == 4 && IPDAlert.shown == timer, @"the timer comes back after the question");
+    [timer close];
+
+    IPDMaskField *ip = [[IPDMaskField alloc] initWithFrame:CGRectMake(0, 0, 300, 40) mask:IPDMaskAddress font:[UIFont systemFontOfSize:20]];
+    ip.text = @"192.168.1.10";
+    [screen addSubview:ip];
+    [ip change:NSMakeRange(4, 3) to:@"170"];
+    NSInteger at = [ip offsetFromPosition:ip.beginningOfDocument toPosition:ip.selectedTextRange.start];
+    want([ip.text isEqual:@"192.170.1.10"] && at == 7, [NSString stringWithFormat:@"the caret stays after the paste: %@ at %ld", ip.text, (long)at]);
+    [ip removeFromSuperview];
+    for (UIView *v in screen.subviews) if ([v isKindOfClass:IPDAlert.class]) [v removeFromSuperview];
+    NSLog(@"questions: ok");
+}
+
 @interface PreviewDelegate : UIResponder <UIApplicationDelegate>
 @end
 @implementation PreviewDelegate
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)o {
     draw();
     drawAlerts();
+    checkQuestions();
     exit(0);
 }
 @end

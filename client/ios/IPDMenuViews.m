@@ -406,16 +406,23 @@ enum { kTabIcon = 1, kTabTitle = 2 };
     NSUInteger caret = range.location + s.length;
     if (_mask == IPDMaskCode) {
         char out[8], before[8];
-        if (s.length == 1 && !range.length && self.complete) return; // full: a digit in the middle would push the last one out
         ipd_code_mask([raw substringToIndex:caret].UTF8String, before);
         ipd_code_mask(raw.UTF8String, out);
+        // more than fits: in the middle it would push out the last digits, typed or pasted alike
+        NSUInteger digits = 0;
+        for (NSUInteger i = 0; i < raw.length; i++) digits += [raw characterAtIndex:i] >= '0' && [raw characterAtIndex:i] <= '9';
+        if (s.length && digits > 6 && (NSMaxRange(range) < now.length || self.complete) && range.length < now.length) return;
         [self put:@(out) caret:strlen(before)];
         return;
     }
     if (s.length > 1) { // pasted: as it is, never bent into another address
-        raw = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSCharacterSet *blank = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+        NSString *tail = [now substringFromIndex:NSMaxRange(range)]; // the caret stays after what was pasted
+        raw = [[now substringToIndex:range.location] stringByAppendingString:[s stringByTrimmingCharactersInSet:blank]];
+        caret = raw.length;
+        raw = [raw stringByAppendingString:tail];
         if (raw.length > 40) return;
-        [self put:raw caret:raw.length];
+        [self put:raw caret:caret];
         return;
     }
     if (!ipd_address_draft(now.UTF8String)) { [self put:raw caret:caret]; return; } // something pasted: corrected by hand

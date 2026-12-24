@@ -43,6 +43,8 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
     BOOL _late;              // a rebuild waits for the finger to go
     BOOL _failed;            // the message says what went wrong: shown red
     BOOL _byAddress;         // the message is about the address on the address page: a failure is told only there
+    BOOL _dialedAddress;     // the connection under way is to a typed address, wherever the menu has gone since
+    unsigned _taps;          // a tap whose pick was dropped meanwhile does nothing
     BOOL _tapped;            // a computer was tapped just now: its row stays lit for a moment before the page changes
     IPDMenuPage _page;
     NSMutableArray<NSNumber *> *_trail; // the pages to go back to
@@ -696,15 +698,26 @@ static NSString *address(NSNetService *s) {
 - (void)tapped:(NSNetService *)s {
     if (_tapped) return;
     _tapped = YES;
+    const unsigned tap = ++_taps;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (tap != self->_taps) return;
         self->_tapped = NO;
         [self pick:s];
     });
 }
 
+- (void)dropPick {
+    _taps++;
+    _tapped = NO;
+    _pending = nil;
+    _byAddress = _dialedAddress = NO;
+    self.message = nil;
+    [self checkChoosing];
+}
+
 - (void)pick:(NSNetService *)s {
     _pending = nil; // an earlier pick still being resolved is off
-    _byAddress = NO;
+    _byAddress = _dialedAddress = NO;
     self.message = [NSString stringWithFormat:T(@"Connecting to %@…"), s.name];
     if (s.hostName && s.port > 0) {
         if (self.onConnect) self.onConnect(s.hostName, (uint16_t)s.port, s.name, YES);
@@ -831,7 +844,7 @@ static NSString *address(NSNetService *s) {
     NSString *ip = @(text);
     [self endEditing:YES];
     _pending = nil;
-    _byAddress = YES;
+    _byAddress = _dialedAddress = YES;
     self.message = [NSString stringWithFormat:T(@"Connecting to %@…"), ip];
     if (self.onConnect) self.onConnect(ip, port, ip, YES);
 }
@@ -980,7 +993,11 @@ static NSString *signedUntil(void) {
 }
 
 - (void)setMessage:(NSString *)message { [self say:message failed:NO]; }
-- (void)fail:(NSString *)reason { [self say:reason failed:YES]; }
+- (void)fail:(NSString *)reason {
+    _byAddress = _dialedAddress; // the menu may have been closed or the page left and opened again meanwhile
+    _dialedAddress = NO;
+    [self say:reason failed:YES];
+}
 
 - (void)say:(NSString *)message failed:(BOOL)failed {
     if (failed == _failed && (message == _message || [message isEqualToString:_message])) return;
@@ -1004,7 +1021,7 @@ static NSString *signedUntil(void) {
 - (void)setConnected:(BOOL)connected {
     if (connected == _connected) return;
     _connected = connected;
-    if (connected) _byAddress = NO;
+    if (connected) _byAddress = _dialedAddress = NO;
     [_trail removeAllObjects];
     if (!connected && _page == IPDMenuManual && !self.hidden) [_trail addObject:@(IPDMenuComputers)]; // an address is being typed: it stays
     else _page = connected ? IPDMenuHome : IPDMenuComputers;
