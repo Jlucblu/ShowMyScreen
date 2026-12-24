@@ -52,14 +52,6 @@ pub fn devices() -> Vec<(String, String)> {
     SEC.get().map(|s| s.devices()).unwrap_or_default()
 }
 
-/// This computer's user calls an iPad: one declined or forgotten a moment ago may ask to pair again.
-#[allow(dead_code)]
-pub fn ask_again() {
-    if let Some(s) = SEC.get() {
-        s.ask_again();
-    }
-}
-
 /// Forgets a paired device: it has to pair again. Its Wi-Fi session ends (Hub::end_forgotten); one over the cable goes
 /// on, since the cable needs no pairing.
 #[allow(dead_code)]

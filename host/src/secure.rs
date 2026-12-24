@@ -7,7 +7,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod ffi {
     extern "C" {
@@ -33,9 +33,8 @@ const TAG: usize = 16;
 /// Pairing waits for a person on each side.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// After a no, or Forget, an iPad that still knows this computer is refused without a question for this long: it returns
-/// by itself every few seconds, and would put the question up again each time.
-const QUIET: Duration = Duration::from_secs(60);
+/// A yes sooner than this comes from an iPad that knows this computer: typing the code in takes longer.
+const NO_CODE_TYPED: Duration = Duration::from_secs(1);
 
 fn timed_out(e: &anyhow::Error) -> bool {
     matches!(e.downcast_ref::<io::Error>().map(|e| e.kind()), Some(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut))
@@ -336,8 +335,6 @@ pub struct Security {
     pub name: String,
     dir: PathBuf,
     trusted: Mutex<Vec<([u8; 32], String)>>,
-    /// devices declined or forgotten here a moment ago (QUIET)
-    declined: Mutex<Vec<([u8; 32], Instant)>>,
     /// --pair: accept new devices without asking in the terminal (the iPad user still confirms)
     pub auto_pair: bool,
 }
@@ -380,7 +377,7 @@ impl Security {
             let h = gethostname::gethostname().to_string_lossy().into_owned();
             h.trim_end_matches(".local").to_string()
         });
-        Ok(Security { pk: public_key(&sk), sk, name, dir, trusted: Mutex::new(trusted), declined: Mutex::default(), auto_pair })
+        Ok(Security { pk: public_key(&sk), sk, name, dir, trusted: Mutex::new(trusted), auto_pair })
     }
 
     pub fn public_key(&self) -> [u8; 32] {
@@ -443,26 +440,7 @@ impl Security {
         let Some((_, name)) = gone.first().cloned() else { return Ok(None) };
         self.save(&kept)?;
         *t = kept;
-        drop(t);
-        for (k, _) in gone {
-            self.decline(k);
-        }
         Ok(Some(name))
-    }
-
-    fn decline(&self, pk: [u8; 32]) {
-        let mut d = self.declined.lock().unwrap();
-        d.retain(|(k, t)| *k != pk && t.elapsed() < QUIET);
-        d.push((pk, Instant::now()));
-    }
-
-    fn declined_lately(&self, pk: &[u8; 32]) -> bool {
-        self.declined.lock().unwrap().iter().any(|(k, t)| k == pk && t.elapsed() < QUIET)
-    }
-
-    /// This computer's user wants an iPad now: any may ask again.
-    pub fn ask_again(&self) {
-        self.declined.lock().unwrap().clear();
     }
 
     /// Runs the handshake after the client's SEC_HELLO; returns the ciphers and the device name.
@@ -511,11 +489,12 @@ impl Security {
         let code = u64::from_be_bytes(sas) % 1_000_000;
 
         let known = self.trusted_name(&c_static).is_some();
-        // An iPad that returns by itself knows this computer and confirms at once; one that asks its user for the
-        // code was picked by hand, and may ask here again right after a no.
+        // An iPad this computer has forgotten may still know it: returning by itself it confirms at once, with no code
+        // asked there. A question here would then let it in with nothing compared (and stay open when it hangs up), so it is
+        // refused without one, and learns by that. An iPad that asks its user for the code takes longer.
         let mut early = None;
-        if !known && !self.auto_pair && self.declined_lately(&c_static) {
-            rx.set_read_timeout_conn(Some(Duration::from_secs(1)))?;
+        if !known && !self.auto_pair {
+            rx.set_read_timeout_conn(Some(NO_CODE_TYPED))?;
             early = match read_frame(&mut **rx) {
                 Ok(f) => Some(f),
                 Err(e) if timed_out(&e) => None,
@@ -523,14 +502,11 @@ impl Security {
             };
             rx.set_read_timeout_conn(Some(HANDSHAKE_TIMEOUT))?;
         }
-        if early.is_some() {
-            eprintln!("'{peer_name}' was declined or forgotten here less than {} s ago: not asking again yet", QUIET.as_secs());
-        }
-        let quiet = early.is_some();
+        let at_once = early.is_some();
         let read = || rx_c.open(early.map_or_else(|| read_frame(&mut **rx), Ok)?);
         let (ours, answer) = while_the_ipad_answers(read, |over| -> Result<_> {
-            let accepted = known || (!quiet && self.ask(c_static, &peer_name, code, over));
-            let given_up = !accepted && !quiet && over.load(Ordering::SeqCst);
+            let accepted = known || (!at_once && self.ask(&peer_name, code, over));
+            let given_up = !accepted && !at_once && over.load(Ordering::SeqCst);
             tx.write_all(&tx_c.seal(h2c::SEC_CONFIRM, &[&[accepted as u8]]))?;
             // The iPad answers at once unless it asks its user for the code: it may have forgotten this computer,
             // which still knows it, or its user is still typing. The code has to be on this screen until then.
@@ -538,6 +514,9 @@ impl Security {
         });
         let (accepted, given_up) = ours.map(|(accepted, given_up, _shown)| (accepted, given_up))?;
         let answer = answer?;
+        if at_once && agrees(&answer) {
+            bail!("'{peer_name}' confirmed without the code: it is not paired here (any more), refused");
+        }
         if !accepted && !given_up {
             bail!("pairing declined on this computer"); // the iPad says no too then
         }
@@ -552,7 +531,7 @@ impl Security {
     }
 
     /// `over`: the iPad said no, or went away, meanwhile.
-    fn ask(&self, pk: [u8; 32], peer: &str, code: u64, over: &AtomicBool) -> bool {
+    fn ask(&self, peer: &str, code: u64, over: &AtomicBool) -> bool {
         let Ok(_guard) = PAIRING.try_lock() else {
             eprintln!("another pairing request is waiting for an answer");
             return false;
@@ -569,14 +548,10 @@ impl Security {
                 return false; // nobody here said no: it may ask again at once
             }
             eprintln!("pairing with '{peer}' {}", if ok { "accepted" } else { "declined" });
-            if !ok {
-                self.decline(pk);
-            }
             return ok;
         }
         if !io::stdin().is_terminal() {
             eprintln!("not a terminal: run with --pair to accept new devices");
-            self.decline(pk);
             return false;
         }
         eprint!("pair with '{peer}'? [y/N] ");
@@ -589,6 +564,7 @@ impl Security {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     struct TestDir(PathBuf);
 
@@ -616,10 +592,10 @@ mod tests {
         let mut host = dir.load().unwrap();
         host.auto_pair = true;
         let guard = PAIRING.lock().unwrap();
-        let accepted = host.ask([1; 32], "iPad", 123456, &AtomicBool::new(false));
+        let accepted = host.ask("iPad", 123456, &AtomicBool::new(false));
         drop(guard);
         assert!(!accepted);
-        assert!(host.ask([1; 32], "iPad", 123456, &AtomicBool::new(false)));
+        assert!(host.ask("iPad", 123456, &AtomicBool::new(false)));
     }
 
     /// The question on this computer goes away when the iPad's user gives up, not when the code was right.
@@ -665,20 +641,6 @@ mod tests {
         std::fs::remove_file(dir.0.join("trusted")).unwrap();
         std::fs::create_dir(dir.0.join("trusted")).unwrap();
         assert!(host.forget(&"01".repeat(8)).is_err() && host.is_trusted(&[1; 32]));
-    }
-
-    /// An iPad that still knows this computer returns every few seconds: it must not ask each time.
-    #[test]
-    fn a_declined_or_forgotten_device_does_not_ask_again_at_once() {
-        let dir = TestDir::new();
-        let host = dir.load().unwrap();
-        host.decline([3; 32]);
-        assert!(host.declined_lately(&[3; 32]) && !host.declined_lately(&[4; 32]));
-        host.trust([1; 32], "one").unwrap();
-        host.forget(&"01".repeat(8)).unwrap();
-        assert!(host.declined_lately(&[1; 32]) && host.declined_lately(&[3; 32]));
-        host.ask_again();
-        assert!(!host.declined_lately(&[1; 32]) && !host.declined_lately(&[3; 32]));
     }
 
     #[test]

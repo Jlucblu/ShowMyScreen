@@ -109,7 +109,7 @@ Option on a Mac — and **alt (⌘)** — Alt on Windows and Linux, Command on a
 ## Linux host (GNOME on Wayland)
 
 Uses Mutter's own D-Bus APIs (virtual monitor, input), PipeWire for capture and GStreamer for H.264
-(NVENC on NVIDIA, VA-API on AMD/Intel, x264 otherwise; `IPD_ENCODER=nv|va|x264` picks one). No root and no portal dialogs; the iPad connects over Wi-Fi.
+(NVENC on NVIDIA, VA-API on AMD/Intel, x264 otherwise; `IPD_ENCODER=nvenc|nv|va|x264` picks the first to try, `nv` being NVENC through GStreamer; one that fails gives way to the next. On trial: `openh264` on the CPU, with recovery frames like `nvenc` (needs `libopenh264.so.8`)). No root and no portal dialogs; the iPad connects over Wi-Fi.
 
 ```sh
 sudo apt install libpipewire-0.3-dev libspa-0.2-dev libegl-dev libgles-dev gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-pipewire

@@ -13,8 +13,8 @@ static int failed;
 
 typedef enum {
     Knows,   // confirms at once
-    Forgot,  // asks its user, who presses Pair once the iPad has said yes on a connection that stays
-    Quiet,   // forgot it a moment ago: a yes within a second is refused without a question, else as Forgot
+    Forgot,  // refuses a yes within a second without a question (secure.rs), else asks its user, who presses Pair
+    Older,   // a host before that rule: asks its user, who does not answer
     Declines, // asks its user, who says no
     HangsUp, // goes away while it asks
     Garbles, // answers with something that is not its own
@@ -94,12 +94,13 @@ static void serve(int fd) {
     };
     if (mood == Knows) { answer(YES); if (theyAgree()) comes(fd, 300); return; }
     if (mood == Garbles) { answer(NO); comes(fd, 300); return; }
-    if (mood == Quiet && comes(fd, 1000)) { answer(NO); comes(fd, 300); return; }
+    if (mood == Forgot && comes(fd, 1000)) { answer(NO); comes(fd, 300); return; }
     hostAsked++;
     if (mood == HangsUp) { usleep(1500 * 1000); return; }
     if (mood == Declines) { usleep(1500 * 1000); answer(NO); comes(fd, 300); return; }
+    if (mood == Older) { comes(fd, 1); usleep(6500 * 1000); return; }
     if (!theyAgree()) { answer(NO); return; }
-    if (comes(fd, 2500)) return; // hung up: the question here is over
+    usleep(1000 * 1000);
     answer(YES);
     comes(fd, 300);
 }
@@ -129,7 +130,7 @@ static void *acceptLoop(void *x) {
 - (id)ipdClientPairingRequestFrom:(NSString *)host code:(NSString *)code forgotten:(BOOL)forgotten reply:(void (^)(BOOL))reply {
     self.asked++;
     self.askedForgotten += forgotten;
-    if (!self.silent) dispatch_async(dispatch_get_main_queue(), ^{ reply(self.says); });
+    if (!self.silent) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ reply(self.says); }); // typing takes a while
     return self;
 }
 @end
@@ -171,20 +172,18 @@ int main(void) {
             Screen *s = run(Knows, YES, byUser, NO, NO, 5);
             CHECK(s.connected == 1 && !s.asked && !s.refused && connections == 1);
         }
-        for (int byUser = 0; byUser < 2; byUser++) { // forgotten: the code is asked for, an automatic return hangs up first
-            Screen *s = run(Forgot, YES, byUser, YES, NO, 10);
-            CHECK(s.connected == 1 && s.asked == 1 && s.askedForgotten == 1 && !s.refused && trusted());
-            CHECK(connections == (byUser ? 1 : 2));
+        { // forgotten: an automatic return learns it without a question on either side
+            Screen *s = run(Forgot, YES, NO, YES, NO, 5);
+            CHECK(!s.connected && !s.asked && !hostAsked && connections == 1);
+            CHECK(s.refused == 1 && s.refusedKey.length == 64 && [s.failure containsString:@"forgotten"]);
+            s = run(Forgot, YES, YES, YES, NO, 10); // a pick by hand asks for the code
+            CHECK(s.connected == 1 && s.askedForgotten == 1 && hostAsked == 1 && !s.refused && trusted());
+            s = run(Forgot, YES, YES, NO, NO, 10); // and the iPad's user says no
+            CHECK(!s.connected && s.asked == 1 && s.refused == 1 && [s.failure containsString:@"forgotten"]);
         }
-        for (int byUser = 0; byUser < 2; byUser++) { // and the iPad's user says no
-            Screen *s = run(Forgot, YES, byUser, NO, NO, 10);
-            CHECK(!s.connected && s.asked == 1 && s.refused == 1 && s.refusedKey.length == 64 && [s.failure containsString:@"forgotten"]);
-        }
-        { // just forgotten there: an automatic return learns it without a question on either side
-            Screen *s = run(Quiet, YES, NO, YES, NO, 5);
-            CHECK(!s.connected && !s.asked && !hostAsked && connections == 1 && s.refused == 1 && [s.failure containsString:@"forgotten"]);
-            s = run(Quiet, YES, YES, YES, NO, 10); // a pick may pair again at once
-            CHECK(s.connected == 1 && s.askedForgotten == 1 && hostAsked == 1);
+        { // an older host asks its user although no code was typed in here: no session comes of it
+            Screen *s = run(Older, YES, NO, YES, NO, 6);
+            CHECK(!s.connected && !s.asked && !s.refused && connections == 1);
         }
         { // the computer's user says no while the code is being typed
             Screen *s = run(Declines, YES, YES, YES, YES, 5);

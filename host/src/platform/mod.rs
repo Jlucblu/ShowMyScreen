@@ -399,6 +399,10 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{advertise, create_display, is_app_bundle, now_us, run_app, run_main_loop, start_app_mode, start_audio};
 #[cfg(target_os = "linux")]
+mod linux_h264;
+#[cfg(target_os = "linux")]
+mod linux_nvenc;
+#[cfg(target_os = "linux")]
 mod linux_app;
 #[cfg(target_os = "linux")]
 pub use linux_app::log_to_file;

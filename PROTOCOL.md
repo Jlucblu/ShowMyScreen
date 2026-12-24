@@ -95,10 +95,10 @@ again when the client's SEC_CONFIRM takes longer than 1 s, until it arrives. A
 SEC_CONFIRM with 0, or the end of the connection, may come while the client's user is still typing: the client then drops its
 question. So does the host while its own user is asked: the client declines after a third wrong code.
 
-A client that knows the host expects its SEC_CONFIRM right after SEC_NONCE. Silence for 1 s means that the host does not know the client any more and
-is asking its user: the client then asks for the code as well, before its own SEC_CONFIRM. Only an automatic return confirms
-first, because a host refuses it by that without a question for a minute after a no or Forget; if the host is silent, the client hangs up and connects again
-to ask for the code. SEC_CONFIRM with 0 from a host the client knows, or its own user's no to that code, ends the pairing on the client's side too.
+A host that does not know the client waits 1 s before it asks its user. A SEC_CONFIRM with 1 within that time comes from a client that knows
+the host and has asked for no code: the host answers 0 without a question. The client then ends the pairing on its side too. A client returning
+by itself confirms at once. One whose user picked the host, or that was knocked on, first waits for the host's SEC_CONFIRM, which a host that knows
+it sends right after SEC_NONCE; after 1 s of silence it asks its user for the code, as with a new host.
 
 The host commits to n_h before it sees n_c, so a man in the middle cannot grind
 its keys to make the codes on both screens match. Both sides then remember the peer's static key.
@@ -142,13 +142,14 @@ it. It asks at most every 300 ms, and again only while video arrives with no key
 ## Recovery frames (long-term references)
 
 A lost frame used to cost a keyframe — the largest frame, the most likely to be hit by the next burst of
-loss. An encoder with long-term references (VideoToolbox on macOS) marks one now and then; the host
+loss. An encoder with long-term references (VideoToolbox on macOS, on Linux NVENC, or OpenH264 when chosen) marks one now and then; the host
 tells it which of them the client has shown (FRAME_SHOWN). For a client that set HELLO flags bit 2,
 KEYFRAME_REQ then makes the next frame a **recovery frame** (flags bit 2): a P-frame that refers only to
 such a shown reference. It ends the client's wait like a keyframe and, complete, may jump older gaps. A
 client whose decoder was reset (display layer failed or flushed, back from the background, new session)
 sends KEYFRAME_REQ with payload 1 and waits for a real keyframe. host/macos/ltr-check.sh checks the
-encoder: a decoder that missed five frames reproduces the recovery frame and the frames after it.
+encoder: a decoder that missed five frames reproduces the recovery frame and the frames after it. On Linux the tests of
+linux_h264.rs do the same, with frames lost anywhere.
 
 ## UDP input (network sessions)
 

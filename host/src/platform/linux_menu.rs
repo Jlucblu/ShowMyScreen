@@ -417,7 +417,6 @@ impl Menu {
         match act {
             Act::Knock(name) => {
                 if let Some(f) = lock(&self.found).iter().find(|f| f.name == name) {
-                    crate::knock::ask_again();
                     crate::knock::request(crate::knock::Knock { addr: f.addr.clone(), port: f.port, name });
                 }
             }

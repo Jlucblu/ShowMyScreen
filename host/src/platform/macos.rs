@@ -676,7 +676,6 @@ fn mac_keycode(hid: u16) -> Option<u16> {
 /// "Show on iPad" was picked: connect to that iPad.
 #[no_mangle]
 pub extern "C" fn ipd_rust_knock(addr: *const c_char, port: u16, name: *const c_char) {
-    crate::knock::ask_again();
     crate::knock::request(crate::knock::Knock { addr: from_c(addr), port, name: from_c(name) });
 }
 

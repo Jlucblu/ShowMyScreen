@@ -17,6 +17,15 @@ On the Mac, in this order (decided 2026-12-22); the Windows and Linux hosts are 
 4. **iOS 9.3.x with iPad 2, mini and iPad 3:** built into the same app, not tried on a device (there is none).
    With one: decode-bench first (is 60 fps steady, does the iPad 3 take more than 1152×864), then the cable,
    Wi-Fi, sound, gestures, the keyboard, sleep and reconnecting.
+5. **Updates through the GitHub releases** (asked for 2026-12-24; best in the first release: a version without the check never
+   hears of the next one). The host asks `api.github.com/repos/Jlucblu/ShowMyScreen/releases/latest` at start and once a day (drafts
+   and pre-releases are left out there; 60 requests an hour from one address without an account; a User-Agent is required: the
+   program's name, nothing about the user), compares the version with its own and shows "Version X is out…" in the menu, which opens
+   the release's page. Off in the menu; no answer: silence. The comparison and the menu item are common code, the request is each system's
+   own (the host has no TLS library). The iPad app: the host tells it when it is older than the host's; it is installed from the computer.
+   Installing by itself later, if at all: it needs a check of the signature and, on the Mac, a notarized app.
+   First the releases themselves: there are none yet, and the workflow on a `v*` tag only runs the tests: it has to build and attach the
+   files, or they are added by hand.
 
 On the other machines:
 
@@ -26,13 +35,31 @@ On the other machines:
   at a session's end, float audio → 16-bit, Bonjour through mdns-sd, Windows socket error codes. Not
   built on Windows yet.
 - **Linux after the 2026-12-20 common-code changes**: the live session is done but for a drop mid-drag and a
-  dead cable handing over to Wi-Fi. Level with the macOS host:
-  recovery frames instead of keyframes (the next item, 3). Then the review's
-  findings in the Linux adapter: appsrc `leaky-type=upstream` drops the new frame; fps not capped by the
-  client's max_fps; `failed` not atomic and no bounds on cursor/frame metadata in linux_pw.c; `then_some`
-  unref of NULL in gst.rs; no recovery after a VA-API/x264 error; the RemoteDesktop session left running after
-  a create_display error; gsettings per keystroke and a blocking D-Bus call per pointer move; PrepareForSleep
-  polled; a new monitor dropped when the scale is restored; fixed GstBuffer offsets.
+  dead cable handing over to Wi-Fi. Left from the review of the Linux adapter of 2026-12-18, checked again against the code
+  on 2026-12-24 (by reading; the line numbers are those of `f8d2287`), the most useful first:
+  1. *An error of VA-API or x264 while running* only goes to the log (linux.rs:1013): the encoder is changed for NVENC and
+     OpenH264 alone, so on AMD and Intel the picture stands still and the session goes on. At the end of the stream the loop
+     also turns without a pause. VA-API: the next encoder, as for the others; x264: a few tries, then end the session.
+  2. *Frame and cursor bounds* in linux_pw.c: `maxsize - offset` wraps when the offset is larger, and `chunk->size` and a
+     negative stride are not checked (219-221); the cursor's `bitmap_offset`, `offset` and `stride` are not checked against the
+     size of the metadata (164, 186). A bad buffer is read past its end.
+  3. *A full queue drops the new frame*: `leaky-type=upstream` (linux.rs:561) drops the incoming buffer, `downstream` the oldest
+     (gstappsrc.h); the comment above it wants the latter. An old picture is shown when the encoder is busy.
+  4. *A monitor plugged in during a session is switched off* when the scale is restored: `layout` (linux.rs:1421) takes the saved
+     layout if its monitors are all there, and does not see that there is a new one.
+  5. *Each move of the pointer waits for Mutter's answer* (`Input::call`, linux.rs:1514), and *each typed letter starts
+     `gsettings`* (1629). Send moves without waiting; read the layouts once and follow their changes.
+  6. *`max_fps` of the client is not kept*: `refresh.max(p.fps)` (linux.rs:547). No effect on the iPad 4 (60 on both sides).
+  7. *`then_some` on NULL* in gst.rs:122 and 240: an unref of NULL at every wait without a frame, several times a second on a still
+     screen. `then(|| …)`.
+  8. *`failed`* in linux_pw.c (46, 96, 451) is written and read by two threads: make it atomic.
+  9. *A RemoteDesktop session that was not started yet* cannot be stopped: Mutter answers "Session not started", so an error in
+     `open_cast` before Start (linux.rs:232-291) leaves it until the host ends.
+  10. *Small*: PrepareForSleep asked for twice a second instead of its signal (91); fixed offsets into GstBuffer (gst.rs:264);
+      SPS and PPS copied on every frame (1024).
+
+  Done since the review: the deadlock of `cur` and `applied`, the sound of another output unmuted, a button held after a drop
+  (released by the common code).
 - **Linux: one path for every desktop** (GNOME, KDE, X11, then Sway / Hyprland; planned 2026-12-22). Today
   the screen, capture and input go through Mutter, so only GNOME works. Linux only: macOS and Windows keep
   their own encoders. In order:
@@ -47,14 +74,33 @@ On the other machines:
      frame is right. Then against NVENC on the iPad: sharp text, latency, load. Does not depend on 2.
      Measured 2026-12-22 (Ryzen 7 6800H, 1664×1248 at 60 fps, synthetic picture, per frame): NVENC 2.2–2.3 ms,
      x264 2.5–3.8 ms, OpenH264 2.8–5.2 ms and about 0.8 of a core; scaling from 2560×1920 on the CPU ~5 ms more.
+     Written 2026-12-24 (linux_h264.rs), on with `IPD_ENCODER=openh264`, not the default. The tests lose frames anywhere;
+     the decoder then shows exactly the encoder's picture.
+     First try on the iPad 2026-12-24: the stream was whole, but scrolled text was blurred and left traces for a second.
+     Reproduced (scrolled page, 1408×1056, 8 Mbit/s; PSNR while scrolling / at the stop / size): NVENC 40 / 46 dB / 2.1 MB; as
+     tried 29 dB, and still 28 dB a quarter second after the stop / 3.8 MB; now (quality rate control, QP at most 36) 36 / 42 dB / 4.9 MB. So NVENC stays better
+     for text, at less than half the bits. OpenH264's screen mode finds scrolling (51 dB, 1.8 MB, but 8 ms a frame) and has no
+     recovery frames. The QP limit overshoots low rates (2 Mbit/s: about three times while scrolling), bad on a weak Wi-Fi.
+     **The iPad 4 takes the recovery frames** (2026-12-24, `IPD_TEST_LOSE=5` with `IPD_ENCODER=openh264`: three frames lost
+     every 5 s over UDP, nothing resent): 100 losses in 8 minutes, each repaired by a recovery frame, no keyframe, the
+     picture right after it. 300 ms from the loss to the picture (at most 378), nearly all of it the iPad waiting for resends before
+     it asks. A slight ripple in the picture stays, from OpenH264's compression at 8 Mbit/s. 
+     NVENC called directly (linux_nvenc.rs, NvEncodeAPI 12.0; `IPD_ENCODER=nvenc`) makes recovery frames too: in the same
+     tests one keyframe in 1500 frames with one in twelve lost, the pictures equal bit for bit, a recovery frame ~3 KB where the
+     keyframe has 13 KB (OpenH264: often as large as the keyframe). On the iPad 4 (2026-12-24, `IPD_TEST_LOSE=5`): 52 losses repaired by a recovery
+     frame in 280 ms (at most 358), the picture right, no ripple, text clean after scrolling, the quality switched back and forth.
+     **The default on NVIDIA** since 2026-12-24, with a fallback: an encoder that fails is made anew once, then the next one is
+     taken (NVENC directly, NVENC in GStreamer, VA-API, x264) without ending the session. The way through the computer's memory stays: measured
+     frame by frame (not by throughput, which had said 3.5 ms) it costs under 1 ms, ~8.4 against ~7.7 ms, and handing the picture over
+     within the card (CUDA) is no faster than the download (4.9 against 4.5 ms). Not done: scaling on the CPU when OpenGL is there but fails.
   4. *Screen and capture through `evdi` in the host*, switched on by hand; the Mutter path stays.
   5. *Input through `uinput`*: touches, scrolling, keys. It sends key codes only: layouts and emoji need
      their own solution.
   6. *Other desktops*: KDE, X11, then Sway or Hyprland. Then decide what is the default and whether the
      Mutter code goes; NVENC and VA-API stay until the measurements of 3.
   7. *Installation*: a package with the module and the rights for `uinput`, a dependency check at start-up.
-- **A host that forgot the iPad** (the client's part is written, 2026-12-24): to check on the iPad with the Mac and Linux. After Forget on
-  the computer: the automatic return, a pick by hand right after it and one over a minute later, Cancel on either side.
+- **A host that forgot the iPad** (2026-12-24; done with the Mac): to check with the Linux host once it is updated: after Forget and over a minute the
+  automatic return brings up no question on the computer; Cancel on either side; a new iPad.
 - **Linux capture latency** (the Mutter path): DMA-BUF frames from PipeWire into OpenGL with the cursor drawn there
   (~3 ms less; today the frame is copied through the CPU). Laptops without NVIDIA use VA-API.
 

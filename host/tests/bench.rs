@@ -119,6 +119,10 @@ impl Bench {
     }
 
     fn start_with(name: &str, extra: &[&str]) -> Bench {
+        Bench::start_env(name, extra, &[])
+    }
+
+    fn start_env(name: &str, extra: &[&str], env: &[(&str, &str)]) -> Bench {
         let dir = std::env::temp_dir().join(format!("ipd-bench-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut host = Command::new(env!("CARGO_BIN_EXE_ipd-host"))
@@ -128,6 +132,7 @@ impl Bench {
             .env("HOME", &dir)
             .env("XDG_CONFIG_HOME", dir.join("config"))
             .env("APPDATA", &dir)
+            .envs(env.iter().copied())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -260,6 +265,16 @@ fn lost_datagrams_never_break_the_picture() {
     v.no_gap_over(1500);
 }
 
+/// The test mode for the iPad: the host loses whole frames and a recovery frame brings the picture back.
+#[test]
+fn frames_lost_on_purpose_are_repaired_by_recovery_frames() {
+    let b = Bench::start_env("lose", &["--pair"], &[("IPD_TEST_LOSE", "1")]);
+    let v = b.verdict(b.probe(b.port, &["--seconds", "8", "--udp"]));
+    v.good(150);
+    v.no_gap_over(1500);
+    assert!(v.get("recoveries") >= 3 && v.all.contains("the iPad shows the recovery frame"), "{}", v.all);
+}
+
 #[test]
 fn a_silent_link_ends_neither_the_session_nor_the_picture() {
     let b = Bench::start("silence");
@@ -360,20 +375,21 @@ fn a_pairing_nobody_confirms_shows_nothing() {
     assert!(!all.contains("capture started"), "{all}");
 }
 
-/// After a no, an iPad that returns by itself (it confirms at once) is refused quietly; one whose user picked this
-/// computer and types the code in (its answer takes a while) may ask again.
+/// An iPad this computer does not know, but which knows it, confirms at once: nobody typed a code there, so nobody is asked
+/// here, the first time or later. One whose user types the code in (its answer takes a while) does ask.
 #[test]
-fn after_a_no_only_an_ipad_picked_by_hand_asks_again() {
+fn only_an_ipad_that_asks_for_the_code_brings_up_the_question() {
     let b = Bench::start_with("picked", &[]);
     let asked = || b.log().matches("pairing request from").count();
-    b.end(b.probe(b.port, &["--seconds", "3"]));
-    assert_eq!(asked(), 1, "{}", b.log());
-    let (ok, all) = b.end(b.probe(b.port, &["--seconds", "3"]));
-    assert!(!ok && all.contains("not asking again yet"), "{all}");
-    assert_eq!(asked(), 1, "{all}");
+    for _ in 0..2 {
+        let (ok, all) = b.end(b.probe(b.port, &["--seconds", "3"]));
+        assert!(!ok && all.contains("the host declined pairing"), "{all}");
+        b.wait_for("confirmed without the code");
+        assert_eq!(asked(), 0, "{all}");
+    }
     let (ok, all) = b.end(b.probe(b.port, &["--seconds", "3", "--slow-confirm", "2"]));
     assert!(!ok, "{all}");
-    assert_eq!(asked(), 2, "{all}");
+    assert_eq!(asked(), 1, "{all}");
 }
 
 /// An iPad that forgot this computer asks for its code: the host, which still knows the iPad, has to show one.

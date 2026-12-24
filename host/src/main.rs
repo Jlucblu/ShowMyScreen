@@ -16,6 +16,7 @@ mod protocol;
 mod retry;
 mod secure;
 mod session;
+mod test_loss;
 mod udp;
 mod usbmux;
 

@@ -173,6 +173,11 @@ impl UdpTx {
         Ok(())
     }
 
+    /// The test mode loses this frame: it is not resent either.
+    pub fn forget(&mut self, frame_id: u32) {
+        self.cache.retain(|(id, _)| *id != frame_id);
+    }
+
     /// An empty datagram that tells the client UDP gets through.
     pub fn send_probe(&mut self) -> io::Result<()> {
         self.send_body(&[KIND_PROBE])

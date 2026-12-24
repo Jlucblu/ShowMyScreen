@@ -3,12 +3,28 @@
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
 ### 2026-12-24
-- **The iPad learns that the computer has forgotten it (client).** It still knew the computer, so it asked for no code, agreed at
-  once and only said "Connecting": the computer's user pressed Pair with nothing compared. A computer that knows the iPad confirms at once; when it is
-  silent for a second, the iPad now says that it was forgotten and asks for the code. If either user says no, the iPad drops its side of the
-  pairing too: the computer is "New" in the list, and the automatic return, which dialed every few seconds, stops. An automatic return in the
-  minute after Forget learns it without a question on the computer; later the computer's question comes up, goes after a second and
-  comes back with the code to type. No change in the hosts. Tested against a stand-in host (test_forgotten); not on the iPad yet.
+- **No pairing without the code (all hosts, client).** An iPad the computer had forgotten still knew the computer and said yes at once, with no
+  code asked. The computer's question came up all the same: Pair let the iPad in with nothing compared, and the question stayed for up to 110 s
+  after the iPad had hung up. A yes within a second is now refused without a question, always and not only for a minute after a no or Forget;
+  that pause is gone. With a new iPad the computer's question comes up a second later than before. With `--pair` nothing changes.
+- **The iPad learns that the computer has forgotten it (client).** Returning by itself, it says so at once, drops its side of the pairing and
+  stops dialing (it dialed every few seconds); the computer is "New" in the list, and picking it pairs with the code. If the iPad has not noticed yet
+  and its user picks the computer, it asks for the code after a second without an answer. Tried on the iPad 4 with the Mac, both new: an automatic return
+  after Forget brings up no question, Cancel on either side closes the other's, pairing again works. The Linux host is not tried yet. An older host still brings up its question on an automatic return.
+- **Recovery frames from NVENC (Linux host), the default on NVIDIA.** The host calls the encoder directly, with long-term references,
+  which GStreamer does not offer. In the tests, with frames lost anywhere, the pictures after a recovery frame are equal bit for bit and it is
+  about a quarter of a keyframe. Tried on the iPad 4: 52 losses made on purpose, the picture right after each, sharp and without the
+  ripple of OpenH264. Under 1 ms a frame slower than through GStreamer (`IPD_ENCODER=nv` goes back to that).
+- **An encoder that fails is replaced (Linux host).** It is made anew once, then the next one goes on in the same session: NVENC, NVENC through
+  GStreamer, VA-API, x264. Until now only GStreamer's NVENC had a fallback.
+- **Recovery frames on Linux, on trial (host).** `IPD_ENCODER=openh264` encodes on the CPU through OpenH264 with long-term
+  references: after a loss the next frame refers only to a picture the iPad has shown, instead of a whole keyframe, on any graphics card
+  (OpenGL scales). In the tests frames are lost anywhere, one in twelve, and the decoder then shows exactly the
+  encoder's picture; one keyframe in 1500 frames. 3.4 ms a frame at 1664×1248. NVENC stays the default. The first try on the iPad 4 showed blurred text while scrolling and traces of
+  it for a second after; the rate control is another one now and the page is clean at once in the measurements, but NVENC is still
+  sharper at less than half the bits. On the iPad 4 a slight ripple remains.
+  The recovery frames work there: `IPD_TEST_LOSE=5` (new, all hosts) loses three frames every 5 s on purpose, and in 8 minutes a
+  recovery frame brought the picture back all 100 times, without a keyframe.
 - **The pairing question on the computer closes when the iPad gives up (all hosts).** After Cancel or a third wrong code the iPad
   said no at once, but the host did not read it while its own question was open, up to 110 s. Such an iPad may ask again
   at once. Tried with the iPad 4 and the Mac; the Linux part is compiled, not run.

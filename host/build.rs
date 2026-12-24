@@ -63,6 +63,26 @@ fn main() {
             }
         }
         b.compile("ipd_pw");
+        // OpenH264: only its headers are needed, the library is loaded at run time
+        println!("cargo:rerun-if-changed=src/platform/linux_h264.c");
+        cc::Build::new()
+            .file("src/platform/linux_h264.c")
+            .include("../third_party/openh264")
+            .opt_level(2)
+            .flag("-std=gnu11")
+            .flag("-Wall")
+            .flag("-Wno-unused-parameter")
+            .compile("ipd_h264");
+        println!("cargo:rerun-if-changed=src/platform/linux_nvenc.c");
+        cc::Build::new()
+            .file("src/platform/linux_nvenc.c")
+            .include("../third_party/nvenc")
+            .opt_level(2)
+            .flag("-std=gnu11")
+            .flag("-Wall")
+            .flag("-Wno-missing-braces")
+            .flag("-Wno-missing-field-initializers")
+            .compile("ipd_nvenc");
         println!("cargo:rustc-link-lib=pipewire-0.3");
         for lib in ["gstreamer-1.0", "gstapp-1.0", "gstvideo-1.0", "gobject-2.0", "glib-2.0"] {
             println!("cargo:rustc-link-lib=dylib:+verbatim=lib{lib}.so.0");

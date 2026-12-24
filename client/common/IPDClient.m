@@ -606,7 +606,7 @@ static void tuneSocket(int fd) {
             if ([self isSuspended]) { close(fd); break; }
             tuneSocket(fd);
             [self logLater:@"connection accepted (cable or knock)"];
-            [ipdThread(^{ [self handleConnection:fd ticket:NULL expecting:nil redial:nil]; }) start];
+            [ipdThread(^{ [self handleConnection:fd ticket:NULL expecting:nil]; }) start];
         }
 
         pthread_mutex_lock(&_lock);
@@ -654,11 +654,7 @@ static void tuneSocket(int fd) {
         socklen_t ml = sizeof me;
         uint16_t lport = getsockname(fd, (struct sockaddr *)&me, &ml) == 0 ? socketPort(&me) : 0;
         [self logLater:[NSString stringWithFormat:@"dialed %@:%u from port %u (%@)", host, port, lport, byUser ? @"picked" : @"automatic"]];
-        [self handleConnection:fd ticket:&ticket expecting:hostId redial:^int {
-            int e = 0, again = ipd_dial(host.UTF8String, port, 4000, &e);
-            if (again >= 0) tuneSocket(again);
-            return again;
-        }];
+        [self handleConnection:fd ticket:&ticket expecting:hostId];
     }) start];
 }
 
@@ -688,9 +684,9 @@ static void tuneSocket(int fd) {
 
 typedef enum { IPDRefusedNot, IPDRefusedBackground, IPDRefusedForgotten, IPDRefusedOvertaken } IPDRefusal;
 
-// How a handshake ended. Asks: the computer does not know this iPad any more and is asking its user (automatic dials
-// only). Forgotten, Refused: it does not know this iPad and one of the users said no; Forgotten: the iPad did know it.
-typedef enum { IPDHandFailed, IPDHandDone, IPDHandAsks, IPDHandForgotten, IPDHandRefused } IPDHand;
+// How a handshake ended. Forgotten, Refused: the computer does not know this iPad, and it or one of the users said no;
+// Forgotten: the iPad did know it.
+typedef enum { IPDHandFailed, IPDHandDone, IPDHandForgotten, IPDHandRefused } IPDHand;
 
 // A computer that knows this iPad confirms right after its nonce; one that is silent for longer is asking its user (s).
 static const double kKnownAnswersIn = 1;
@@ -771,8 +767,8 @@ static BOOL isLoopbackPeer(int fd) {
     return inTime && accepted;
 }
 
-// ticket: of a dial; NULL for a connection a computer made (cable or knock). redial: connects to the same address again.
-- (void)handleConnection:(int)fd ticket:(const IPDDialTicket *)ticket expecting:(NSString *)hostId redial:(int (^)(void))redial {
+// ticket: of a dial; NULL for a connection a computer made (cable or knock).
+- (void)handleConnection:(int)fd ticket:(const IPDDialTicket *)ticket expecting:(NSString *)hostId {
     const BOOL outgoing = ticket != NULL, byUser = ticket && ticket->user;
     const NSUInteger number = ticket ? ticket->number : 0;
     BOOL usb = !outgoing && isLoopbackPeer(fd);
@@ -820,18 +816,9 @@ static BOOL isLoopbackPeer(int fd) {
         }
     } else {
         IPDHand hand = [self handshake:fd ticket:ticket confirmFirst:outgoing && !byUser tx:&tx rx:&rx hostKey:hostKey hostName:&hostName expecting:hostId];
-        if (hand == IPDHandAsks) {
-            // The computer has our yes already: whoever pressed Pair there now would have compared nothing. Hanging up takes
-            // its question away; on a new connection the iPad asks for the code, as with a new computer.
-            [self logLater:@"the computer does not know this iPad any more: connecting again to pair"];
-            close(fd);
-            usleep(1000 * 1000); // its question needs a moment to go: one at a time there
-            fd = [self stillWanted:ticket] ? redial() : -1;
-            hand = fd < 0 ? IPDHandFailed : [self handshake:fd ticket:ticket confirmFirst:NO tx:&tx rx:&rx hostKey:hostKey hostName:&hostName expecting:hostId];
-        }
         if (outgoing) [self dialOver]; // until here: an automatic dial beside a question would be refused for it
         if (hand != IPDHandDone) {
-            if (fd >= 0) close(fd);
+            close(fd);
             const BOOL forgotten = hand == IPDHandForgotten;
             if ((forgotten || hand == IPDHandRefused) && [self stillWanted:ticket]) {
                 NSString *key = hexOf(hostKey, 32);
@@ -997,8 +984,8 @@ static BOOL isLoopbackPeer(int fd) {
 
 // ---- secure handshake (network connections; see PROTOCOL.md) ----
 
-// confirmFirst: an automatic return tells a computer it knows yes at once. The host tells it by that from a pick by hand, and after
-// a no or Forget there refuses it for a minute without a question (secure.rs, QUIET).
+// confirmFirst: an automatic return tells a computer it knows yes at once. A computer that has forgotten this iPad refuses it by that
+// without a question (secure.rs, NO_CODE_TYPED); the code is asked for once its user picks the computer.
 - (IPDHand)handshake:(int)fd ticket:(const IPDDialTicket *)ticket confirmFirst:(BOOL)confirmFirst tx:(IPDCipher *)tx rx:(IPDCipher *)rx hostKey:(uint8_t[32])hs hostName:(NSString **)hostName expecting:(NSString *)hostId {
     struct timeval longWait = {120, 0}, normal = {5, 0}; // pairing waits for people on both sides, the steps before it for nobody
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &normal, sizeof normal);
@@ -1091,15 +1078,16 @@ static BOOL isLoopbackPeer(int fd) {
         };
 
         const BOOL known = [IPDSecure.shared trustedNameForKey:hs] != nil, confirmed = known && confirmFirst;
-        if (confirmed) ok = [self stillWanted:ticket] && confirm(YES);
         BOOL silent = NO; // the iPad knows the computer, the computer does not know the iPad
-        if (known && ok) {
+        if (known && !confirmed) {
             const double until = nowSec() + kKnownAnswersIn;
             while (!over() && !answered && nowSec() < until) poll(&(struct pollfd){.fd = fd, .events = POLLIN}, 1, 50);
             silent = !answered && !gone;
         }
         if (confirmed) {
-            hand = !ok ? IPDHandFailed : silent ? IPDHandAsks : hostAccepts ? IPDHandDone : hostRefuses ? IPDHandForgotten : IPDHandFailed;
+            // nobody is asked on either side: no answer within the usual 5 s is a lost connection
+            if ([self stillWanted:ticket] && confirm(YES) && readFully(fd, r, sizeof reply)) openReply();
+            hand = hostAccepts ? IPDHandDone : hostRefuses ? IPDHandForgotten : IPDHandFailed;
         } else {
             NSString *name = *hostName;
             NSString *codeText = [NSString stringWithFormat:@"%03u %03u", code / 1000, code % 1000];
@@ -1132,7 +1120,7 @@ static BOOL isLoopbackPeer(int fd) {
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &normal, sizeof normal);
     if (hand != IPDHandDone) {
         ipd_cipher_wipe(tx); ipd_cipher_wipe(rx);
-        if (hand != IPDHandAsks) [self log:hand == IPDHandForgotten ? @"not connected: the computer does not know this iPad any more" : @"secure handshake failed or declined"];
+        [self log:hand == IPDHandForgotten ? @"not connected: the computer does not know this iPad any more" : @"secure handshake failed or declined"];
     }
     return hand;
 }

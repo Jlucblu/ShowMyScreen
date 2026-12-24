@@ -6,6 +6,8 @@
 //!   GStreamer: appsrc → VA-API scaler + H.264 encoder (x264 as a fallback) → appsink;
 //! - system audio: the default sink's monitor through PipeWire, muted locally with wpctl.
 use super::gst::{self, Element, Pipeline};
+use super::linux_h264::{self, RefEncoder};
+use super::linux_nvenc;
 use super::ScrollPhase;
 use super::{AudioCapture, AudioPacket, Display, DisplayOptions, Event, MouseButton, PointerAction, Sink, Stream, StreamParams};
 use anyhow::{anyhow, bail, Context, Result};
@@ -388,19 +390,86 @@ fn canvas((w, h): (u32, u32), (sw, sh): (u32, u32)) -> (u32, u32) {
     }
 }
 
-/// NVENC failed once in this process (no CUDA/GL interop, say): VA-API from then on.
-static NV_FAILED: AtomicBool = AtomicBool::new(false);
+/// The H.264 encoders, the best first.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Enc {
+    /// The NVIDIA card, called from here (linux_nvenc.rs): recovery frames.
+    Nvenc,
+    /// The processor, called from here (linux_h264.rs): recovery frames, on trial.
+    OpenH264,
+    /// The NVIDIA card through GStreamer.
+    Nv,
+    /// AMD and Intel.
+    Va,
+    X264,
+}
 
-/// The H.264 encoder: NVENC when present (NVIDIA: ~3.5 ms for upload, scaling and encoding against
-/// ~12.5 ms on a Radeon 680M), then VA-API (AMD/Intel), otherwise x264. IPD_ENCODER=nv|va|x264 overrides.
-fn encoder_chain(p: &StreamParams) -> String {
-    let want = std::env::var("IPD_ENCODER").unwrap_or_default();
-    let nv = (want.is_empty() || want == "nv")
-        && !NV_FAILED.load(Ordering::SeqCst)
-        && ["nvh264enc", "glupload", "glcolorconvert", "glcolorscale"].iter().all(|e| gst::has_element(e));
-    let va = !nv && want != "x264" && gst::has_element("vah264enc") && gst::has_element("vapostproc");
+impl Enc {
+    /// Called by the pulling thread, not a part of the GStreamer pipeline.
+    fn by_hand(self) -> bool {
+        matches!(self, Enc::Nvenc | Enc::OpenH264)
+    }
+    /// This computer has what it needs.
+    fn here(self) -> bool {
+        let all = |names: &[&str]| names.iter().all(|e| gst::has_element(e));
+        match self {
+            Enc::Nvenc => linux_nvenc::available(),
+            Enc::OpenH264 => linux_h264::available(),
+            Enc::Nv => all(&["nvh264enc", "glupload", "glcolorconvert", "glcolorscale"]),
+            Enc::Va => all(&["vah264enc", "vapostproc"]),
+            Enc::X264 => true,
+        }
+    }
+    fn make(self, w: u32, h: u32, fps: u32, kbps: u32) -> Option<Box<dyn RefEncoder>> {
+        match self {
+            Enc::Nvenc => Some(Box::new(linux_nvenc::Encoder::new(w, h, fps, kbps)?)),
+            Enc::OpenH264 => Some(Box::new(linux_h264::Encoder::new(w, h, fps, kbps)?)),
+            _ => None,
+        }
+    }
+}
+
+type Make = Box<dyn Fn(Enc, u32, u32, u32, u32) -> Option<Box<dyn RefEncoder>> + Send + Sync>;
+
+/// Which encoder is used: the first one that has not failed in this process.
+struct Encoders {
+    order: Vec<Enc>,
+    failed: Mutex<Vec<Enc>>,
+    make: Make,
+}
+
+impl Encoders {
+    /// want: IPD_ENCODER=nvenc|openh264|nv|va|x264, the one to begin with.
+    fn new(want: &str, here: impl Fn(Enc) -> bool, make: Make) -> Encoders {
+        let order: &[Enc] = match want {
+            "" | "nvenc" => &[Enc::Nvenc, Enc::Nv, Enc::Va],
+            "openh264" => &[Enc::OpenH264, Enc::Nvenc, Enc::Nv, Enc::Va],
+            "nv" => &[Enc::Nv, Enc::Va],
+            "va" => &[Enc::Va],
+            _ => &[],
+        };
+        Encoders { order: order.iter().copied().filter(|&e| here(e)).collect(), failed: Mutex::default(), make }
+    }
+    /// This computer's.
+    fn real() -> Arc<Encoders> {
+        static E: OnceLock<Arc<Encoders>> = OnceLock::new();
+        E.get_or_init(|| Arc::new(Encoders::new(&std::env::var("IPD_ENCODER").unwrap_or_default(), Enc::here, Box::new(Enc::make)))).clone()
+    }
+    fn now(&self) -> Enc {
+        let failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        self.order.iter().copied().find(|e| !failed.contains(e)).unwrap_or(Enc::X264)
+    }
+    /// Not used again in this process.
+    fn failed(&self, e: Enc, why: &str) {
+        self.failed.lock().unwrap_or_else(|e| e.into_inner()).push(e);
+        eprintln!("capture: the encoder {e:?} failed ({why}) — going on with {:?}", self.now());
+    }
+}
+
+/// The encoder as a part of the pipeline. NVENC takes ~3.5 ms for upload, scaling and encoding, VA-API ~12.5 ms on a Radeon 680M.
+fn encoder_chain(kind: Enc, p: &StreamParams) -> String {
     let gop = (p.fps * 60).min(1024); // vah264enc allows at most 1024
-    if nv {
+    if kind == Enc::Nv {
         // scaled on the GPU through OpenGL (on the NVIDIA card, like the encoder); RGBA goes into NVENC
         // as is (it converts to YUV itself); no B-frames, a frame comes out as soon as it went in
         format!(
@@ -409,7 +478,7 @@ fn encoder_chain(p: &StreamParams) -> String {
              rc-mode=vbr bitrate={kbps} vbv-buffer-size={cpb} qp-min-i=22 qp-min-p=22 ! video/x-h264,profile=high",
             w = p.width, h = p.height, kbps = p.bitrate_kbps, cpb = p.bitrate_kbps / 2
         )
-    } else if va {
+    } else if kind == Enc::Va {
         // no B-frames, one reference: the iPad shows each frame as soon as it is decoded
         format!(
             "vapostproc ! video/x-raw(memory:VAMemory),width={w},height={h},format=NV12 ! \
@@ -427,19 +496,70 @@ fn encoder_chain(p: &StreamParams) -> String {
     }
 }
 
+/// The picture at the stream's size for these encoders: scaled by any graphics card through OpenGL, without one on the processor.
+fn raw_chain(w: u32, h: u32) -> String {
+    let out = "video/x-raw,format=I420,colorimetry=bt709";
+    if ["glupload", "glcolorconvert", "glcolorscale", "gldownload"].iter().all(|e| gst::has_element(e)) {
+        format!(
+            "glupload ! glcolorconvert ! glcolorscale ! video/x-raw(memory:GLMemory),width={w},height={h},format=RGBA ! \
+             glcolorconvert name=enc ! video/x-raw(memory:GLMemory),format=I420,colorimetry=bt709 ! gldownload ! {out}"
+        )
+    } else {
+        format!("videoconvertscale name=enc ! {out},width={w},height={h}")
+    }
+}
+
+/// What the session asks of the encoder on the processor; the thread that encodes takes it before the next frame.
+#[derive(Default)]
+struct Asked {
+    key: AtomicBool,
+    recovery: AtomicBool,
+    shown: Mutex<Vec<i64>>,
+    /// the iPad has a picture to go on from
+    can_recover: AtomicBool,
+}
+
+impl Asked {
+    fn recovery(&self) -> bool {
+        let can = self.can_recover.load(Ordering::SeqCst) && !self.key.load(Ordering::SeqCst);
+        if can { &self.recovery } else { &self.key }.store(true, Ordering::SeqCst);
+        can
+    }
+    /// Passes it on, encodes, and notes what can be asked for next.
+    fn encode(&self, e: &mut dyn RefEncoder, yuv: &[u8], ms: i64) -> Option<linux_h264::Encoded> {
+        for t in std::mem::take(&mut *self.shown.lock().unwrap_or_else(|e| e.into_inner())) {
+            e.ack(t);
+        }
+        if self.recovery.swap(false, Ordering::SeqCst) {
+            e.request_recovery();
+        }
+        if self.key.swap(false, Ordering::SeqCst) {
+            e.request_keyframe();
+        }
+        let f = e.encode(yuv, ms);
+        self.can_recover.store(e.can_recover(), Ordering::SeqCst);
+        f
+    }
+}
+
 impl Display for LinuxDisplay {
     fn start_stream(&self, p: &StreamParams, sink: Arc<Sink>) -> Result<Box<dyn Stream>> {
         let (fps, params) = (self.s.refresh.max(p.fps), *p);
         // frames come from linux_pw.c at most fps a second (the framerate in the caps is what the
         // encoder spreads the bitrate over); a frame that finds the encoder busy replaces the queued one
-        let describe = move |kbps: u32, (width, height): (u32, u32), px: (u32, u32)| {
+        let describe = move |kind: Enc, kbps: u32, (width, height): (u32, u32), px: (u32, u32)| {
             let (cw, ch) = canvas(px, (width, height));
+            let rest = if kind.by_hand() {
+                format!("{} ! appsink name=sink sync=false max-buffers=1 drop=true", raw_chain(width, height))
+            } else {
+                format!(
+                    "{} ! h264parse ! video/x-h264,stream-format=avc,alignment=au ! appsink name=sink sync=false max-buffers=4",
+                    encoder_chain(kind, &StreamParams { bitrate_kbps: kbps, width, height, ..params })
+                )
+            };
             format!(
                 "appsrc name=src is-live=true format=time do-timestamp=true max-buffers=1 leaky-type=upstream \
-                 caps=video/x-raw,format=BGRx,width={cw},height={ch},framerate={fps}/1 ! {enc} ! \
-                 h264parse ! video/x-h264,stream-format=avc,alignment=au ! \
-                 appsink name=sink sync=false max-buffers=4",
-                enc = encoder_chain(&StreamParams { bitrate_kbps: kbps, width, height, ..params })
+                 caps=video/x-raw,format=BGRx,width={cw},height={ch},framerate={fps}/1 ! {rest}"
             )
         };
         let start = || {
@@ -447,7 +567,7 @@ impl Display for LinuxDisplay {
                 let n = self.s.shown();
                 PwSource { node: n.cast.node, w: n.px.0, h: n.px.1, fps, screen: n.mirror.is_some() }
             };
-            Ok::<_, anyhow::Error>((Arc::new(Capture::start(Box::new(describe), source, p.bitrate_kbps, (p.width, p.height))?), source))
+            Ok::<_, anyhow::Error>((Arc::new(Capture::start(Encoders::real(), Box::new(describe), source, p.bitrate_kbps, (p.width, p.height))?), source))
         };
         let mut before = snapshot(&self.s.conn);
         let new = {
@@ -580,11 +700,12 @@ fn watch_monitors(s: &Screens, capture: &Capture, logical: &Mutex<(f64, f64)>, s
     }
 }
 
-type Describe = Box<dyn Fn(u32, (u32, u32), (u32, u32)) -> String + Send + Sync>;
+type Describe = Box<dyn Fn(Enc, u32, (u32, u32), (u32, u32)) -> String + Send + Sync>;
 
 /// The capture + encoder pipeline, rebuilt on demand (see restart).
 struct Capture {
-    /// the pipeline for a bitrate (kbit/s), a stream size and the monitor's size
+    encoders: Arc<Encoders>,
+    /// the pipeline for an encoder, a bitrate (kbit/s), a stream size and the monitor's size
     describe: Describe,
     /// the monitor's stream; a change is taken up by the next rebuild
     source: Mutex<PwSource>,
@@ -593,13 +714,12 @@ struct Capture {
     kbps: std::sync::atomic::AtomicU32,
     /// the bitrate the encoder has now, and when it was set
     applied: Mutex<(u32, Instant)>,
-    /// the encoder restarts its sequence on a bitrate change (VA-API)
-    restarts_on_change: bool,
     cur: Mutex<Running>,
     /// set by restart(), acted on by the pulling thread between frames
     rebuild: AtomicBool,
     /// another monitor is being shown: a source that fails meanwhile is the switch's matter
     switching: AtomicBool,
+    asked: Asked,
 }
 
 struct Running {
@@ -608,8 +728,9 @@ struct Running {
     pipe: Arc<Pipeline>,
     enc: Arc<Element>,
     sink: Arc<Element>,
-    /// the encoder is NVENC
-    nv: bool,
+    kind: Enc,
+    /// the pipeline gives raw pictures of this size and the pulling thread encodes them (linux_h264.rs)
+    soft: Option<(u32, u32, u32)>,
     /// the PipeWire node it shows
     node: u32,
 }
@@ -706,7 +827,16 @@ fn source_error(e: &anyhow::Error) -> bool {
 }
 
 impl Capture {
-    fn launch(desc: &str, source: PwSource, size: (u32, u32)) -> Result<Running> {
+    fn launch(encoders: &Encoders, describe: &Describe, source: PwSource, kbps: u32, size: (u32, u32)) -> Result<Running> {
+        loop {
+            let kind = encoders.now();
+            match Self::launch_with(kind, &describe(kind, kbps, size, (source.w, source.h)), source, size) {
+                Err(e) if kind != Enc::X264 && !source_error(&e) => encoders.failed(kind, &format!("{e:#}")),
+                r => return r,
+            }
+        }
+    }
+    fn launch_with(kind: Enc, desc: &str, source: PwSource, size: (u32, u32)) -> Result<Running> {
         let pipe = Arc::new(Pipeline::launch(desc)?);
         let enc = Arc::new(pipe.by_name("enc").ok_or_else(|| anyhow!("no encoder element"))?);
         let sink = Arc::new(pipe.by_name("sink").ok_or_else(|| anyhow!("no appsink"))?);
@@ -714,32 +844,21 @@ impl Capture {
         // no waiting for PLAYING: the sink prerolls only on the first frame, which comes from PipeWire next
         pipe.play(Duration::ZERO)?;
         let pw = PwStream::start(source, src, size)?;
-        Ok(Running { pw, pipe, enc, sink, nv: desc.contains("nvh264enc"), node: source.node })
+        Ok(Running { pw, pipe, enc, sink, kind, soft: kind.by_hand().then_some((size.0, size.1, source.fps)), node: source.node })
     }
-    fn start(describe: Describe, source: PwSource, kbps: u32, size: (u32, u32)) -> Result<Capture> {
-        let px = (source.w, source.h);
-        let mut desc = describe(kbps, size, px);
-        let r = match Self::launch(&desc, source, size) {
-            Err(e) if desc.contains("nvh264enc") && !source_error(&e) => {
-                eprintln!("capture: NVENC unavailable ({e:#}) — using VA-API");
-                NV_FAILED.store(true, Ordering::SeqCst);
-                desc = describe(kbps, size, px);
-                Self::launch(&desc, source, size)?
-            }
-            r => r?,
-        };
-        // VA-API (also after an NVENC fallback); x264 and NVENC change the rate in place
-        let restarts_on_change = !desc.contains("x264enc");
+    fn start(encoders: Arc<Encoders>, describe: Describe, source: PwSource, kbps: u32, size: (u32, u32)) -> Result<Capture> {
+        let r = Self::launch(&encoders, &describe, source, kbps, size)?;
         Ok(Capture {
+            encoders,
             describe,
             source: Mutex::new(source),
             size: Mutex::new(size),
             kbps: kbps.into(),
             applied: Mutex::new((kbps, Instant::now())),
-            restarts_on_change,
             cur: Mutex::new(r),
             rebuild: AtomicBool::new(false),
             switching: AtomicBool::new(false),
+            asked: Asked::default(),
         })
     }
     fn restart(&self) {
@@ -784,11 +903,11 @@ impl Capture {
         let r = self.cur.lock().unwrap_or_else(|e| e.into_inner());
         let mut a = self.applied.lock().unwrap_or_else(|e| e.into_inner());
         let want = self.kbps.load(Ordering::SeqCst);
-        if a.0 == want {
-            return;
+        if a.0 == want || r.soft.is_some() {
+            return; // (the thread that encodes sees the new rate itself)
         }
         let sharp_drop = (want as u64) * 100 <= (a.0 as u64) * 60 && a.1.elapsed() > Duration::from_secs(3);
-        if self.restarts_on_change && !r.nv && !keyframe_coming && !sharp_drop {
+        if r.kind == Enc::Va && !keyframe_coming && !sharp_drop {
             return;
         }
         r.enc.set_uint("bitrate", want);
@@ -806,8 +925,11 @@ impl Capture {
             r.pw.kick();
         }
     }
-    fn uses_nv(&self) -> bool {
-        self.cur.lock().unwrap_or_else(|e| e.into_inner()).nv
+    fn soft(&self) -> Option<(u32, u32, u32)> {
+        self.cur.lock().unwrap_or_else(|e| e.into_inner()).soft
+    }
+    fn kind(&self) -> Enc {
+        self.cur.lock().unwrap_or_else(|e| e.into_inner()).kind
     }
     fn running(&self) -> (Arc<Pipeline>, Arc<Element>, Arc<Element>) {
         let r = self.cur.lock().unwrap_or_else(|e| e.into_inner());
@@ -825,7 +947,7 @@ impl Capture {
         let kbps = self.kbps.load(Ordering::SeqCst);
         let size = *self.size.lock().unwrap_or_else(|e| e.into_inner());
         let source = *self.source.lock().unwrap_or_else(|e| e.into_inner());
-        match Self::launch(&(self.describe)(kbps, size, (source.w, source.h)), source, size) {
+        match Self::launch(&self.encoders, &self.describe, source, kbps, size) {
             Ok(n) => {
                 *r = n;
                 *self.applied.lock().unwrap_or_else(|e| e.into_inner()) = (kbps, Instant::now());
@@ -845,6 +967,11 @@ fn pull_video(capture: &Capture, sink: &Sink, stop: &AtomicBool, dead: &AtomicBo
     let mut force_key = false;
     let mut failing_since: Option<Instant> = None;
     let mut detached = false;
+    let mut soft: Option<(Box<dyn RefEncoder>, u32)> = None; // and the bitrate it has
+    // frames that failed, and good ones since: an encoder that fails is made anew once (the card may have slept), then another is taken
+    const TRIES: u32 = 3;
+    let (mut bad, mut good) = (0, 0);
+    let started = Instant::now();
     while !stop.load(Ordering::SeqCst) {
         if dead.load(Ordering::SeqCst) {
             // end the session (its frame queue closes) so the iPad reconnects to a new display; a
@@ -859,6 +986,7 @@ fn pull_video(capture: &Capture, sink: &Sink, stop: &AtomicBool, dead: &AtomicBo
         }
         if capture.rebuild.load(Ordering::SeqCst) {
             capture.maybe_rebuild();
+            soft = None;
             force_key = true; // a new encoder starts with a keyframe anyway; make sure the session sees it
             // the stream itself is gone when it cannot be reconnected for a while
             if capture.rebuild.load(Ordering::SeqCst) {
@@ -881,8 +1009,9 @@ fn pull_video(capture: &Capture, sink: &Sink, stop: &AtomicBool, dead: &AtomicBo
         let Some(s) = appsink.pull(Duration::from_millis(100)) else {
             if let Some(e) = pipe.error() {
                 eprintln!("capture: {e}");
-                if capture.uses_nv() && !NV_FAILED.swap(true, Ordering::SeqCst) {
-                    eprintln!("capture: NVENC failed — switching to VA-API");
+                let kind = capture.kind();
+                if kind.by_hand() || kind == Enc::Nv {
+                    capture.encoders.failed(kind, "its pipeline");
                     capture.restart();
                 }
             }
@@ -895,7 +1024,54 @@ fn pull_video(capture: &Capture, sink: &Sink, stop: &AtomicBool, dead: &AtomicBo
         if let Some(cfg) = s.codec_data().as_deref().and_then(gst::parse_avcc) {
             last_cfg = Some(cfg);
         }
-        let Some((data, pts, keyframe)) = s.read() else { continue };
+        let Some((mut data, pts, mut keyframe)) = s.read() else { continue };
+        let (mut ltr, mut recovery) = (None, false);
+        if let Some((w, h, fps)) = capture.soft() {
+            let kbps = capture.kbps.load(Ordering::SeqCst);
+            if soft.is_none() {
+                capture.asked.can_recover.store(false, Ordering::SeqCst);
+                soft = (capture.encoders.make)(capture.kind(), w, h, fps, kbps).map(|e| (e, kbps));
+            }
+            let was = bad;
+            let f = match &mut soft {
+                Some((e, rate)) => {
+                    if *rate != kbps {
+                        e.set_bitrate(kbps);
+                        *rate = kbps;
+                    }
+                    let f = capture.asked.encode(e.as_mut(), &data, started.elapsed().as_millis() as i64);
+                    if f.is_some() {
+                        last_cfg = e.config().cloned();
+                    } else {
+                        bad += 1;
+                    }
+                    f
+                }
+                None => {
+                    bad += TRIES;
+                    None
+                }
+            };
+            let Some(f) = f else {
+                good = 0;
+                if bad / TRIES > was / TRIES {
+                    soft = None;
+                }
+                if bad >= 2 * TRIES {
+                    bad = 0;
+                    capture.encoders.failed(capture.kind(), &format!("{w}x{h}"));
+                    capture.restart();
+                } else {
+                    capture.kick(); // a screen that stands still has no next frame
+                }
+                continue;
+            };
+            good += 1;
+            if good >= 60 {
+                bad = 0;
+            }
+            (data, keyframe, ltr, recovery) = (f.data, f.keyframe, f.ltr, f.recovery);
+        }
         if force_key && !keyframe {
             continue; // frames of the old encoder's GOP are useless to the decoder now
         }
@@ -912,7 +1088,7 @@ fn pull_video(capture: &Capture, sink: &Sink, stop: &AtomicBool, dead: &AtomicBo
             (pts, Some(now)) if pts != gst::CLOCK_TIME_NONE => now.saturating_sub(pts) / 1000,
             _ => 0,
         };
-        sink.push_frame(Event::Frame { data, capture_us: now_us().saturating_sub(age_us), keyframe, ltr: None, recovery: false });
+        sink.push_frame(Event::Frame { data, capture_us: now_us().saturating_sub(age_us), keyframe, ltr, recovery });
     }
 }
 
@@ -1009,10 +1185,26 @@ impl Stream for LinuxStream {
         !self.s.dead.load(Ordering::SeqCst)
     }
     fn request_keyframe(&self) {
-        // a keyframe is coming anyway: the moment to apply a deferred bitrate for free
-        self.capture.apply_bitrate(true);
-        self.capture.running().1.force_keyframe();
+        if self.capture.soft().is_some() {
+            self.capture.asked.key.store(true, Ordering::SeqCst);
+        } else {
+            // a keyframe is coming anyway: the moment to apply a deferred bitrate for free
+            self.capture.apply_bitrate(true);
+            self.capture.running().1.force_keyframe();
+        }
         self.capture.kick();
+    }
+    fn request_recovery(&self) -> bool {
+        if self.capture.soft().is_none() {
+            self.request_keyframe();
+            return false;
+        }
+        let small = self.capture.asked.recovery();
+        self.capture.kick();
+        small
+    }
+    fn ack_ltr(&self, token: i64) {
+        self.capture.asked.shown.lock().unwrap_or_else(|e| e.into_inner()).push(token);
     }
     fn set_bitrate(&self, kbps: u32) {
         self.capture.kbps.store(kbps, Ordering::SeqCst);
@@ -1692,15 +1884,110 @@ mod keysym_tests {
         assert_eq!(still_listed::<i32>(None, &names(&["eDP-1", "Meta-0"])), None);
     }
 
+    fn only_x264() -> Arc<Encoders> {
+        Arc::new(Encoders::new("x264", |_| true, Box::new(|_, _, _, _, _| None)))
+    }
+
+    #[test]
+    fn a_failed_encoder_gives_way_to_the_next_one() {
+        let order = |want: &str, here: fn(Enc) -> bool| {
+            let e = Encoders::new(want, here, Box::new(|_, _, _, _, _| None));
+            let mut v = vec![e.now()];
+            while v.last() != Some(&Enc::X264) {
+                e.failed(*v.last().unwrap(), "test");
+                v.push(e.now());
+            }
+            v
+        };
+        assert_eq!(order("", |_| true), [Enc::Nvenc, Enc::Nv, Enc::Va, Enc::X264]);
+        assert_eq!(order("nvenc", |_| true), order("", |_| true));
+        assert_eq!(order("", |e| e == Enc::Va), [Enc::Va, Enc::X264], "no NVIDIA card");
+        assert_eq!(order("openh264", |_| true), [Enc::OpenH264, Enc::Nvenc, Enc::Nv, Enc::Va, Enc::X264]);
+        assert_eq!(order("nv", |_| true), [Enc::Nv, Enc::Va, Enc::X264]);
+        assert_eq!(order("va", |_| true), [Enc::Va, Enc::X264]);
+        assert_eq!(order("x264", |_| true), [Enc::X264]);
+    }
+
+    /// Gives frames until it has given its number of them.
+    struct Dying(u32);
+    impl RefEncoder for Dying {
+        fn request_keyframe(&mut self) {}
+        fn request_recovery(&mut self) -> bool {
+            false
+        }
+        fn can_recover(&self) -> bool {
+            false
+        }
+        fn ack(&mut self, _: i64) {}
+        fn set_bitrate(&mut self, _: u32) {}
+        fn config(&self) -> Option<&(Vec<u8>, Vec<u8>)> {
+            None
+        }
+        fn encode(&mut self, _: &[u8], _: i64) -> Option<linux_h264::Encoded> {
+            self.0 = self.0.checked_sub(1)?;
+            Some(linux_h264::Encoded { data: b"by hand".to_vec(), keyframe: true, ltr: None, recovery: false })
+        }
+    }
+
+    /// What reaches the session while encoders with these numbers of frames are made one after another (then none can be):
+    /// frames made by hand before the first one of x264, whether x264 took over, and how many times an encoder was asked for.
+    fn with_dying(lives: &[u32], broken_pipeline: bool) -> (usize, bool, usize) {
+        let made = Arc::new(Mutex::new((lives.to_vec().into_iter(), 0)));
+        let m = made.clone();
+        let make: Make = Box::new(move |_, _, _, _, _| {
+            let mut m = m.lock().unwrap();
+            m.1 += 1;
+            m.0.next().map(|n| Box::new(Dying(n)) as Box<dyn RefEncoder>)
+        });
+        let encoders = Arc::new(Encoders::new("", |e| e == Enc::Nvenc, make));
+        let describe = move |kind: Enc, kbps: u32, _: (u32, u32), _: (u32, u32)| {
+            let rest = match kind {
+                Enc::Nvenc if broken_pipeline => "nosuchelement name=enc".into(),
+                Enc::Nvenc => "identity name=enc".into(),
+                _ => format!("x264enc name=enc tune=zerolatency bitrate={kbps} ! h264parse ! video/x-h264,stream-format=avc,alignment=au"),
+            };
+            format!("videotestsrc name=src is-live=true ! video/x-raw,format=I420,width=64,height=64,framerate=60/1 ! {rest} ! appsink name=sink sync=false")
+        };
+        let c = Capture::start(encoders, Box::new(describe), PwSource { node: 0, w: 64, h: 64, fps: 60, screen: false }, 8000, (64, 64)).unwrap();
+        let (sink, stop, dead) = (Sink::new(), AtomicBool::new(false), AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1000);
+        sink.attach(tx);
+        let (mut by_hand, mut x264, mut config) = (0, false, false);
+        std::thread::scope(|s| {
+            s.spawn(|| pull_video(&c, &sink, &stop, &dead));
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(10) && !x264 && by_hand < 100 {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Event::Config { .. }) => config = true,
+                    Ok(Event::Frame { data, .. }) if data == b"by hand" => by_hand += 1,
+                    Ok(Event::Frame { keyframe, .. }) => x264 = keyframe && config,
+                    _ => {}
+                }
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        let n = made.lock().unwrap().1;
+        (by_hand, x264, n)
+    }
+
+    #[test]
+    fn the_picture_goes_on_when_the_encoder_fails() {
+        assert_eq!(with_dying(&[], false), (0, true, 2), "it does not start");
+        assert_eq!(with_dying(&[], true), (0, true, 0), "its pipeline does not start");
+        assert_eq!(with_dying(&[5, 5, 5], false), (10, true, 2), "it stops, and the new one too");
+        let (by_hand, x264, made) = with_dying(&[5, 1000], false);
+        assert!(by_hand >= 100 && !x264 && made == 2, "after a hitch it is made anew and stays: {by_hand} {x264} {made}");
+    }
+
     #[test]
     fn a_bitrate_change_during_a_rebuild_does_not_hang() {
-        let describe = |kbps: u32, _: (u32, u32), _: (u32, u32)| {
+        let describe = |_: Enc, kbps: u32, _: (u32, u32), _: (u32, u32)| {
             format!(
                 "appsrc name=src is-live=true format=time caps=video/x-raw,format=I420,width=64,height=64,framerate=60/1 ! \
                  x264enc name=enc tune=zerolatency bitrate={kbps} ! appsink name=sink sync=false"
             )
         };
-        let c = Arc::new(Capture::start(Box::new(describe), PwSource { node: 0, w: 64, h: 64, fps: 60, screen: false }, 8000, (64, 64)).unwrap());
+        let c = Arc::new(Capture::start(only_x264(), Box::new(describe), PwSource { node: 0, w: 64, h: 64, fps: 60, screen: false }, 8000, (64, 64)).unwrap());
         let (tx, rx) = std::sync::mpsc::channel();
         let (a, ta) = (c.clone(), tx.clone());
         std::thread::spawn(move || {
@@ -1728,12 +2015,12 @@ mod keysym_tests {
         let made = Arc::new(Mutex::new(Vec::new()));
         let describe = {
             let made = made.clone();
-            move |kbps: u32, size: (u32, u32), _: (u32, u32)| {
+            move |_: Enc, kbps: u32, size: (u32, u32), _: (u32, u32)| {
                 made.lock().unwrap().push((kbps, size));
                 format!("appsrc name=src ! x264enc name=enc bitrate={kbps} ! appsink name=sink sync=false")
             }
         };
-        let c = Capture::start(Box::new(describe), PwSource { node: 0, w: 64, h: 64, fps: 60, screen: false }, 8000, (1408, 1056)).unwrap();
+        let c = Capture::start(only_x264(), Box::new(describe), PwSource { node: 0, w: 64, h: 64, fps: 60, screen: false }, 8000, (1408, 1056)).unwrap();
         c.kbps.store(14000, Ordering::SeqCst);
         // quick taps: only the last size is built
         c.resize(1280, 960);
@@ -1824,6 +2111,69 @@ mod keysym_tests {
         let short: Vec<_> = l.iter().map(|m| (m.0, m.1, m.2, m.4, m.5[0].0.as_str(), m.5[0].1.as_str())).collect();
         assert_eq!(short, [(0, 0, 1.0, true, "eDP-1", "165"), (2560, 0, 2.0, false, "Meta-0", "m")]);
         assert!(layout(&st, "Meta-0", 3.0, &before).is_err()); // not a scale of this monitor
+    }
+
+    #[test]
+    fn a_recovery_is_asked_for_only_when_the_ipad_has_a_picture() {
+        let a = Asked::default();
+        assert!(!a.recovery() && a.key.load(Ordering::SeqCst), "a keyframe instead");
+        a.can_recover.store(true, Ordering::SeqCst);
+        assert!(!a.recovery(), "the keyframe is on its way");
+        a.key.store(false, Ordering::SeqCst);
+        assert!(a.recovery() && a.recovery.load(Ordering::SeqCst) && !a.key.load(Ordering::SeqCst));
+    }
+
+    /// From the screen's picture to H.264 and back, with the graphics card scaling. Writes IPD_TEST_OUT.h264 to look at.
+    /// `cargo test --release ... -- --ignored --nocapture ref_encoder_live`
+    #[test]
+    #[ignore]
+    fn ref_encoder_live() {
+        let kind = Encoders::real().now();
+        assert!(kind.by_hand(), "set IPD_ENCODER to nvenc or openh264");
+        let (w, h) = (1664, 1248);
+        let pipe = Pipeline::launch(&format!(
+            "videotestsrc pattern=smpte num-buffers=600 ! textoverlay text=\"The quick brown fox 0123456789\" font-desc=\"Sans 12\" ! timeoverlay ! \
+             video/x-raw,format=BGRx,width=2560,height=1920,framerate=60/1 ! identity sync=true drop-allocation=true ! {} ! appsink name=sink sync=false max-buffers=1 drop=true",
+            raw_chain(w, h)
+        ))
+        .unwrap();
+        let sink = pipe.by_name("sink").unwrap();
+        pipe.play(Duration::ZERO).unwrap();
+        let t = Instant::now();
+        let (asked, mut e) = (Asked::default(), kind.make(w, h, 60, 20000).unwrap());
+        println!("the encoder is ready after {} ms", t.elapsed().as_millis());
+        let (mut ms, mut out, mut kinds) = (vec![], vec![], [0; 3]);
+        let mut n = 0i64;
+        while let Some(s) = sink.pull(Duration::from_secs(3)) {
+            let (yuv, ..) = s.read().unwrap();
+            let y = &yuv[..(w * h) as usize];
+            assert!(y.iter().any(|&p| p > 150) && y.iter().any(|&p| p < 60), "frame {n} is empty: the graphics card lost the picture");
+            let t = Instant::now();
+            if n % 100 == 99 {
+                asked.recovery();
+            }
+            let f = asked.encode(e.as_mut(), &yuv, n * 16).unwrap();
+            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            asked.shown.lock().unwrap().extend(f.ltr);
+            kinds[if f.keyframe { 0 } else if f.recovery { 1 } else { 2 }] += 1;
+            if f.keyframe {
+                let (sps, pps) = e.config().cloned().unwrap();
+                out.extend([&[0, 0, 0, 1][..], &sps, &[0, 0, 0, 1], &pps].concat());
+            }
+            let mut i = 0;
+            while i < f.data.len() {
+                let len = u32::from_be_bytes(f.data[i..i + 4].try_into().unwrap()) as usize;
+                out.extend([&[0, 0, 0, 1][..], &f.data[i + 4..i + 4 + len]].concat());
+                i += 4 + len;
+            }
+            n += 1;
+        }
+        ms.sort_by(f64::total_cmp);
+        println!("{n} frames, keyframes/recovery/other {kinds:?}, encoding {:.1} ms in the middle, {:.1} ms at 95 %, {} kB", ms[ms.len() / 2], ms[ms.len() * 95 / 100], out.len() / 1000);
+        assert!(n > 500 && kinds[0] == 1 && kinds[1] >= 5);
+        if let Ok(p) = std::env::var("IPD_TEST_OUT") {
+            std::fs::write(format!("{p}.h264"), out).unwrap();
+        }
     }
 
     #[test]

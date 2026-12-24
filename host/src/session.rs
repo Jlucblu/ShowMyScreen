@@ -411,6 +411,8 @@ struct Stats {
     ltr: HashMap<u32, i64>,
     /// tokens of long-term references the client showed, for the encoder (the writer hands them over)
     ltr_acks: Vec<i64>,
+    /// frames lost on purpose (IPD_TEST_LOSE)
+    test_loss: crate::test_loss::TestLoss,
     /// audio bytes sent in this window (the host log shows the real audio bitrate)
     audio_bytes: u64,
     /// when a frame or an audio packet last went to the client (pings fill only the gaps)
@@ -983,6 +985,7 @@ pub fn run(
     };
     let alive = AtomicBool::new(true);
     let stats = Mutex::new(Stats {
+        test_loss: crate::test_loss::TestLoss::new(),
         link: link.label(),
         size: (params.width, params.height),
         ..Default::default()
@@ -1173,6 +1176,9 @@ fn frame_shown(stats: &Mutex<Stats>, id: u32, client_ms: Option<u32>) {
     }
     if let Some(token) = s.ltr.remove(&id) {
         s.ltr_acks.push(token);
+    }
+    if let Some(l) = s.test_loss.shown(now, id) {
+        eprintln!("{} {l}", wall_clock());
     }
 }
 
@@ -1501,13 +1507,27 @@ fn writer_loop(
                     s.bytes += data.len() as u64;
                     s.last_media_us = now_us();
                 }
+                let over_udp = udp.lock().unwrap().is_some(); // a lock of its own: never held with that of stats
+                let mut lose = false;
+                if over_udp {
+                    let said;
+                    (lose, said) = stats.lock().unwrap().test_loss.frame(now_us(), frame_id, keyframe, recovery, data.len());
+                    if let Some(l) = said {
+                        eprintln!("{} {l}", wall_clock());
+                    }
+                }
                 let prepared = {
                     let mut u = udp.lock().unwrap();
                     match u.as_mut() {
                         Some(u) => {
                             let cfg = if keyframe { config.as_ref().map(|(s, p)| (s.as_slice(), p.as_slice())) } else { None };
                             udp::follow_socket(&mut udp_sock, u);
-                            Some(u.prepare_frame(frame_id, keyframe, recovery, cfg, &data))
+                            let mut dgs = u.prepare_frame(frame_id, keyframe, recovery, cfg, &data);
+                            if lose {
+                                u.forget(frame_id);
+                                dgs.clear();
+                            }
+                            Some(dgs)
                         }
                         None => {
                             if udp_sock.take().is_some() && !keyframe {
@@ -1582,7 +1602,9 @@ fn reader_loop(
                 } else {
                     stream.request_keyframe();
                 }
-                stats.lock().unwrap().dropped += 1; // the client lost a frame: counts for rate control
+                if !crate::test_loss::on() {
+                    stats.lock().unwrap().dropped += 1; // the client lost a frame: counts for rate control
+                }
             }
             c2h::POINTER if p.len() >= 6 => {
                 let action = match p[0] {
