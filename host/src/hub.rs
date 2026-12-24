@@ -228,6 +228,18 @@ impl Hub {
         }
     }
 
+    /// Ends the Wi-Fi session of a device that was forgotten meanwhile; call periodically.
+    pub fn end_forgotten(&self, trusted: impl Fn(&[u8; 32]) -> bool) {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Active { link: Link::Net, peer, cancel }) = active.as_mut() {
+            if peer.is_some_and(|k| !trusted(&k)) {
+                eprintln!("the device of this session was forgotten: ending it");
+                cancel.shutdown_conn();
+                *peer = None; // said once
+            }
+        }
+    }
+
     /// Whether a session is running.
     pub fn busy(&self) -> bool {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).is_some()
@@ -392,6 +404,42 @@ mod tests {
         let p = hub.take_pipeline(&P, &other, make).unwrap();
         assert_eq!(p.shape, other);
         assert!(removed(&hub) && t.elapsed() > DISPLAY_COOLDOWN - Duration::from_millis(100));
+    }
+
+    #[test]
+    fn forgetting_ends_a_wifi_session_and_leaves_the_cable() {
+        struct Told(Arc<AtomicBool>);
+        impl Read for Told {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl Write for Told {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Conn for Told {
+            fn try_clone_conn(&self) -> io::Result<Box<dyn Conn>> {
+                Ok(Box::new(Told(self.0.clone())))
+            }
+            fn shutdown_conn(&self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            fn set_read_timeout_conn(&self, _: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for (link, trusted, ends) in [(Link::Net, true, false), (Link::Net, false, true), (Link::Usb, false, false)] {
+            let hub = Hub::new();
+            let ended = Arc::new(AtomicBool::new(false));
+            let _s = hub.claim(link, Some([1u8; 32]), Box::new(Told(ended.clone()))).unwrap();
+            hub.end_forgotten(|_| trusted);
+            assert_eq!(ended.load(Ordering::SeqCst), ends, "{} trusted: {trusted}", link.label());
+        }
     }
 
     /// a claimer that cannot get the display soon (the session it replaced does not end, or another

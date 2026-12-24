@@ -3,8 +3,8 @@
 //! Without a notification service that has buttons the code goes to the log and the question to the terminal (secure.rs).
 use anyhow::Result;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use zbus::blocking::{Connection, MessageIterator};
@@ -12,7 +12,8 @@ use zbus::zvariant::Value;
 
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
-const PAIR: &str = "pair";
+/// The key of the button that agrees; any other one, or closing the notification, is a no.
+const YES: &str = "yes";
 /// No answer by then is a no: the handshake gives up after 120 s (secure.rs HANDSHAKE_TIMEOUT), and a question left
 /// open would refuse every later one (one at a time).
 const ANSWER_WITHIN: Duration = Duration::from_secs(110);
@@ -27,10 +28,14 @@ struct Text {
     buttons: Vec<String>,
 }
 
-/// The name comes from the network, before the iPad is trusted: no markup, no lines of its own, not endless.
+/// The name comes from the network, before the iPad is trusted: no lines of its own, not endless.
+fn one_line(name: &str) -> String {
+    name.chars().map(|c| if c.is_control() { ' ' } else { c }).take(40).collect()
+}
+
+/// The same for the body, which may have markup: none from the name.
 fn plain(name: &str) -> String {
-    let one_line: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).take(40).collect();
-    one_line.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    one_line(name).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 /// ask: a new iPad, which this computer's user has to let in; otherwise only the code. The code is in the title,
@@ -39,20 +44,32 @@ fn text(peer: &str, code: &str, ask: bool, ru: bool) -> Text {
     let t = |en: &str, r: &str| if ru { r.to_string() } else { en.to_string() };
     let peer = plain(peer);
     let body = match (ask, ru) {
-        (true, false) => format!("Type it in on “{peer}” and press Pair here. Pair only if you are connecting that iPad now."),
-        (true, true) => format!("Введите его на «{peer}» и нажмите здесь «Сопрячь». Сопрягайте, только если сейчас подключаете этот iPad."),
+        (true, false) => format!("Type it in on “{peer}”, then press Pair. If the iPad did not ask for the code, press Cancel and forget this computer on it."),
+        (true, true) => format!("Введите его на «{peer}», затем нажмите «Сопрячь». Если iPad не спросил код, нажмите «Отмена» и забудьте на нём этот компьютер."),
         (false, false) => format!("Type it in on “{peer}”: it does not know this computer yet."),
         (false, true) => format!("Введите его на «{peer}»: он ещё не знает этот компьютер."),
     };
-    let buttons = if ask { vec![PAIR.into(), t("Pair", "Сопрячь"), "cancel".into(), t("Cancel", "Отмена")] } else { vec![] };
+    let buttons = if ask { vec![YES.into(), t("Pair", "Сопрячь"), "cancel".into(), t("Cancel", "Отмена")] } else { vec![] };
     Text { title: t("Pairing code: ", "Код сопряжения: ") + code, body, buttons }
 }
 
-/// What a signal of the service says about notification `id`: Some(true) — "Pair" pressed, Some(false) — any other
+fn forget_text(name: &str, ru: bool) -> Text {
+    let (name, t) = (one_line(name), |en: &str, r: &str| if ru { r.to_string() } else { en.to_string() });
+    Text {
+        title: if ru { format!("Забыть «{name}»?") } else { format!("Forget “{name}”?") },
+        body: t(
+            "Connecting over Wi-Fi will need pairing again: forget this computer on the iPad too, so that it asks for the code. The cable needs no pairing.",
+            "Для подключения по Wi-Fi потребуется повторное сопряжение: забудьте этот компьютер и на iPad, чтобы он спросил код. По кабелю сопряжение не нужно.",
+        ),
+        buttons: vec![YES.into(), t("Forget", "Забыть"), "cancel".into(), t("Cancel", "Отмена")],
+    }
+}
+
+/// What a signal of the service says about notification `id`: Some(true) — the button that agrees (YES) pressed, Some(false) — any other
 /// button, or it was closed; None — not about it.
 fn answer(id: u32, signal: &Signal) -> Option<bool> {
     match signal {
-        Signal::Pressed(i, key) if *i == id => Some(key == PAIR),
+        Signal::Pressed(i, key) if *i == id => Some(key == YES),
         Signal::Closed(i) if *i == id => Some(false),
         _ => None,
     }
@@ -105,10 +122,22 @@ impl Note {
 
     /// Waits for the user's answer; none in time, or the service gone, is a no.
     fn wait(&self, within: Duration) -> bool {
+        self.wait_unless(within, &AtomicBool::new(false))
+    }
+
+    /// The same; `over` set meanwhile is a no as well.
+    fn wait_unless(&self, within: Duration, over: &AtomicBool) -> bool {
         let until = Instant::now() + within;
-        while let Ok(s) = self.signals.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            if let Some(yes) = answer(self.id, &s) {
-                return yes;
+        while Instant::now() < until && !over.load(Ordering::SeqCst) {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.signals.recv_timeout(left.min(Duration::from_millis(200))) {
+                Ok(s) => {
+                    if let Some(yes) = answer(self.id, &s) {
+                        return yes;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return false,
             }
         }
         false
@@ -156,8 +185,23 @@ fn show(peer: &str, code: &str, ask: bool) -> Option<Note> {
 pub const CODE_ON_SCREEN: bool = true;
 
 /// Asks whether to let a new iPad in, with the code to type in there; blocks until answered.
-pub fn ask_pairing(peer: &str, code: &str) -> bool {
-    show(peer, code, true).is_some_and(|n| n.wait(ANSWER_WITHIN))
+/// `over` set meanwhile (the iPad said no, or left) takes the question away.
+pub fn ask_pairing(peer: &str, code: &str, over: &AtomicBool) -> bool {
+    show(peer, code, true).is_some_and(|n| n.wait_unless(ANSWER_WITHIN, over))
+}
+
+/// Asks whether to forget a paired iPad; blocks until answered. A desktop that cannot ask: yes, as the menu said.
+pub fn ask_forget(name: &str) -> bool {
+    if !available() {
+        return true;
+    }
+    match Note::show(&forget_text(name, super::linux_menu::russian())) {
+        Ok(n) => n.wait(ANSWER_WITHIN),
+        Err(e) => {
+            eprintln!("cannot ask whether to forget the device: {e:#}");
+            false
+        }
+    }
 }
 
 static CODES: Mutex<Vec<(u32, Note)>> = Mutex::new(Vec::new());
@@ -195,10 +239,19 @@ mod tests {
     fn a_question_has_the_code_in_its_title_and_two_buttons() {
         let q = text("iPad", "012 345", true, false);
         assert_eq!(q.title, "Pairing code: 012 345");
-        assert_eq!(q.buttons, ["pair", "Pair", "cancel", "Cancel"]);
+        assert_eq!(q.buttons, ["yes", "Pair", "cancel", "Cancel"]);
         assert!(q.body.contains("“iPad”"));
         let ru = text("iPad", "012 345", true, true);
         assert_eq!((ru.title.as_str(), ru.buttons[1].as_str()), ("Код сопряжения: 012 345", "Сопрячь"));
+    }
+
+    #[test]
+    fn forgetting_asks_first_and_names_the_ipad() {
+        let q = forget_text("Tom & Co\n", false);
+        assert_eq!(q.title, "Forget “Tom & Co ”?"); // a title has no markup: nothing to escape
+        assert_eq!(q.buttons, ["yes", "Forget", "cancel", "Cancel"]);
+        let ru = forget_text("iPad", true);
+        assert_eq!((ru.title.as_str(), ru.buttons[1].as_str()), ("Забыть «iPad»?", "Забыть"));
     }
 
     #[test]
@@ -214,13 +267,13 @@ mod tests {
     }
 
     #[test]
-    fn only_the_pair_button_of_this_question_is_a_yes() {
+    fn only_the_first_button_of_this_question_is_a_yes() {
         let pressed = |id, k: &str| Signal::Pressed(id, k.into());
-        assert_eq!(answer(7, &pressed(7, "pair")), Some(true));
+        assert_eq!(answer(7, &pressed(7, "yes")), Some(true));
         assert_eq!(answer(7, &pressed(7, "cancel")), Some(false));
         assert_eq!(answer(7, &pressed(7, "default")), Some(false));
         assert_eq!(answer(7, &Signal::Closed(7)), Some(false));
-        assert_eq!(answer(7, &pressed(8, "pair")), None);
+        assert_eq!(answer(7, &pressed(8, "yes")), None);
         assert_eq!(answer(7, &Signal::Closed(8)), None);
     }
 
@@ -251,6 +304,7 @@ mod tests {
     #[ignore]
     fn on_a_private_bus() {
         assert!(!available(), "there is a service already: not a private bus");
+        assert!(ask_forget("iPad"), "nobody to ask: the menu's word counts");
         let (shown, closed) = (Shown::default(), std::sync::Arc::new(Mutex::new(Vec::new())));
         let bus = Connection::session().unwrap();
         bus.object_server().at(PATH, Service { shown: shown.clone(), closed: closed.clone() }).unwrap();
@@ -265,16 +319,16 @@ mod tests {
                 }
                 let id = n as u32;
                 let emit = |name: &str, body: &(u32, &str)| bus.emit_signal(None::<&str>, PATH, SERVICE, name, body).unwrap();
-                emit("ActionInvoked", &(id + 1, "pair")); // another program's
+                emit("ActionInvoked", &(id + 1, "yes")); // another program's
                 match what {
                     "closed" => bus.emit_signal(None::<&str>, PATH, SERVICE, "NotificationClosed", &(id, 2u32)).unwrap(),
                     key => emit("ActionInvoked", &(id, key)),
                 }
             })
         };
-        for (n, what, yes) in [(1, "pair", true), (2, "cancel", false), (3, "closed", false)] {
+        for (n, what, yes) in [(1, "yes", true), (2, "cancel", false), (3, "closed", false)] {
             let t = press(n, what);
-            assert_eq!(ask_pairing("iPad", "012 345"), yes, "{what}");
+            assert_eq!(ask_pairing("iPad", "012 345", &AtomicBool::new(false)), yes, "{what}");
             t.join().unwrap();
         }
         assert!(!Note::show(&text("iPad", "1", true, false)).unwrap().wait(Duration::from_millis(100)), "nobody answers");
@@ -287,6 +341,14 @@ mod tests {
         hide_pairing_code(a);
         hide_pairing_code(a);
         assert_eq!(closed.lock().unwrap()[4..], [6, 5]);
+        for (n, what, yes) in [(7, "cancel", false), (8, "closed", false), (9, "yes", true)] {
+            let t = press(n, what);
+            assert_eq!(ask_forget("iPad"), yes, "{what}");
+            t.join().unwrap();
+        }
+        assert_eq!(shown.lock().unwrap()[8].0, "Forget “iPad”?");
+        assert!(!ask_pairing("iPad", "012 345", &AtomicBool::new(true)), "the iPad gave up");
+        assert_eq!(closed.lock().unwrap().last(), Some(&10));
         std::thread::sleep(Duration::from_millis(300));
         let left = std::fs::read_dir("/proc/self/task").unwrap().flatten().filter(|t| std::fs::read_to_string(t.path().join("comm")).is_ok_and(|n| n.trim() == "ipd-pairing")).count();
         assert_eq!(left, 0, "no thread keeps listening");

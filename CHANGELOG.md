@@ -3,6 +3,33 @@
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
 ### 2026-12-24
+- **The iPad learns that the computer has forgotten it (client).** It still knew the computer, so it asked for no code, agreed at
+  once and only said "Connecting": the computer's user pressed Pair with nothing compared. A computer that knows the iPad confirms at once; when it is
+  silent for a second, the iPad now says that it was forgotten and asks for the code. If either user says no, the iPad drops its side of the
+  pairing too: the computer is "New" in the list, and the automatic return, which dialed every few seconds, stops. An automatic return in the
+  minute after Forget learns it without a question on the computer; later the computer's question comes up, goes after a second and
+  comes back with the code to type. No change in the hosts. Tested against a stand-in host (test_forgotten); not on the iPad yet.
+- **The pairing question on the computer closes when the iPad gives up (all hosts).** After Cancel or a third wrong code the iPad
+  said no at once, but the host did not read it while its own question was open, up to 110 s. Such an iPad may ask again
+  at once. Tried with the iPad 4 and the Mac; the Linux part is compiled, not run.
+- **Trusted Devices in the menu (macOS host)**, as on Linux: the paired iPads, each with Forget, which asks first. Return does not
+  forget by accident, Esc cancels. "Show on iPad" lets an iPad declined or forgotten a moment ago ask again. Tried with the iPad 4,
+  over Wi-Fi and the cable.
+- **The scale no longer jumps for a whole second (Linux host).** When the virtual monitor came, about one time in ten the
+  computer's screen stayed at the wrong scale and 60 Hz for a second. Measured on D-Bus: the host asked in time, but GNOME had
+  drawn a frame first, so the panel really changed its mode. The host asked for the layout twice before it put it back; now
+  the answer that shows the new monitor is enough, and the request is out 3 ms after GNOME's signal, not 11. In 55 switches
+  GNOME had it done in 40 ms at most.
+- **The iPad's code question closes when the computer says no** (client). It stayed up to 110 s after Cancel on the computer: the
+  refusal had come, but nothing read the connection while the question was open. Now it closes at once, also when the computer goes away.
+  Tried on the iPad 4 with the Mac.
+- **Trusted Devices in the menu (Linux host):** the paired iPads, each with Forget, which asks first (a notification with
+  Forget and Cancel, as on the iPad). A forgotten one has to pair again: its session over Wi-Fi ends, one over the cable
+  goes on, and the host does not call it back. Tried with the iPad 4, over Wi-Fi and the cable.
+- **A declined iPad does not ask again at once (all hosts).** An iPad that still knows the computer returned every few seconds
+  and put the question up again each time. After Cancel, no answer or Forget the host refuses it for a minute without
+  asking. One whose user types the code in may ask at once: its answer takes over a second, which tells them apart.
+  "Show on iPad" in the Linux menu lifts the pause too. Tried with the iPad 4 and Linux. The question on Linux says what it means when the iPad asks no code.
 - **The disconnect timer is off in a new session (client).** It was remembered, over a restart of the app too, and went on in every
   session. Now it is off after Disconnect, a picked computer, another computer over the cable, a break of over 2 minutes
   or a restart of the app. A short break by itself (cable to Wi-Fi, the computer's screens asleep) keeps it. Tried on the iPad 4.
@@ -18,10 +45,11 @@ What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 - **Open at Login and Open Log in the menu (Linux host),** as on the Mac. The first writes an autostart entry with the
   options the host runs with now (but not `--pair`). With `--log-to-file`, which the entry has, the log is
   `~/.local/state/showmyscreen/host.log`: one file a day, a month kept. Started from a terminal the host logs there as before.
+  Tried: after a new login the host is there, its menu too, and the iPad connects over the cable.
 - **The pairing code on the screen (Linux host).** A notification of the desktop shows the code, with Pair and Cancel for a
   new iPad, and stays until it is answered or no longer needed; the code is out of the log then. Before, a host without a
   terminal could only refuse a new iPad or, with `--pair`, let in any. Without a notification service that has
-  buttons it is the log and the terminal as before. Tested against a stand-in service and in a separate GNOME; not with the iPad yet.
+  buttons it is the log and the terminal as before. Tried with the iPad 4: the code for an iPad that forgot the computer, a new iPad let in.
 - **The cable's first connection no longer hangs for 6 s (all hosts).** Right after the cable goes in, iOS sometimes loses a
   connection it has just accepted (its driver says so in `usbmuxd`'s log, at each of the three hangs of the day), and both ends waited 5 s, then
   paused for one more. The host now waits 1 s for the iPad's first message and connects again at once. Tried with the iPad 4 and

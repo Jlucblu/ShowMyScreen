@@ -28,6 +28,8 @@ enum Act {
     Mirror,
     MirrorScreen(String),
     BlockInput,
+    /// forget the paired iPad of this id, called so; asks first
+    Forget(String, String),
     OpenLog,
     Login,
     Quit,
@@ -105,6 +107,8 @@ struct View {
     screens: Vec<Screen>,
     /// InputLock::flags
     lock: u8,
+    /// the paired ones: id and name
+    devices: Vec<(String, String)>,
     /// the log goes to a file
     log: bool,
     /// started at login
@@ -187,6 +191,16 @@ fn build(v: &View, ru: bool) -> Vec<Item> {
         Item::new("block", block).act(Act::BlockInput).mark(Mark::Check(v.lock != 0)),
         line(5),
     ];
+    if !v.devices.is_empty() {
+        let mut trusted = Item::new("trusted", t("Trusted Devices", "Доверенные устройства"));
+        let one = |(id, name): &(String, String)| {
+            let twins = v.devices.iter().filter(|d| d.1 == *name).count() > 1; // two of one name: the id tells
+            let name = if twins { format!("{name} ({})", id.get(..4).unwrap_or(id)) } else { name.clone() };
+            Item::new(&format!("forget {id}"), t(&format!("Forget “{name}”…"), &format!("Забыть «{name}»…"))).act(Act::Forget(id.clone(), name))
+        };
+        trusted.children = v.devices.iter().map(one).collect();
+        items.push(trusted);
+    }
     if v.log {
         items.push(Item::new("log", t("Open Log", "Открыть журнал")).act(Act::OpenLog));
     }
@@ -372,6 +386,7 @@ impl Menu {
             mirror: DISPLAY_SWITCH.get(),
             screens: super::linux::menu_screens(&self.conn),
             lock: INPUT_LOCK.flags(),
+            devices: crate::knock::devices(),
             log: linux_app::has_log(),
             login: linux_app::opens_at_login(),
         }
@@ -402,6 +417,7 @@ impl Menu {
         match act {
             Act::Knock(name) => {
                 if let Some(f) = lock(&self.found).iter().find(|f| f.name == name) {
+                    crate::knock::ask_again();
                     crate::knock::request(crate::knock::Knock { addr: f.addr.clone(), port: f.port, name });
                 }
             }
@@ -410,6 +426,19 @@ impl Menu {
             Act::Mirror => DISPLAY_SWITCH.set(true),
             Act::MirrorScreen(key) => DISPLAY_SWITCH.set_screen(&key),
             Act::BlockInput => INPUT_LOCK.set_host(!INPUT_LOCK.locked()),
+            Act::Forget(id, name) => {
+                static ASKING: Mutex<Vec<String>> = Mutex::new(Vec::new()); // one question about a device at a time
+                if lock(&ASKING).contains(&id) {
+                    return;
+                }
+                lock(&ASKING).push(id.clone());
+                std::thread::spawn(move || {
+                    if super::linux_pairing::ask_forget(&name) {
+                        crate::knock::forget_device(&id);
+                    }
+                    lock(&ASKING).retain(|a| *a != id);
+                });
+            }
             Act::OpenLog => linux_app::open_log(),
             Act::Login => linux_app::toggle_login(),
             Act::Quit => {
@@ -581,12 +610,16 @@ fn run() -> Result<()> {
     let register = move || c.call_method(Some(WATCHER), "/StatusNotifierWatcher", Some(WATCHER), "RegisterStatusNotifierItem", &(name.as_str(),));
     match register() {
         Ok(_) => eprintln!("menu: in the top bar"),
-        Err(_) => eprintln!("menu: this desktop has no tray (GNOME: the AppIndicator extension), running without the menu"),
+        // at login the host may be there before the bar
+        Err(_) => eprintln!("menu: no tray yet (GNOME: the AppIndicator extension); the menu comes with it"),
     }
     std::thread::Builder::new().name("ipd-tray".into()).spawn(move || {
         for m in trays.flatten() {
             if m.body().deserialize::<(String, String, String)>().is_ok_and(|(_, _, new)| !new.is_empty()) {
-                let _ = register();
+                match register() {
+                    Ok(_) => eprintln!("menu: in the top bar"),
+                    Err(e) => eprintln!("menu: the tray did not take it: {e}"),
+                }
             }
         }
     })?;
@@ -635,7 +668,7 @@ mod tests {
     use super::*;
 
     fn view() -> View {
-        View { status: State::Waiting, ipads: vec![], audio: AudioMode::Ipad, mirror: false, screens: vec![], lock: 0, log: false, login: false }
+        View { status: State::Waiting, ipads: vec![], audio: AudioMode::Ipad, mirror: false, screens: vec![], lock: 0, devices: vec![], log: false, login: false }
     }
     fn screen(key: &str, shown: bool) -> Screen {
         Screen { key: key.into(), name: format!("{key} name"), shown }
@@ -673,6 +706,18 @@ mod tests {
         let label = |lock| item(&build(&View { lock, ..view() }, false), "block").clone();
         assert_eq!((label(0).mark, label(2).mark, label(1).mark), (Mark::Check(false), Mark::Check(true), Mark::Check(true)));
         assert!(label(1).label.contains("on the iPad") && !label(3).label.contains("on the iPad"));
+    }
+
+    #[test]
+    fn paired_ipads_can_be_forgotten() {
+        assert!(!build(&view(), false).iter().any(|i| i.key == "trusted")); // none: nothing to forget
+        let d = |id: &str, name: &str| (id.repeat(8), name.to_string());
+        let items = build(&View { devices: vec![d("0a", "iPad"), d("0b", "mini"), d("0c", "iPad")], ..view() }, true);
+        let f = item(&items, "trusted");
+        assert_eq!((f.label.as_str(), f.act.clone()), ("Доверенные устройства", None));
+        let labels: Vec<_> = f.children.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["Забыть «iPad (0a0a)»…", "Забыть «mini»…", "Забыть «iPad (0c0c)»…"]);
+        assert_eq!(f.children[1].act, Some(Act::Forget("0b".repeat(8), "mini".into())));
     }
 
     #[test]

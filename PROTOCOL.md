@@ -91,7 +91,16 @@ most, for up to 10 minutes). The client drops `auto=1` while it connects to a co
 A side whose stored list already contains the peer's static key accepts on its own; otherwise it asks its
 user. The host shows the code; the client does not: its user has to type in what the host shows, and the client
 compares it with its own. A host that has accepted (it may know a client that has forgotten it) shows the code
-again when the client's SEC_CONFIRM takes longer than 1 s, until it arrives. The host commits to n_h before it sees n_c, so a man in the middle cannot grind
+again when the client's SEC_CONFIRM takes longer than 1 s, until it arrives. A
+SEC_CONFIRM with 0, or the end of the connection, may come while the client's user is still typing: the client then drops its
+question. So does the host while its own user is asked: the client declines after a third wrong code.
+
+A client that knows the host expects its SEC_CONFIRM right after SEC_NONCE. Silence for 1 s means that the host does not know the client any more and
+is asking its user: the client then asks for the code as well, before its own SEC_CONFIRM. Only an automatic return confirms
+first, because a host refuses it by that without a question for a minute after a no or Forget; if the host is silent, the client hangs up and connects again
+to ask for the code. SEC_CONFIRM with 0 from a host the client knows, or its own user's no to that code, ends the pairing on the client's side too.
+
+The host commits to n_h before it sees n_c, so a man in the middle cannot grind
 its keys to make the codes on both screens match. Both sides then remember the peer's static key.
 
 After step 4 every message is encrypted: `u32 BE length` · XChaCha20-Poly1305(type ‖ payload) · 16 B tag,

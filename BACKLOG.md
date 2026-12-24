@@ -53,8 +53,8 @@ On the other machines:
   6. *Other desktops*: KDE, X11, then Sway or Hyprland. Then decide what is the default and whether the
      Mutter code goes; NVENC and VA-API stay until the measurements of 3.
   7. *Installation*: a package with the module and the rights for `uinput`, a dependency check at start-up.
-- **Pairing on Linux** (a notification with the code since 2026-12-23): to check with the iPad — a new iPad, and one that
-  forgot the computer; the host started without `--pair`.
+- **A host that forgot the iPad** (the client's part is written, 2026-12-24): to check on the iPad with the Mac and Linux. After Forget on
+  the computer: the automatic return, a pick by hand right after it and one over a minute later, Cancel on either side.
 - **Linux capture latency** (the Mutter path): DMA-BUF frames from PipeWire into OpenGL with the cursor drawn there
   (~3 ms less; today the frame is copied through the CPU). Laptops without NVIDIA use VA-API.
 
@@ -101,8 +101,9 @@ On the other machines:
 ## Known issues
 
 - Linux: fullscreen apps (XWayland games, Steam/Proton) can break when the iPad connects: Mutter applies
-  its defaults on the virtual monitor's hotplug (60 Hz, scale 1.333) and the host restores the panel ~1.3 s
-  later. Workaround: windowed mode or minimize before connecting.
+  its defaults on the virtual monitor's hotplug (60 Hz, scale 1.333) and the host restores the panel 20-40 ms
+  later. If GNOME draws a frame in between, the panel really changes its mode and it takes a second: about one switch in ten before
+  2026-12-24, none in 55 since. Workaround: windowed mode or minimize before connecting.
 - Linux: the virtual monitor's connector serial changes every session, so GNOME never remembers its
   settings; the host restores the layout itself. Window positions on it are not restored after a reconnect.
 - Linux: three-finger swipes switch the workspaces of the main monitor only, GNOME's default

@@ -2,7 +2,7 @@ use super::{AudioCapture, AudioPacket, Display, DisplayOptions, Event, MouseButt
 use anyhow::{bail, Result};
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::mpsc::SyncSender;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 type ConfigCb = extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize);
@@ -66,7 +66,7 @@ extern "C" {
     fn ipd_mac_request_permissions();
     fn ipd_mac_capture_allowed() -> i32;
     fn ipd_mac_set_status(state: i32, device: *const c_char, link: *const c_char);
-    fn ipd_mac_ask_pairing(peer: *const c_char, code: *const c_char) -> i32;
+    fn ipd_mac_ask_pairing(peer: *const c_char, code: *const c_char, over: *const bool) -> i32;
     fn ipd_mac_show_code(window: u32, peer: *const c_char, code: *const c_char);
     fn ipd_mac_hide_code(window: u32);
 }
@@ -203,9 +203,10 @@ pub fn set_status(s: super::Status) {
     unsafe { ipd_mac_set_status(state, a.as_ptr(), b.as_ptr()) };
 }
 
-/// Pairing confirmation dialog (app mode); blocks until answered.
-pub fn ask_pairing(peer: &str, code: &str) -> bool {
-    unsafe { ipd_mac_ask_pairing(c(peer).as_ptr(), c(code).as_ptr()) == 1 }
+/// Pairing confirmation dialog (app mode); blocks until answered;
+/// `over` set meanwhile takes the question away: a no.
+pub fn ask_pairing(peer: &str, code: &str, over: &AtomicBool) -> bool {
+    unsafe { ipd_mac_ask_pairing(c(peer).as_ptr(), c(code).as_ptr(), over.as_ptr()) == 1 }
 }
 
 /// show_pairing_code and ask_pairing show the code: it stays out of the log.
@@ -675,7 +676,32 @@ fn mac_keycode(hid: u16) -> Option<u16> {
 /// "Show on iPad" was picked: connect to that iPad.
 #[no_mangle]
 pub extern "C" fn ipd_rust_knock(addr: *const c_char, port: u16, name: *const c_char) {
+    crate::knock::ask_again();
     crate::knock::request(crate::knock::Knock { addr: from_c(addr), port, name: from_c(name) });
+}
+
+/// Paired devices as the menu names them: on one line, with the start of the id where two have one name.
+fn device_labels(devices: &[(String, String)]) -> Vec<(String, String)> {
+    let label = |(id, name): &(String, String)| {
+        let twins = devices.iter().filter(|d| d.1 == *name).count() > 1;
+        let line: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        (id.clone(), if twins { format!("{line} ({})", id.get(..4).unwrap_or(id)) } else { line })
+    };
+    devices.iter().map(label).collect()
+}
+
+/// Calls `each` with the id and the name of every paired device.
+#[no_mangle]
+pub extern "C" fn ipd_rust_devices(ctx: *mut c_void, each: extern "C" fn(*mut c_void, *const c_char, *const c_char)) {
+    for (id, name) in device_labels(&crate::knock::devices()) {
+        each(ctx, c(&id).as_ptr(), c(&name).as_ptr());
+    }
+}
+
+/// The menu's "Forget", after its question.
+#[no_mangle]
+pub extern "C" fn ipd_rust_forget(id: *const c_char) {
+    crate::knock::forget_device(&from_c(id));
 }
 
 /// Where system audio plays (0 computer, 1 iPad), for the menu's check marks.
@@ -768,6 +794,14 @@ pub fn find_services(service_type: &str, wait: std::time::Duration) -> Vec<super
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paired_devices_of_one_name_are_told_apart() {
+        let d = |id: &str, name: &str| (id.repeat(8), name.to_string());
+        let names: Vec<_> = super::device_labels(&[d("0a", "iPad"), d("0b", "Tom's\nmini"), d("0c", "iPad")]).into_iter().map(|l| l.1).collect();
+        assert_eq!(names, ["iPad (0a0a)", "Tom's mini", "iPad (0c0c)"]);
+        assert!(super::device_labels(&[]).is_empty());
+    }
+
     /// Reads the real screens, changes nothing.
     #[test]
     fn every_screen_has_a_lasting_key_and_one_is_the_main() {

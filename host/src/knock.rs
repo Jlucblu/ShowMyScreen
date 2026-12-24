@@ -46,6 +46,37 @@ pub fn is_paired(id: &str) -> bool {
     SEC.get().is_some_and(|s| s.is_trusted_prefix(id))
 }
 
+/// The paired devices for the menu: id and name.
+#[allow(dead_code)]
+pub fn devices() -> Vec<(String, String)> {
+    SEC.get().map(|s| s.devices()).unwrap_or_default()
+}
+
+/// This computer's user calls an iPad: one declined or forgotten a moment ago may ask to pair again.
+#[allow(dead_code)]
+pub fn ask_again() {
+    if let Some(s) = SEC.get() {
+        s.ask_again();
+    }
+}
+
+/// Forgets a paired device: it has to pair again. Its Wi-Fi session ends (Hub::end_forgotten); one over the cable goes
+/// on, since the cable needs no pairing.
+#[allow(dead_code)]
+pub fn forget_device(id: &str) {
+    match SEC.get().map(|s| s.forget(id)) {
+        Some(Ok(Some(name))) => {
+            eprintln!("'{name}' forgotten: it has to pair again");
+            let mut lost = LOST.lock().unwrap_or_else(|e| e.into_inner());
+            if lost.as_ref().is_some_and(|l| l.id == id) {
+                *lost = None;
+            }
+        }
+        Some(Err(e)) => eprintln!("cannot forget the device: {e:#}"),
+        _ => {}
+    }
+}
+
 pub fn channel() -> mpsc::Receiver<Knock> {
     let (tx, rx) = mpsc::channel();
     *TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
@@ -132,7 +163,8 @@ pub fn session_started() {
 pub fn session_ended(peer: Option<[u8; 32]>, device: &str, link: Link, left: bool) {
     let mut lost = LOST.lock().unwrap_or_else(|e| e.into_inner());
     *lost = match (link, left, peer) {
-        (Link::Net, false, Some(k)) => {
+        // a forgotten device is not called back
+        (Link::Net, false, Some(k)) if SEC.get().is_none_or(|s| s.is_trusted(&k)) => {
             eprintln!("safety net: will bring '{device}' back if it does not return by itself");
             Some(Lost {
                 id: crate::secure::hex(&k[..8]),

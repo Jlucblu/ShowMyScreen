@@ -360,11 +360,27 @@ fn a_pairing_nobody_confirms_shows_nothing() {
     assert!(!all.contains("capture started"), "{all}");
 }
 
+/// After a no, an iPad that returns by itself (it confirms at once) is refused quietly; one whose user picked this
+/// computer and types the code in (its answer takes a while) may ask again.
+#[test]
+fn after_a_no_only_an_ipad_picked_by_hand_asks_again() {
+    let b = Bench::start_with("picked", &[]);
+    let asked = || b.log().matches("pairing request from").count();
+    b.end(b.probe(b.port, &["--seconds", "3"]));
+    assert_eq!(asked(), 1, "{}", b.log());
+    let (ok, all) = b.end(b.probe(b.port, &["--seconds", "3"]));
+    assert!(!ok && all.contains("not asking again yet"), "{all}");
+    assert_eq!(asked(), 1, "{all}");
+    let (ok, all) = b.end(b.probe(b.port, &["--seconds", "3", "--slow-confirm", "2"]));
+    assert!(!ok, "{all}");
+    assert_eq!(asked(), 2, "{all}");
+}
+
 /// An iPad that forgot this computer asks for its code: the host, which still knows the iPad, has to show one.
 #[test]
 fn a_known_ipad_that_asks_for_the_code_gets_it() {
     let b = Bench::start("code");
-    b.verdict(b.probe(b.port, &["--seconds", "3"]));
+    b.verdict(b.probe(b.port, &["--seconds", "6"])); // a host just started lets the displays settle for up to 3 s
     let v = b.verdict(b.probe(b.port, &["--seconds", "3"]));
     assert!(!v.all.contains("waits for the code"), "both know each other: {}", v.all);
     let v = b.verdict(b.probe(b.port, &["--seconds", "3", "--slow-confirm", "3"]));

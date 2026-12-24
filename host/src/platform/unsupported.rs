@@ -32,7 +32,7 @@ pub fn run_app() -> ! {
 
 pub fn set_status(_s: super::Status) {}
 
-pub fn ask_pairing(_peer: &str, _code: &str) -> bool {
+pub fn ask_pairing(_peer: &str, _code: &str, _over: &std::sync::atomic::AtomicBool) -> bool {
     false
 }
 

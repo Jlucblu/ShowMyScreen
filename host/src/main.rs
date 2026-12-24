@@ -245,6 +245,10 @@ fn run(args: Args) -> Result<()> {
             let hub_ref = &hub;
             sc.spawn(move || knock::serve(knocks, hub_ref, run_session));
             sc.spawn(move || knock::safety_net(hub_ref));
+            sc.spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(500));
+                hub_ref.end_forgotten(|k| sec.is_trusted(k));
+            });
             sc.spawn(move || {
                 for c in listener.incoming().flatten() {
                     let peer = c.peer_addr().map(|a| a.to_string()).unwrap_or_default(); // with the port: the iPad logs it too

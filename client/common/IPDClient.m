@@ -12,8 +12,10 @@
 #import "IPDAudioDecode.h"
 #import "IPDDial.h"
 #import "IPDDialTicket.h"
+#import "IPDEarlyReply.h"
 #import <CoreMedia/CoreMedia.h>
 #include <sys/sysctl.h>
+#include <poll.h>
 #import <QuartzCore/QuartzCore.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -92,7 +94,7 @@ static uint16_t socketPort(const struct sockaddr_storage *addr) {
     BOOL _suspended;          // lock: app is in the background
     BOOL _keepPicture;        // lock: the session ends for a restart (low-latency switch): keep the last image
     double _holdCableUntil;   // lock: a cable session was ended by the user: refuse the host's redial until then
-    int _dialsInFlight;       // @synchronized(self): outgoing connects not yet finished
+    int _dialsInFlight;       // @synchronized(self): outgoing connections not yet through their handshake
     BOOL _ready, _secure;     // lock: the session is past the handshake / encrypted
     BOOL _sessionUSB;         // lock
     // Dials by their number: a newer pick, or the end of the automatic return, leaves the older ones without effect
@@ -604,7 +606,7 @@ static void tuneSocket(int fd) {
             if ([self isSuspended]) { close(fd); break; }
             tuneSocket(fd);
             [self logLater:@"connection accepted (cable or knock)"];
-            [ipdThread(^{ [self handleConnection:fd ticket:NULL expecting:nil]; }) start];
+            [ipdThread(^{ [self handleConnection:fd ticket:NULL expecting:nil redial:nil]; }) start];
         }
 
         pthread_mutex_lock(&_lock);
@@ -641,8 +643,8 @@ static void tuneSocket(int fd) {
     [ipdThread(^{
         int err = 0;
         int fd = ipd_dial(host.UTF8String, port, 4000, &err); // a few seconds, not the system's SYN retries
-        @synchronized (self) { self->_dialsInFlight--; }
         if (fd < 0) {
+            [self dialOver];
             [self logLater:[NSString stringWithFormat:@"could not reach %@:%u (%s, %@)", host, port, strerror(err), byUser ? @"picked" : @"automatic"]];
             if (byUser) [self failed:[NSString stringWithFormat:NSLocalizedString(@"Could not reach %@.", nil), host] pick:ticket.number];
             return;
@@ -652,8 +654,16 @@ static void tuneSocket(int fd) {
         socklen_t ml = sizeof me;
         uint16_t lport = getsockname(fd, (struct sockaddr *)&me, &ml) == 0 ? socketPort(&me) : 0;
         [self logLater:[NSString stringWithFormat:@"dialed %@:%u from port %u (%@)", host, port, lport, byUser ? @"picked" : @"automatic"]];
-        [self handleConnection:fd ticket:&ticket expecting:hostId];
+        [self handleConnection:fd ticket:&ticket expecting:hostId redial:^int {
+            int e = 0, again = ipd_dial(host.UTF8String, port, 4000, &e);
+            if (again >= 0) tuneSocket(again);
+            return again;
+        }];
     }) start];
+}
+
+- (void)dialOver {
+    @synchronized (self) { _dialsInFlight--; }
 }
 
 // The computer ended the running session.
@@ -677,6 +687,19 @@ static void tuneSocket(int fd) {
 #pragma mark - connections
 
 typedef enum { IPDRefusedNot, IPDRefusedBackground, IPDRefusedForgotten, IPDRefusedOvertaken } IPDRefusal;
+
+// How a handshake ended. Asks: the computer does not know this iPad any more and is asking its user (automatic dials
+// only). Forgotten, Refused: it does not know this iPad and one of the users said no; Forgotten: the iPad did know it.
+typedef enum { IPDHandFailed, IPDHandDone, IPDHandAsks, IPDHandForgotten, IPDHandRefused } IPDHand;
+
+// A computer that knows this iPad confirms right after its nonce; one that is silent for longer is asking its user (s).
+static const double kKnownAnswersIn = 1;
+
+static NSString *hexOf(const uint8_t *b, int n) {
+    NSMutableString *s = [NSMutableString stringWithCapacity:n * 2];
+    for (int i = 0; i < n; i++) [s appendFormat:@"%02x", b[i]];
+    return s;
+}
 
 static BOOL writeMsg(int fd, uint8_t type, const void *p, size_t n) {
     uint8_t *buf = malloc(n + 5);
@@ -724,7 +747,7 @@ static BOOL isLoopbackPeer(int fd) {
 
 // Runs a delegate prompt on the main thread and waits for the answer (NO after the timeout, or once the dial it
 // is about no longer counts: the question goes away with it).
-- (BOOL)ask:(id (^)(void (^reply)(BOOL)))prompt timeout:(int)seconds ticket:(const IPDDialTicket *)ticket {
+- (BOOL)ask:(id (^)(void (^reply)(BOOL)))prompt timeout:(int)seconds ticket:(const IPDDialTicket *)ticket over:(BOOL (^)(void))over {
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block BOOL accepted = NO, answered = NO;
     __block id question = nil;
@@ -738,7 +761,7 @@ static BOOL isLoopbackPeer(int fd) {
     });
     const double until = nowSec() + seconds;
     BOOL inTime = NO;
-    while (!inTime && nowSec() < until && [self stillWanted:ticket])
+    while (!inTime && nowSec() < until && [self stillWanted:ticket] && !(over && over()))
         inTime = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC)) == 0;
     dispatch_sync(dispatch_get_main_queue(), ^{
         answered = YES; // a late tap must not count
@@ -748,8 +771,8 @@ static BOOL isLoopbackPeer(int fd) {
     return inTime && accepted;
 }
 
-// ticket: of a dial; NULL for a connection a computer made (cable or knock).
-- (void)handleConnection:(int)fd ticket:(const IPDDialTicket *)ticket expecting:(NSString *)hostId {
+// ticket: of a dial; NULL for a connection a computer made (cable or knock). redial: connects to the same address again.
+- (void)handleConnection:(int)fd ticket:(const IPDDialTicket *)ticket expecting:(NSString *)hostId redial:(int (^)(void))redial {
     const BOOL outgoing = ticket != NULL, byUser = ticket && ticket->user;
     const NSUInteger number = ticket ? ticket->number : 0;
     BOOL usb = !outgoing && isLoopbackPeer(fd);
@@ -788,7 +811,7 @@ static BOOL isLoopbackPeer(int fd) {
         if (busy && !same) {
             BOOL take = [self respondsToSwitch] && [self ask:^id(void (^reply)(BOOL)) {
                 return [self.delegate ipdClientSwitchRequestFrom:hostName reply:reply];
-            } timeout:30 ticket:NULL];
+            } timeout:30 ticket:NULL over:nil];
             if (!take) {
                 writeMsg(fd, C2H_BUSY, NULL, 0);
                 close(fd);
@@ -796,9 +819,30 @@ static BOOL isLoopbackPeer(int fd) {
             }
         }
     } else {
-        if (![self handshake:fd ticket:ticket tx:&tx rx:&rx hostKey:hostKey hostName:&hostName expecting:hostId]) {
+        IPDHand hand = [self handshake:fd ticket:ticket confirmFirst:outgoing && !byUser tx:&tx rx:&rx hostKey:hostKey hostName:&hostName expecting:hostId];
+        if (hand == IPDHandAsks) {
+            // The computer has our yes already: whoever pressed Pair there now would have compared nothing. Hanging up takes
+            // its question away; on a new connection the iPad asks for the code, as with a new computer.
+            [self logLater:@"the computer does not know this iPad any more: connecting again to pair"];
             close(fd);
-            if (byUser) [self failed:NSLocalizedString(@"Not connected: pairing was declined or the computer did not answer.", nil) pick:number];
+            usleep(1000 * 1000); // its question needs a moment to go: one at a time there
+            fd = [self stillWanted:ticket] ? redial() : -1;
+            hand = fd < 0 ? IPDHandFailed : [self handshake:fd ticket:ticket confirmFirst:NO tx:&tx rx:&rx hostKey:hostKey hostName:&hostName expecting:hostId];
+        }
+        if (outgoing) [self dialOver]; // until here: an automatic dial beside a question would be refused for it
+        if (hand != IPDHandDone) {
+            if (fd >= 0) close(fd);
+            const BOOL forgotten = hand == IPDHandForgotten;
+            if ((forgotten || hand == IPDHandRefused) && [self stillWanted:ticket]) {
+                NSString *key = hexOf(hostKey, 32);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if ([self.delegate respondsToSelector:@selector(ipdClientPairingRefusedBy:key:)]) [self.delegate ipdClientPairingRefusedBy:hostName key:key];
+                });
+            }
+            NSString *why = forgotten ? [NSString stringWithFormat:NSLocalizedString(@"“%@” has forgotten this iPad. Connect again to pair.", nil), hostName]
+                                      : NSLocalizedString(@"Not connected: pairing was declined or the computer did not answer.", nil);
+            if (byUser) [self failed:why pick:number];
+            else if (forgotten && !self.connected && [self stillWanted:ticket]) [self failed:why];
             return;
         }
         pthread_mutex_lock(&_lock);
@@ -812,7 +856,7 @@ static BOOL isLoopbackPeer(int fd) {
         if (!byUser && busy) {
             BOOL take = !outgoing && !same && [self respondsToKnock] && [self ask:^id(void (^reply)(BOOL)) {
                 return [self.delegate ipdClientKnockFrom:hostName reply:reply];
-            } timeout:30 ticket:NULL];
+            } timeout:30 ticket:NULL over:nil];
             if (!take) {
                 [self log:[NSString stringWithFormat:@"not replacing the running session (%@)", outgoing ? @"automatic return" : same ? @"same computer" : @"declined"]];
                 if (!outgoing) writeSealed(fd, &tx, C2H_BUSY);
@@ -953,9 +997,11 @@ static BOOL isLoopbackPeer(int fd) {
 
 // ---- secure handshake (network connections; see PROTOCOL.md) ----
 
-- (BOOL)handshake:(int)fd ticket:(const IPDDialTicket *)ticket tx:(IPDCipher *)tx rx:(IPDCipher *)rx hostKey:(uint8_t[32])hs hostName:(NSString **)hostName expecting:(NSString *)hostId {
-    struct timeval longWait = {120, 0}, normal = {5, 0}; // pairing waits for people on both sides
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &longWait, sizeof longWait);
+// confirmFirst: an automatic return tells a computer it knows yes at once. The host tells it by that from a pick by hand, and after
+// a no or Forget there refuses it for a minute without a question (secure.rs, QUIET).
+- (IPDHand)handshake:(int)fd ticket:(const IPDDialTicket *)ticket confirmFirst:(BOOL)confirmFirst tx:(IPDCipher *)tx rx:(IPDCipher *)rx hostKey:(uint8_t[32])hs hostName:(NSString **)hostName expecting:(NSString *)hostId {
+    struct timeval longWait = {120, 0}, normal = {5, 0}; // pairing waits for people on both sides, the steps before it for nobody
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &normal, sizeof normal);
 
     uint8_t ssk[32], spk[32], esk[32], epk[32], nc[32];
     [IPDSecure.shared copySecretKey:ssk publicKey:spk];
@@ -979,9 +1025,7 @@ static BOOL isLoopbackPeer(int fd) {
         memcpy(hs, b + 1, 32); memcpy(he, b + 33, 32); memcpy(commit, b + 65, 32);
         *hostName = [[NSString alloc] initWithBytes:b + 97 length:h.length - 97 encoding:NSUTF8StringEncoding] ?: @"?";
         if (hostId) { // a remembered address may belong to another computer by now: no question, no session
-            NSMutableString *id8 = [NSMutableString string];
-            for (int i = 0; i < 8; i++) [id8 appendFormat:@"%02x", hs[i]];
-            ok = [id8 isEqualToString:hostId];
+            ok = [hexOf(hs, 8) isEqualToString:hostId];
         }
         ok = ok && writeMsg(fd, C2H_SEC_NONCE, nc, 32);
     }
@@ -993,7 +1037,7 @@ static BOOL isLoopbackPeer(int fd) {
         ipd_blake2b(check, 32, nh, 32);
         ok = memcmp(check, commit, 32) == 0; // the host committed to n_h before seeing n_c
     }
-    BOOL paired = NO;
+    IPDHand hand = IPDHandFailed;
     if (ok) {
         uint8_t t[14 + 32 * 6 + 32 * 4];
         size_t tl = 14;
@@ -1021,39 +1065,76 @@ static BOOL isLoopbackPeer(int fd) {
         for (int i = 0; i < 8; i++) v = v << 8 | sas[i];
         uint32_t code = (uint32_t)(v % 1000000);
 
-        BOOL known = [IPDSecure.shared trustedNameForKey:hs] != nil;
-        NSString *name = *hostName;
-        NSString *codeText = [NSString stringWithFormat:@"%03u %03u", code / 1000, code % 1000];
-        BOOL accepted = known || ([self stillWanted:ticket] && [self.delegate respondsToSelector:@selector(ipdClientPairingRequestFrom:code:reply:)] &&
-                                  [self ask:^id(void (^reply)(BOOL)) {
-                                      return [self.delegate ipdClientPairingRequestFrom:name code:codeText reply:reply];
-                                  } timeout:110 ticket:ticket]);
-        accepted = accepted && [self stillWanted:ticket];
-        uint8_t msg[4 + 2 + 16];
-        msg[4] = C2H_SEC_CONFIRM;
-        msg[5] = accepted ? 1 : 0;
-        ipd_cipher_seal(tx, msg + 4, 2);
-        wr32(msg, 2 + 16);
-        ok = writeFully(fd, msg, sizeof msg);
+        uint8_t reply[4 + 2 + 16], *const r = reply; // a block cannot hold an array
+        __block BOOL answered = NO, hostAccepts = NO, hostRefuses = NO, gone = NO; // refuses: its own no, not a broken message
+        void (^openReply)(void) = ^{
+            answered = YES;
+            BOOL genuine = rd32(r) == 18 && ipd_cipher_open(rx, r + 4, 18) && r[4] == H2C_SEC_CONFIRM;
+            hostAccepts = genuine && r[5] == 1;
+            hostRefuses = genuine && r[5] == 0;
+        };
+        // the computer said no, or went away, while the user is still typing: the question has nothing left to ask
+        BOOL (^over)(void) = ^BOOL {
+            IPDEarlyReply e = ipd_early_reply(fd, answered ? NULL : r, 4 + 2 + 16);
+            if (e == IPDReplyHere) openReply();
+            gone = e == IPDReplyGone;
+            return gone || (answered && !hostAccepts);
+        };
 
-        uint8_t reply[4 + 2 + 16];
-        ok = ok && readFully(fd, reply, sizeof reply) && rd32(reply) == 18 && ipd_cipher_open(rx, reply + 4, 18) &&
-             reply[4] == H2C_SEC_CONFIRM && reply[5] == 1;
-        paired = ok && accepted;
-        if (paired && !known) {
-            pthread_mutex_lock(&_lock);
-            paired = [self stillWantedLocked:ticket];
-            if (paired) [IPDSecure.shared trustKey:hs name:name];
-            pthread_mutex_unlock(&_lock);
+        BOOL (^confirm)(BOOL) = ^BOOL(BOOL yes) {
+            uint8_t msg[4 + 2 + 16];
+            msg[4] = C2H_SEC_CONFIRM;
+            msg[5] = yes ? 1 : 0;
+            ipd_cipher_seal(tx, msg + 4, 2);
+            wr32(msg, 2 + 16);
+            return writeFully(fd, msg, sizeof msg);
+        };
+
+        const BOOL known = [IPDSecure.shared trustedNameForKey:hs] != nil, confirmed = known && confirmFirst;
+        if (confirmed) ok = [self stillWanted:ticket] && confirm(YES);
+        BOOL silent = NO; // the iPad knows the computer, the computer does not know the iPad
+        if (known && ok) {
+            const double until = nowSec() + kKnownAnswersIn;
+            while (!over() && !answered && nowSec() < until) poll(&(struct pollfd){.fd = fd, .events = POLLIN}, 1, 50);
+            silent = !answered && !gone;
+        }
+        if (confirmed) {
+            hand = !ok ? IPDHandFailed : silent ? IPDHandAsks : hostAccepts ? IPDHandDone : hostRefuses ? IPDHandForgotten : IPDHandFailed;
+        } else {
+            NSString *name = *hostName;
+            NSString *codeText = [NSString stringWithFormat:@"%03u %03u", code / 1000, code % 1000];
+            __block BOOL userRefuses = NO; // the user's own no, not a question that ran out or went away
+            BOOL accepted = hostAccepts;
+            if (!known || silent)
+                accepted = [self stillWanted:ticket] && [self.delegate respondsToSelector:@selector(ipdClientPairingRequestFrom:code:forgotten:reply:)] &&
+                           [self ask:^id(void (^reply)(BOOL)) {
+                               return [self.delegate ipdClientPairingRequestFrom:name code:codeText forgotten:known reply:^(BOOL yes) {
+                                   userRefuses = !yes;
+                                   reply(yes);
+                               }];
+                           } timeout:110 ticket:ticket over:over];
+            accepted = accepted && [self stillWanted:ticket];
+            ok = confirm(accepted);
+
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &longWait, sizeof longWait);
+            if (ok && !answered && readFully(fd, r, sizeof reply)) openReply();
+            BOOL paired = ok && accepted && hostAccepts;
+            if (paired && (!known || silent)) {
+                pthread_mutex_lock(&_lock);
+                paired = [self stillWantedLocked:ticket];
+                if (paired) [IPDSecure.shared trustKey:hs name:name];
+                pthread_mutex_unlock(&_lock);
+            }
+            hand = paired ? IPDHandDone : !hostRefuses && !userRefuses ? IPDHandFailed : known ? IPDHandForgotten : IPDHandRefused;
         }
     }
     ipd_wipe(ssk, 32); ipd_wipe(esk, 32);
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &normal, sizeof normal);
-    if (!paired) {
+    if (hand != IPDHandDone) {
         ipd_cipher_wipe(tx); ipd_cipher_wipe(rx);
-        [self log:@"secure handshake failed or declined"];
+        if (hand != IPDHandAsks) [self log:hand == IPDHandForgotten ? @"not connected: the computer does not know this iPad any more" : @"secure handshake failed or declined"];
     }
-    return paired;
+    return hand;
 }
 
 // The session loop: HELLO, then video, audio and control until the connection ends.

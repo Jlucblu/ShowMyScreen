@@ -5,7 +5,7 @@ OPUS    := ../third_party/opus
 CFLAGS  := -fobjc-arc -O2 -g -Wall -Wno-unused-parameter -Icommon -I../third_party/monocypher -I$(OPUS)/include -Werror=unguarded-availability
 MONO    := ../third_party/monocypher
 COMMON_SRC := common/IPDClient.m common/IPDAudioPlayer.m common/IPDSecure.m common/IPDReassembly.c \
-              common/IPDInput.c common/IPDAudioDecode.c common/IPDJitter.c common/IPDDial.c common/IPDDialTicket.c common/IPDUdpWatch.c common/IPDLayerWatch.c common/IPDStallWatch.c common/IPDDevice.c common/IPDCompat.m $(MONO)/monocypher.c
+              common/IPDInput.c common/IPDAudioDecode.c common/IPDJitter.c common/IPDDial.c common/IPDDialTicket.c common/IPDEarlyReply.c common/IPDUdpWatch.c common/IPDLayerWatch.c common/IPDStallWatch.c common/IPDDevice.c common/IPDCompat.m $(MONO)/monocypher.c
 DEPS       := $(COMMON_SRC) $(wildcard common/*.h) $(MONO)/monocypher.h
 IOS_SRC    := ios/main.m ios/IPDTouchMouse.m ios/IPDHostPicker.m ios/IPDKeyboard.m \
               ios/IPDIcons.c ios/IPDSleepTimer.c ios/IPDCharKeys.c ios/IPDZoom.c ios/IPDPanel.c ios/IPDPower.c ios/IPDPowerRead.c ios/IPDFloatingPanel.m ios/IPDStatsLine.c ios/IPDMenuViews.m ios/IPDAlert.m ios/IPDAddress.c
@@ -118,7 +118,7 @@ $(BUILD)/ipd-viewer: macos-viewer/main.m $(DEPS) $(BUILD)/mac/libopus.a
 # --- tests (on the Mac, under AddressSanitizer + UBSan; ASan reports exit with 86) ---
 TEST_FLAGS := -std=c11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Icommon -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 
-test: $(BUILD)/test_statsline $(BUILD)/test_address $(BUILD)/test_trusted $(BUILD)/test_power $(BUILD)/test_compat $(BUILD)/test_device $(BUILD)/test_decodestats $(BUILD)/test_layerwatch $(BUILD)/test_stallwatch $(BUILD)/test_udpwatch $(BUILD)/test_charkeys $(BUILD)/test_reassembly $(BUILD)/test_input $(BUILD)/test_seal $(BUILD)/test_audio $(BUILD)/test_jitter $(BUILD)/test_icons $(BUILD)/test_dial $(BUILD)/test_dialticket $(BUILD)/test_sleep $(BUILD)/test_zoom $(BUILD)/test_panel
+test: $(BUILD)/test_statsline $(BUILD)/test_address $(BUILD)/test_trusted $(BUILD)/test_power $(BUILD)/test_compat $(BUILD)/test_device $(BUILD)/test_decodestats $(BUILD)/test_layerwatch $(BUILD)/test_stallwatch $(BUILD)/test_udpwatch $(BUILD)/test_charkeys $(BUILD)/test_reassembly $(BUILD)/test_input $(BUILD)/test_seal $(BUILD)/test_audio $(BUILD)/test_jitter $(BUILD)/test_icons $(BUILD)/test_dial $(BUILD)/test_dialticket $(BUILD)/test_earlyreply $(BUILD)/test_forgotten $(BUILD)/test_sleep $(BUILD)/test_zoom $(BUILD)/test_panel
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_reassembly $(T)
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_input
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_audio
@@ -128,6 +128,9 @@ test: $(BUILD)/test_statsline $(BUILD)/test_address $(BUILD)/test_trusted $(BUIL
 	$(BUILD)/test_icons
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_dial
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_dialticket
+	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_earlyreply
+	@mkdir -p $(BUILD)/test-home
+	CFFIXED_USER_HOME=$(abspath $(BUILD))/test-home $(BUILD)/test_forgotten
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_statsline
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_address
 	ASAN_OPTIONS=exitcode=86:detect_leaks=0 $(BUILD)/test_trusted
@@ -177,6 +180,15 @@ $(BUILD)/test_device: tests/test_device.c common/IPDDevice.c common/IPDDevice.h
 $(BUILD)/test_dialticket: tests/test_dialticket.c common/IPDDialTicket.c common/IPDDialTicket.h
 	@mkdir -p $(BUILD)
 	$(CC) $(TEST_FLAGS) tests/test_dialticket.c common/IPDDialTicket.c -o $@
+$(BUILD)/test_earlyreply: tests/test_earlyreply.c common/IPDEarlyReply.c common/IPDEarlyReply.h
+	@mkdir -p $(BUILD)
+	$(CC) $(TEST_FLAGS) tests/test_earlyreply.c common/IPDEarlyReply.c -o $@
+
+$(BUILD)/test_forgotten: tests/test_forgotten.m $(DEPS) $(BUILD)/mac/libopus.a
+	@mkdir -p $(BUILD)
+	$(CC) $(MAC_T) $(CFLAGS) tests/test_forgotten.m $(COMMON_SRC) $(BUILD)/mac/libopus.a -o $@ \
+		-framework Foundation -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework AudioToolbox
+
 $(BUILD)/test_dial: tests/test_dial.c common/IPDDial.c common/IPDDial.h
 	@mkdir -p $(BUILD)
 	$(CC) $(TEST_FLAGS) tests/test_dial.c common/IPDDial.c -o $@

@@ -19,7 +19,11 @@ typedef NS_ENUM(uint8_t, IPDMouseButton) { IPDMouseLeft = 0, IPDMouseRight = 1, 
 // A computer the device has not paired with wants to connect over the network. Show the code and
 // call reply once; without this method such connections are refused.
 // These three return the question shown, which ipdClientPromptFinished: names later: several may be open at once.
-- (id)ipdClientPairingRequestFrom:(NSString *)host code:(NSString *)code reply:(void (^)(BOOL accept))reply;
+// forgotten: the iPad did pair with it, but the computer no longer knows the iPad.
+- (id)ipdClientPairingRequestFrom:(NSString *)host code:(NSString *)code forgotten:(BOOL)forgotten reply:(void (^)(BOOL accept))reply;
+// The computer does not know this iPad, and one of the two users said no to pairing: whatever is kept about it (key: its
+// whole key, hex) is out of date, and returning to it by itself would only ask again. Comes before ipdClientConnectFailed:.
+- (void)ipdClientPairingRefusedBy:(NSString *)host key:(NSString *)key;
 // Another computer was connected by cable while a session runs: switch to it or keep charging only.
 // No answer within 30 s keeps the current session; without this method the cable is ignored.
 - (id)ipdClientSwitchRequestFrom:(NSString *)host reply:(void (^)(BOOL switchNow))reply;

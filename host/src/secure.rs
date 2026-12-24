@@ -5,8 +5,9 @@ use crate::protocol::{c2h, h2c, read_frame, read_msg, write_msg};
 use anyhow::{bail, Context, Result};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod ffi {
     extern "C" {
@@ -31,6 +32,14 @@ const VERSION: u8 = 1;
 const TAG: usize = 16;
 /// Pairing waits for a person on each side.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// After a no, or Forget, an iPad that still knows this computer is refused without a question for this long: it returns
+/// by itself every few seconds, and would put the question up again each time.
+const QUIET: Duration = Duration::from_secs(60);
+
+fn timed_out(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<io::Error>().map(|e| e.kind()), Some(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut))
+}
 
 fn random32() -> [u8; 32] {
     let mut b = [0u8; 32];
@@ -299,6 +308,27 @@ impl Drop for CodeOnScreen {
     }
 }
 
+/// Runs `ours` (this computer's side of a pairing, its question included) while `read` waits for the iPad's answer: a
+/// no, or the end of the connection, sets the flag `ours` gets, and the question has nothing left to ask.
+fn while_the_ipad_answers<R>(read: impl FnOnce() -> Result<(u8, Vec<u8>)> + Send, ours: impl FnOnce(&AtomicBool) -> R) -> (R, Result<(u8, Vec<u8>)>) {
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let answer = s.spawn(|| {
+            let a = read();
+            if !a.as_ref().is_ok_and(agrees) {
+                over.store(true, Ordering::SeqCst);
+            }
+            a
+        });
+        let r = ours(&over);
+        (r, answer.join().unwrap_or_else(|_| Err(anyhow::anyhow!("reading the iPad's answer failed"))))
+    })
+}
+
+fn agrees((ty, p): &(u8, Vec<u8>)) -> bool {
+    *ty == c2h::SEC_CONFIRM && p.first() == Some(&1)
+}
+
 /// The host's long-term key, the devices it trusts and how it treats new ones.
 pub struct Security {
     sk: [u8; 32],
@@ -306,6 +336,8 @@ pub struct Security {
     pub name: String,
     dir: PathBuf,
     trusted: Mutex<Vec<([u8; 32], String)>>,
+    /// devices declined or forgotten here a moment ago (QUIET)
+    declined: Mutex<Vec<([u8; 32], Instant)>>,
     /// --pair: accept new devices without asking in the terminal (the iPad user still confirms)
     pub auto_pair: bool,
 }
@@ -348,7 +380,7 @@ impl Security {
             let h = gethostname::gethostname().to_string_lossy().into_owned();
             h.trim_end_matches(".local").to_string()
         });
-        Ok(Security { pk: public_key(&sk), sk, name, dir, trusted: Mutex::new(trusted), auto_pair })
+        Ok(Security { pk: public_key(&sk), sk, name, dir, trusted: Mutex::new(trusted), declined: Mutex::default(), auto_pair })
     }
 
     pub fn public_key(&self) -> [u8; 32] {
@@ -376,6 +408,12 @@ impl Security {
         let mut next = t.clone();
         next.retain(|(k, _)| *k != pk);
         next.push((pk, name.replace('\n', " ")));
+        self.save(&next)?;
+        *t = next;
+        Ok(())
+    }
+
+    fn save(&self, next: &[([u8; 32], String)]) -> Result<()> {
         let text: String = next.iter().map(|(k, n)| format!("{} {}\n", hex(k), n)).collect();
         let path = self.dir.join("trusted");
         let tmp = self.dir.join(format!(".trusted-{}", hex(&random32())));
@@ -386,8 +424,45 @@ impl Security {
             let _ = std::fs::remove_file(&tmp);
             return Err(err).with_context(|| format!("cannot write {}", path.display()));
         }
-        *t = next;
         Ok(())
+    }
+
+    /// The devices that connect without asking: the id each announces (the first 8 bytes of its key, hex) and its name.
+    pub fn devices(&self) -> Vec<(String, String)> {
+        self.trusted.lock().unwrap().iter().map(|(k, n)| (hex(&k[..8]), n.clone())).collect()
+    }
+
+    pub fn is_trusted(&self, pk: &[u8; 32]) -> bool {
+        self.trusted_name(pk).is_some()
+    }
+
+    /// Takes the device of this id off the list: from then on it has to pair again. Its name; None: not on the list.
+    pub fn forget(&self, id: &str) -> Result<Option<String>> {
+        let mut t = self.trusted.lock().unwrap();
+        let (gone, kept): (Vec<_>, Vec<_>) = t.iter().cloned().partition(|(k, _)| hex(&k[..8]) == id);
+        let Some((_, name)) = gone.first().cloned() else { return Ok(None) };
+        self.save(&kept)?;
+        *t = kept;
+        drop(t);
+        for (k, _) in gone {
+            self.decline(k);
+        }
+        Ok(Some(name))
+    }
+
+    fn decline(&self, pk: [u8; 32]) {
+        let mut d = self.declined.lock().unwrap();
+        d.retain(|(k, t)| *k != pk && t.elapsed() < QUIET);
+        d.push((pk, Instant::now()));
+    }
+
+    fn declined_lately(&self, pk: &[u8; 32]) -> bool {
+        self.declined.lock().unwrap().iter().any(|(k, t)| k == pk && t.elapsed() < QUIET)
+    }
+
+    /// This computer's user wants an iPad now: any may ask again.
+    pub fn ask_again(&self) {
+        self.declined.lock().unwrap().clear();
     }
 
     /// Runs the handshake after the client's SEC_HELLO; returns the ciphers and the device name.
@@ -436,19 +511,38 @@ impl Security {
         let code = u64::from_be_bytes(sas) % 1_000_000;
 
         let known = self.trusted_name(&c_static).is_some();
-        let accepted = known || self.ask(&peer_name, code);
-        tx.write_all(&tx_c.seal(h2c::SEC_CONFIRM, &[&[accepted as u8]]))?;
-        // The iPad answers at once unless it asks its user for the code: it may have forgotten this computer,
-        // which still knows it, or its user is still typing. The code has to be on this screen until then.
-        let shown = accepted.then(|| CodeOnScreen::unless_answered(&peer_name, code));
-        let answer = read_frame(&mut **rx);
-        drop(shown);
-        let (ty, p) = rx_c.open(answer?)?;
-        if ty != c2h::SEC_CONFIRM || p.first() != Some(&1) {
-            bail!("pairing declined on the iPad");
+        // An iPad that returns by itself knows this computer and confirms at once; one that asks its user for the
+        // code was picked by hand, and may ask here again right after a no.
+        let mut early = None;
+        if !known && !self.auto_pair && self.declined_lately(&c_static) {
+            rx.set_read_timeout_conn(Some(Duration::from_secs(1)))?;
+            early = match read_frame(&mut **rx) {
+                Ok(f) => Some(f),
+                Err(e) if timed_out(&e) => None,
+                Err(e) => return Err(e),
+            };
+            rx.set_read_timeout_conn(Some(HANDSHAKE_TIMEOUT))?;
         }
-        if !accepted {
-            bail!("pairing declined on this computer");
+        if early.is_some() {
+            eprintln!("'{peer_name}' was declined or forgotten here less than {} s ago: not asking again yet", QUIET.as_secs());
+        }
+        let quiet = early.is_some();
+        let read = || rx_c.open(early.map_or_else(|| read_frame(&mut **rx), Ok)?);
+        let (ours, answer) = while_the_ipad_answers(read, |over| -> Result<_> {
+            let accepted = known || (!quiet && self.ask(c_static, &peer_name, code, over));
+            let given_up = !accepted && !quiet && over.load(Ordering::SeqCst);
+            tx.write_all(&tx_c.seal(h2c::SEC_CONFIRM, &[&[accepted as u8]]))?;
+            // The iPad answers at once unless it asks its user for the code: it may have forgotten this computer,
+            // which still knows it, or its user is still typing. The code has to be on this screen until then.
+            Ok((accepted, given_up, accepted.then(|| CodeOnScreen::unless_answered(&peer_name, code))))
+        });
+        let (accepted, given_up) = ours.map(|(accepted, given_up, _shown)| (accepted, given_up))?;
+        let answer = answer?;
+        if !accepted && !given_up {
+            bail!("pairing declined on this computer"); // the iPad says no too then
+        }
+        if !agrees(&answer) {
+            bail!("pairing declined on the iPad");
         }
         if !known {
             self.trust(c_static, &peer_name)?;
@@ -457,7 +551,8 @@ impl Security {
         Ok((tx_c, rx_c, peer_name, c_static))
     }
 
-    fn ask(&self, peer: &str, code: u64) -> bool {
+    /// `over`: the iPad said no, or went away, meanwhile.
+    fn ask(&self, pk: [u8; 32], peer: &str, code: u64, over: &AtomicBool) -> bool {
         let Ok(_guard) = PAIRING.try_lock() else {
             eprintln!("another pairing request is waiting for an answer");
             return false;
@@ -468,12 +563,20 @@ impl Security {
             return true;
         }
         if crate::platform::gui() {
-            let ok = crate::platform::ask_pairing(peer, &code);
+            let ok = crate::platform::ask_pairing(peer, &code, over);
+            if !ok && over.load(Ordering::SeqCst) {
+                eprintln!("pairing with '{peer}' given up on the iPad");
+                return false; // nobody here said no: it may ask again at once
+            }
             eprintln!("pairing with '{peer}' {}", if ok { "accepted" } else { "declined" });
+            if !ok {
+                self.decline(pk);
+            }
             return ok;
         }
         if !io::stdin().is_terminal() {
             eprintln!("not a terminal: run with --pair to accept new devices");
+            self.decline(pk);
             return false;
         }
         eprint!("pair with '{peer}'? [y/N] ");
@@ -513,10 +616,69 @@ mod tests {
         let mut host = dir.load().unwrap();
         host.auto_pair = true;
         let guard = PAIRING.lock().unwrap();
-        let accepted = host.ask("iPad", 123456);
+        let accepted = host.ask([1; 32], "iPad", 123456, &AtomicBool::new(false));
         drop(guard);
         assert!(!accepted);
-        assert!(host.ask("iPad", 123456));
+        assert!(host.ask([1; 32], "iPad", 123456, &AtomicBool::new(false)));
+    }
+
+    /// The question on this computer goes away when the iPad's user gives up, not when the code was right.
+    #[test]
+    fn the_ipads_no_ends_the_question_here() {
+        let gone = |over: &AtomicBool| {
+            let end = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < end && !over.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            over.load(Ordering::SeqCst)
+        };
+        let confirm = |yes: u8| Ok((c2h::SEC_CONFIRM, vec![yes]));
+        assert!(while_the_ipad_answers(|| confirm(0), gone).0, "a wrong code three times, or Cancel");
+        assert!(while_the_ipad_answers(|| bail!("closed"), gone).0, "the iPad went away");
+        let (over, answer) = while_the_ipad_answers(|| confirm(1), gone);
+        assert!(!over && agrees(&answer.unwrap()));
+        // this computer first: its answer goes out while the iPad's user is still typing
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (_, answer) = while_the_ipad_answers(move || confirm(rx.recv_timeout(Duration::from_secs(5))?), |_| tx.send(1).unwrap());
+        assert!(agrees(&answer.unwrap()));
+    }
+
+    #[test]
+    fn a_forgotten_device_is_off_the_list_for_good() {
+        let dir = TestDir::new();
+        let host = dir.load().unwrap();
+        host.trust([1; 32], "one").unwrap();
+        host.trust([2; 32], "two").unwrap();
+        let id = |b: &str| b.repeat(8);
+        assert_eq!(host.devices(), [(id("01"), "one".to_string()), (id("02"), "two".to_string())]);
+        assert_eq!(host.forget(&id("01")).unwrap().as_deref(), Some("one"));
+        assert_eq!(host.forget(&id("01")).unwrap(), None);
+        assert!(!host.is_trusted(&[1; 32]) && host.is_trusted(&[2; 32]));
+        assert_eq!(dir.load().unwrap().devices(), [(id("02"), "two".to_string())]); // after a restart too
+    }
+
+    #[test]
+    fn a_device_that_cannot_be_forgotten_on_disk_stays_on_the_list() {
+        let dir = TestDir::new();
+        let host = dir.load().unwrap();
+        host.trust([1; 32], "one").unwrap();
+        std::fs::remove_file(dir.0.join("trusted")).unwrap();
+        std::fs::create_dir(dir.0.join("trusted")).unwrap();
+        assert!(host.forget(&"01".repeat(8)).is_err() && host.is_trusted(&[1; 32]));
+    }
+
+    /// An iPad that still knows this computer returns every few seconds: it must not ask each time.
+    #[test]
+    fn a_declined_or_forgotten_device_does_not_ask_again_at_once() {
+        let dir = TestDir::new();
+        let host = dir.load().unwrap();
+        host.decline([3; 32]);
+        assert!(host.declined_lately(&[3; 32]) && !host.declined_lately(&[4; 32]));
+        host.trust([1; 32], "one").unwrap();
+        host.forget(&"01".repeat(8)).unwrap();
+        assert!(host.declined_lately(&[1; 32]) && host.declined_lately(&[3; 32]));
+        host.ask_again();
+        assert!(!host.declined_lately(&[1; 32]) && !host.declined_lately(&[3; 32]));
     }
 
     #[test]

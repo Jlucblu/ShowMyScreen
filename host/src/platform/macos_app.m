@@ -23,6 +23,8 @@ static NSString *gLogPath;
 extern void ipd_rust_knock(const char *addr, uint16_t port, const char *name);
 extern int ipd_rust_is_paired(const char *id);
 extern void ipd_rust_my_id(char *buf, size_t len);
+extern void ipd_rust_devices(void *ctx, void (*each)(void *ctx, const char *id, const char *name));
+extern void ipd_rust_forget(const char *id);
 extern uint8_t ipd_rust_audio_mode(void);
 extern void ipd_rust_set_audio_mode(uint8_t mode);
 extern uint8_t ipd_rust_display_mode(void);
@@ -77,6 +79,7 @@ void ipd_mac_request_permissions(void) {
 @property(strong) NSMenuItem *soundIpad, *soundComputer;
 @property(strong) NSMenuItem *screenSecond, *screenMirror;
 @property(strong) NSMenuItem *viewOnly;
+@property(strong) NSMenuItem *trusted;
 @property(strong) NSNetServiceBrowser *browser;
 @property(strong) NSMutableArray<NSNetService *> *ipads; // iPads announcing _ipad-display._tcp
 @property(strong) NSMutableDictionary<NSString *, NSData *> *txt; // latest TXT record per iPad name
@@ -121,6 +124,9 @@ static IPDMenu *gMenu;
     self.viewOnly = [m addItemWithTitle:T(@"Block Input from iPad", @"Блокировать ввод с iPad") action:@selector(toggleViewOnly) keyEquivalent:@""];
     self.viewOnly.target = self;
     [m addItem:NSMenuItem.separatorItem];
+    self.trusted = [m addItemWithTitle:T(@"Trusted Devices", @"Доверенные устройства") action:nil keyEquivalent:@""];
+    self.trusted.submenu = [NSMenu new];
+    self.trusted.submenu.autoenablesItems = NO;
     NSMenuItem *log = [m addItemWithTitle:T(@"Open Log", @"Открыть журнал") action:@selector(openLog) keyEquivalent:@""];
     log.target = self;
     self.login = [m addItemWithTitle:T(@"Open at Login", @"Открывать при входе") action:@selector(toggleLogin) keyEquivalent:@""];
@@ -219,6 +225,39 @@ static NSString *ipv4(NSNetService *s) {
     ipd_rust_knock(addr.UTF8String, (uint16_t)s.port, s.name.UTF8String);
 }
 
+// ---------- paired iPads ----------
+
+static void addDevice(void *ctx, const char *cid, const char *cname) {
+    NSString *id_ = [NSString stringWithUTF8String:cid], *name = [NSString stringWithUTF8String:cname];
+    if (!id_ || !name) return;
+    NSMenuItem *it = [(__bridge NSMenu *)ctx addItemWithTitle:[NSString stringWithFormat:T(@"Forget “%@”…", @"Забыть «%@»…"), name]
+                                                       action:@selector(forget:) keyEquivalent:@""];
+    it.target = gMenu;
+    it.representedObject = @[id_, name];
+    it.enabled = !NSApp.modalWindow; // another question is open: one at a time
+}
+
+- (void)fillTrusted {
+    [self.trusted.submenu removeAllItems];
+    ipd_rust_devices((__bridge void *)self.trusted.submenu, addDevice);
+    self.trusted.hidden = self.trusted.submenu.numberOfItems == 0;
+}
+
+- (void)forget:(NSMenuItem *)it {
+    NSArray<NSString *> *device = it.representedObject;
+    NSAlert *a = [NSAlert new];
+    a.messageText = [NSString stringWithFormat:T(@"Forget “%@”?", @"Забыть «%@»?"), device[1]];
+    a.informativeText = T(@"Connecting over Wi-Fi will need pairing again: forget this computer on the iPad too, so that it asks for the code. The cable needs no pairing.",
+                          @"Для подключения по Wi-Fi потребуется повторное сопряжение: забудьте этот компьютер и на iPad, чтобы он спросил код. По кабелю сопряжение не нужно.");
+    // Return does not forget by accident; Esc cancels in every language
+    NSButton *yes = [a addButtonWithTitle:T(@"Forget", @"Забыть")];
+    yes.hasDestructiveAction = YES;
+    yes.keyEquivalent = @"";
+    [a addButtonWithTitle:T(@"Cancel", @"Отмена")].keyEquivalent = @"\033";
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([a runModal] == NSAlertFirstButtonReturn) ipd_rust_forget(device[0].UTF8String);
+}
+
 - (void)setConnected:(BOOL)on device:(NSString *)device link:(NSString *)link {
     self.connected = on;
     self.status.title = on ? [NSString stringWithFormat:T(@"Connected: %@ · %@", @"Подключён: %@ · %@"), device, link]
@@ -245,6 +284,7 @@ static NSString *ipv4(NSNetService *s) {
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     if (menu != self.item.menu) return;
     [self fillShowOn];
+    [self fillTrusted];
     for (NSNetService *s in self.ipads) if (!s.addresses.count) [s resolveWithTimeout:5]; // a late or failed resolve
     self.permissions.hidden = [self allGranted];
     BOOL ipad = ipd_rust_audio_mode() == 1;
@@ -338,8 +378,9 @@ void ipd_mac_set_status(int state, const char *device, const char *link) {
     });
 }
 
-/// Pairing confirmation for a new device; blocks the calling (session) thread. 1 = pair.
-int ipd_mac_ask_pairing(const char *peer, const char *code) {
+/// Pairing confirmation for a new device; blocks the calling (session) thread. 1 = pair. `over` set by another
+/// thread takes the question away (the iPad said no, or left).
+int ipd_mac_ask_pairing(const char *peer, const char *code, const atomic_bool *over) {
     NSString *p = [NSString stringWithUTF8String:peer];
     NSString *c = [NSString stringWithUTF8String:code];
     __block NSModalResponse r = NSAlertSecondButtonReturn;
@@ -353,7 +394,11 @@ int ipd_mac_ask_pairing(const char *peer, const char *code) {
         [NSApp activateIgnoringOtherApps:YES];
         // No answer within 110 s is a no: the handshake gives up after 120 s (secure.rs HANDSHAKE_TIMEOUT),
         // and a dialog left open would refuse every later pairing request (one at a time).
-        NSTimer *t = [NSTimer timerWithTimeInterval:110 repeats:NO block:^(NSTimer *x) { [NSApp abortModal]; }];
+        const CFAbsoluteTime until = CFAbsoluteTimeGetCurrent() + 110;
+        NSTimer *t = [NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *x) {
+            if (NSApp.modalWindow != a.window) return; // abortModal ends the question on top, which is another one
+            if (atomic_load(over) || CFAbsoluteTimeGetCurrent() > until) [NSApp abortModal];
+        }];
         [NSRunLoop.currentRunLoop addTimer:t forMode:NSModalPanelRunLoopMode];
         r = [a runModal];
         [t invalidate];

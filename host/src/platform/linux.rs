@@ -572,7 +572,7 @@ fn watch_monitors(s: &Screens, capture: &Capture, logical: &Mutex<(f64, f64)>, s
         let since = *wrong_since.get_or_insert_with(Instant::now);
         if since.elapsed() > Duration::from_secs(1) {
             eprintln!("HiDPI: {connector} went to scale {k}, restoring {want}");
-            if let Err(e) = apply_scale(&s.conn, &connector, want, &before) {
+            if let Err(e) = apply_scale(&s.conn, &state, &connector, want, &before) {
                 eprintln!("HiDPI: {e:#}");
             }
             wrong_since = Some(Instant::now() + Duration::from_secs(4)); // at most every 5 s
@@ -1212,11 +1212,13 @@ fn scale_of(c: &Connection, connector: &str) -> Option<f64> {
     s.2.iter().find(|l| l.5.iter().any(|m| m.0 == connector)).map(|l| l.2)
 }
 
-/// Sets the virtual monitor's scale and puts it to the right of the other monitors, which get the
-/// settings they had before it appeared (see Snapshot). Temporary: nothing is written to
-/// monitors.xml and GNOME asks no "keep these settings?" question.
-fn apply_scale(c: &Connection, connector: &str, scale: f64, before: &Snapshot) -> Result<()> {
-    let (serial, monitors, logical, props) = display_state(c)?;
+/// (x, y, scale, transform, primary, [(connector, mode id, properties)]), as ApplyMonitorsConfig takes them
+type Layout<'a> = Vec<(i32, i32, f64, u32, bool, Vec<(String, String, HashMap<String, Value<'a>>)>)>;
+
+/// The layout that gives the virtual monitor its scale and puts it to the right of the other monitors, which get the
+/// settings they had before it appeared (see Snapshot).
+fn layout(state: &State, connector: &str, scale: f64, before: &Snapshot) -> Result<Layout<'static>> {
+    let (_, monitors, logical, props) = state;
     let layout_logical = props.get("layout-mode").and_then(|v| u32::try_from(v).ok()).unwrap_or(1) == 1;
     let modes_of = |conn: &str| -> Option<&Vec<ModeInfo>> { Some(&monitors.iter().find(|m| m.0 .0 == conn)?.1) };
     let ours = modes_of(connector).and_then(|v| v.iter().find(|m| is_current(m))).ok_or_else(|| anyhow!("{connector} has no current mode"))?;
@@ -1238,7 +1240,7 @@ fn apply_scale(c: &Connection, connector: &str, scale: f64, before: &Snapshot) -
             })
             .collect()
     };
-    let mut out: Vec<(i32, i32, f64, u32, bool, Vec<(String, String, HashMap<String, Value>)>)> = Vec::new();
+    let mut out: Layout = Vec::new();
     let mut right = 0i32;
     for l in &others {
         for (conn, mode) in &l.5 {
@@ -1251,19 +1253,30 @@ fn apply_scale(c: &Connection, connector: &str, scale: f64, before: &Snapshot) -
     }
     let primary = out.is_empty();
     out.push((right, 0, scale, 0, primary, vec![(connector.to_string(), ours.0.clone(), HashMap::new())]));
+    Ok(out)
+}
+
+/// Puts that layout in effect. Temporary: nothing is written to monitors.xml and GNOME asks no "keep these settings?"
+/// question. `state`: as it is now; an older one is refused.
+fn apply_scale(c: &Connection, state: &State, connector: &str, scale: f64, before: &Snapshot) -> Result<()> {
     let none: HashMap<String, Value> = HashMap::new();
-    c.call_method(Some(DC_BUS), DC_PATH, Some(DC_BUS), "ApplyMonitorsConfig", &(serial, 1u32, out, none))
-        .context("ApplyMonitorsConfig")?;
+    let args = (state.0, 1u32, layout(state, connector, scale, before)?, none);
+    c.call_method(Some(DC_BUS), DC_PATH, Some(DC_BUS), "ApplyMonitorsConfig", &args).context("ApplyMonitorsConfig")?;
     Ok(())
+}
+
+/// The monitor that was not there before.
+fn appeared(state: &State, before: &Snapshot) -> Option<String> {
+    state.1.iter().map(|m| &m.0 .0).find(|n| !before.connectors.contains(n)).cloned()
 }
 
 /// Waits for the virtual monitor to show up (it exists once PipeWire is streaming) and sets its scale.
 /// Returns the connector and the scale in effect.
 fn setup_monitor(c: &Connection, before: &Snapshot, want: u32) -> Result<(String, f64)> {
     let t = Instant::now();
-    let connector = loop {
-        if let Some(n) = connectors(c).into_iter().find(|n| !before.connectors.contains(n)) {
-            break n;
+    let (connector, state) = loop {
+        if let Some(found) = display_state(c).ok().and_then(|st| Some((appeared(&st, before)?, st))) {
+            break found;
         }
         if t.elapsed() > Duration::from_secs(6) {
             bail!("the virtual monitor did not appear"); // (the capture itself waits 5 s for a frame)
@@ -1271,7 +1284,11 @@ fn setup_monitor(c: &Connection, before: &Snapshot, want: u32) -> Result<(String
         std::thread::sleep(Duration::from_millis(4)); // every one of them is seen: the screens are at wrong scales
     };
     if want > 1 {
-        if let Err(e) = apply_scale(c, &connector, want as f64, before) {
+        // At once, from the state that showed the monitor: Mutter does this before it draws the next frame only if it
+        // comes in time. Otherwise the panel really goes to 60 Hz first, and GNOME stands still for a second (2026-12-24).
+        let done = apply_scale(c, &state, &connector, want as f64, before)
+            .or_else(|_| apply_scale(c, &display_state(c)?, &connector, want as f64, before)); // it changed once more
+        if let Err(e) = done {
             eprintln!("HiDPI: {e:#}");
         }
     }
@@ -1791,6 +1808,22 @@ mod keysym_tests {
         assert_eq!(mirror_target(&st, Some("Meta-0"), "BOE Panel A1"), Some("DP-2".into()));
         assert_eq!(mirror_target(&state(&[laptop]), None, "BOE Panel A1"), Some("eDP-1".into())); // unplugged
         assert_eq!(mirror_target(&state(&[ours]), Some("Meta-0"), ""), None);
+    }
+
+    /// One state is enough to find the new monitor and to put the others back: asking again costs the race with Mutter's
+    /// next frame.
+    #[test]
+    fn the_state_that_shows_the_new_monitor_gives_the_layout() {
+        let mut st = state(&[("eDP-1", "", (2560, 1600), 1.333, 0, true), ("Meta-0", "0x01", (2560, 1920), 1.0, 0, false)]);
+        st.1[0].1.push(("165".into(), 2560, 1600, 165.0, 1.0, vec![1.0], HashMap::new()));
+        st.1[1].1[0].5 = vec![1.0, 2.0];
+        let before = Snapshot { connectors: vec!["eDP-1".into()], logical: vec![(0, 0, 1.0, 0, true, vec![("eDP-1".into(), "165".into())])] };
+        assert_eq!(appeared(&st, &before).as_deref(), Some("Meta-0"));
+        assert_eq!(appeared(&state(&[("eDP-1", "", (2560, 1600), 1.0, 0, true)]), &before), None);
+        let l = layout(&st, "Meta-0", 2.0, &before).unwrap();
+        let short: Vec<_> = l.iter().map(|m| (m.0, m.1, m.2, m.4, m.5[0].0.as_str(), m.5[0].1.as_str())).collect();
+        assert_eq!(short, [(0, 0, 1.0, true, "eDP-1", "165"), (2560, 0, 2.0, false, "Meta-0", "m")]);
+        assert!(layout(&st, "Meta-0", 3.0, &before).is_err()); // not a scale of this monitor
     }
 
     #[test]

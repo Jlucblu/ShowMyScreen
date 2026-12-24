@@ -283,6 +283,7 @@ static void drawAlerts(void) {
     NSString *code = [NSString stringWithFormat:NSLocalizedString(@"Type in the code “%@” shows.\n\nNo code there? Update ShowMyScreen on the computer.", nil), @"MacBook Pro"];
     show(@"code", NSLocalizedString(@"New computer", nil), code);
     show(@"code-wrong", NSLocalizedString(@"New computer", nil), code);
+    show(@"code-forgotten", NSLocalizedString(@"The computer has forgotten this iPad", nil), code);
     show(@"cable", [NSString stringWithFormat:NSLocalizedString(@"Cable connected to “%@”", nil), @"A computer with a very long name in the meeting room"], NSLocalizedString(@"Show this computer's screen here?", nil));
     show(@"forget", NSLocalizedString(@"Forget this computer?", nil), [NSString stringWithFormat:@"MacBook Pro\n\n%@ %@", NSLocalizedString(@"The session over the cable will go on.", nil), NSLocalizedString(@"Connecting over Wi-Fi will need pairing again.", nil)]);
 }

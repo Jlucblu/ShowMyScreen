@@ -179,6 +179,8 @@
 "Timer: %d min" = "Таймер: %d мин";
 "Timer: off" = "Таймер выключен";
 "Not connected: pairing was declined or the computer did not answer." = "Не подключено: сопряжение отклонено или компьютер не ответил.";
+"The computer has forgotten this iPad" = "Компьютер забыл этот iPad";
+"“%@” has forgotten this iPad. Connect again to pair." = "«%@» забыл этот iPad. Подключитесь снова, чтобы выполнить сопряжение.";
 "Connecting over Wi-Fi will need pairing again." = "Для подключения по Wi-Fi потребуется повторное сопряжение.";
 "The session over the cable will go on." = "Сеанс по кабелю продолжится.";
 "The session will end." = "Сеанс завершится.";

@@ -180,6 +180,8 @@
 "Timer: %d min" = "Timer: %d min";
 "Timer: off" = "Timer: off";
 "Not connected: pairing was declined or the computer did not answer." = "Not connected: pairing was declined or the computer did not answer.";
+"The computer has forgotten this iPad" = "The computer has forgotten this iPad";
+"“%@” has forgotten this iPad. Connect again to pair." = "“%@” has forgotten this iPad. Connect again to pair.";
 "Connecting over Wi-Fi will need pairing again." = "Connecting over Wi-Fi will need pairing again.";
 "The session over the cable will go on." = "The session over the cable will go on.";
 "The session will end." = "The session will end.";

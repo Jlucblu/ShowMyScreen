@@ -553,22 +553,36 @@ static const NSTimeInterval kBackgroundGrace = 30;
     [a addButton:NSLocalizedString(@"Forget", nil) kind:IPDAlertDanger action:^{
         IPDViewController *s = weakSelf;
         if (!s) return;
-        [IPDSecure.shared forgetKey:key];
-        [s->_picker addEvent:[NSString stringWithFormat:NSLocalizedString(@"Pairing removed · %@", nil), name]];
-        // nothing to return to by itself any more, if it was the last one
-        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-        NSString *last = [ud stringForKey:kLastHostIdKey];
-        if (last.length ? [key hasPrefix:last] : [name isEqualToString:[ud stringForKey:kLastHostKey]]) {
-            for (NSString *k in @[kLastHostKey, kLastHostIdKey, kLastAddressKey]) [ud removeObjectForKey:k];
-            s->_picker.autoConnectName = nil;
-            [s->_client cancelAutomaticDials];
-        }
+        [s dropPairing:key name:name];
         NSString *at = s->_picker.usb ? nil : s->_client.sessionHostId;
         if (at.length && [key hasPrefix:at]) [s disconnect];
         else [s updateAdvert];
         [s->_picker reloadPage];
     }];
     [self ask:a];
+}
+
+- (void)dropPairing:(NSString *)key name:(NSString *)name {
+    if (IPDSecure.shared.trustedHosts[key]) {
+        [IPDSecure.shared forgetKey:key];
+        [_picker addEvent:[NSString stringWithFormat:NSLocalizedString(@"Pairing removed · %@", nil), name]];
+    }
+    // nothing to return to by itself any more, if it was the last one
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    NSString *last = [ud stringForKey:kLastHostIdKey];
+    if (last.length ? [key hasPrefix:last] : [name isEqualToString:[ud stringForKey:kLastHostKey]]) {
+        for (NSString *k in @[kLastHostKey, kLastHostIdKey, kLastAddressKey]) [ud removeObjectForKey:k];
+        _picker.autoConnectName = nil;
+        [_client cancelAutomaticDials];
+    }
+}
+
+// The computer has forgotten this iPad (or never knew it) and they did not pair: the iPad forgets it too. The list then says
+// "New", and nothing returns there by itself to be refused again.
+- (void)ipdClientPairingRefusedBy:(NSString *)host key:(NSString *)key {
+    [self dropPairing:key name:host];
+    [self updateAdvert];
+    [_picker reloadPage];
 }
 
 - (void)choosingChanged {
@@ -867,8 +881,8 @@ static const NSTimeInterval kBackgroundGrace = 30;
 
 // The code is on the computer's screen only, and has to be typed in here: "Allow" alone would let in any
 // computer that calls itself by a known name.
-- (id)ipdClientPairingRequestFrom:(NSString *)host code:(NSString *)code reply:(void (^)(BOOL))reply {
-    IPDAlert *a = [IPDAlert alertWithTitle:NSLocalizedString(@"New computer", nil)
+- (id)ipdClientPairingRequestFrom:(NSString *)host code:(NSString *)code forgotten:(BOOL)forgotten reply:(void (^)(BOOL))reply {
+    IPDAlert *a = [IPDAlert alertWithTitle:forgotten ? NSLocalizedString(@"The computer has forgotten this iPad", nil) : NSLocalizedString(@"New computer", nil)
                                    message:[NSString stringWithFormat:NSLocalizedString(@"Type in the code “%@” shows.\n\nNo code there? Update ShowMyScreen on the computer.", nil), host]];
     [a askCode];
     __weak IPDAlert *asked = a;
