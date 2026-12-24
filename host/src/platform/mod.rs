@@ -98,6 +98,10 @@ impl Sink {
         self.overflow.store(false, Ordering::SeqCst);
         *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn attached(&self) -> bool {
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
     pub fn detach(&self) {
         *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -340,6 +344,15 @@ pub fn capture_allowed() -> bool {
     true
 }
 
+/// GET over HTTPS through the system's own library: the status and the text (updates.rs). macOS only so far.
+#[cfg(target_os = "macos")]
+pub use macos::fetch;
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub fn fetch(_url: &str) -> anyhow::Result<(u16, String)> {
+    anyhow::bail!("not written for this system yet")
+}
+
 /// The size of the screen mirroring would show now, before there is a stream (see Stream::mirror_shape).
 pub fn mirror_shape() -> Option<(f64, f64)> {
     if testing() {
@@ -380,8 +393,11 @@ pub struct Found {
 /// iPads announcing `_ipad-display._tcp` on the local network (with their TXT records). Each platform
 /// browses its own way; without one the list is empty and the safety net (knock.rs) stays off.
 pub fn find_ipads() -> Vec<Found> {
+    find_ipads_within(std::time::Duration::from_secs(3))
+}
+
+pub fn find_ipads_within(wait: std::time::Duration) -> Vec<Found> {
     const TYPE: &str = "_ipad-display._tcp";
-    let wait = std::time::Duration::from_secs(3);
     #[cfg(target_os = "macos")]
     return macos::find_services(TYPE, wait);
     // Linux, Windows: mdns-sd (on Windows not built yet)
@@ -400,6 +416,8 @@ mod linux;
 pub use linux::{advertise, create_display, is_app_bundle, now_us, run_app, run_main_loop, start_app_mode, start_audio};
 #[cfg(target_os = "linux")]
 mod linux_h264;
+#[cfg(target_os = "linux")]
+mod linux_guard;
 #[cfg(target_os = "linux")]
 mod linux_nvenc;
 #[cfg(target_os = "linux")]

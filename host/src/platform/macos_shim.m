@@ -1253,7 +1253,8 @@ static void ipdBrowseCb(DNSServiceRef ref, DNSServiceFlags flags, uint32_t iface
                         const char *name, const char *type, const char *domain, void *c) {
     ipd_browse_ctx *ctx = c;
     if (err || !(flags & kDNSServiceFlagsAdd) || ctx->count >= ctx->max) return;
-    for (int i = 0; i < ctx->count; i++) if (!strcmp(ctx->items[i].name, name)) return;
+    // once per interface: an iPad on the cable is there over Wi-Fi and over the cable, each with an address of its own
+    for (int i = 0; i < ctx->count; i++) if (ctx->ifaces[i] == iface && !strcmp(ctx->items[i].name, name)) return;
     ipd_found_t *f = &ctx->items[ctx->count];
     memset(f, 0, sizeof *f);
     strlcpy(f->name, name, sizeof f->name);
@@ -1309,12 +1310,12 @@ int ipd_mac_find_services(const char *type, ipd_found_t *out, int max, int wait_
         ipd_found_t f = out[i];
         ipd_resolve_ctx r = {.f = &f};
         if (DNSServiceResolve(&ref, 0, b.ifaces[i], f.name, type, "local.", ipdResolveCb, &r) != kDNSServiceErr_NoError) continue;
-        ipdPump(ref, 1.5, &r.done);
+        ipdPump(ref, 3, &r.done);
         DNSServiceRefDeallocate(ref);
         if (!r.host[0]) continue;
         r.done = NO;
         if (DNSServiceGetAddrInfo(&ref, 0, b.ifaces[i], kDNSServiceProtocol_IPv4, r.host, ipdAddrCb, &r) != kDNSServiceErr_NoError) continue;
-        ipdPump(ref, 1.5, &r.done);
+        ipdPump(ref, 3, &r.done);
         DNSServiceRefDeallocate(ref);
         if (f.addr[0]) out[kept++] = f;
     }

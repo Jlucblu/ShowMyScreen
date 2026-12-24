@@ -6,6 +6,7 @@
 //!   GStreamer: appsrc → VA-API scaler + H.264 encoder (x264 as a fallback) → appsink;
 //! - system audio: the default sink's monitor through PipeWire, muted locally with wpctl.
 use super::gst::{self, Element, Pipeline};
+use super::linux_guard::{Fault, Guarded, Job};
 use super::linux_h264::{self, RefEncoder};
 use super::linux_nvenc;
 use super::ScrollPhase;
@@ -434,8 +435,20 @@ type Make = Box<dyn Fn(Enc, u32, u32, u32, u32) -> Option<Box<dyn RefEncoder>> +
 /// Which encoder is used: the first one that has not failed in this process.
 struct Encoders {
     order: Vec<Enc>,
-    failed: Mutex<Vec<Enc>>,
+    out: Mutex<Out>,
     make: Make,
+    /// how long an encoder may take to be made, and for a frame (~200 ms and ~4 ms when all is well)
+    limits: (Duration, Duration),
+}
+
+#[derive(Default)]
+struct Out {
+    /// not used again in this process
+    failed: Vec<Enc>,
+    /// did not answer in time; back when they do
+    silent: Vec<Enc>,
+    /// how many times that happened
+    times: u32,
 }
 
 impl Encoders {
@@ -448,7 +461,7 @@ impl Encoders {
             "va" => &[Enc::Va],
             _ => &[],
         };
-        Encoders { order: order.iter().copied().filter(|&e| here(e)).collect(), failed: Mutex::default(), make }
+        Encoders { order: order.iter().copied().filter(|&e| here(e)).collect(), out: Mutex::default(), make, limits: (Duration::from_secs(5), Duration::from_secs(2)) }
     }
     /// This computer's.
     fn real() -> Arc<Encoders> {
@@ -456,13 +469,36 @@ impl Encoders {
         E.get_or_init(|| Arc::new(Encoders::new(&std::env::var("IPD_ENCODER").unwrap_or_default(), Enc::here, Box::new(Enc::make)))).clone()
     }
     fn now(&self) -> Enc {
-        let failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
-        self.order.iter().copied().find(|e| !failed.contains(e)).unwrap_or(Enc::X264)
+        let out = self.out();
+        self.order.iter().copied().find(|e| !out.failed.contains(e) && !out.silent.contains(e)).unwrap_or(Enc::X264)
     }
     /// Not used again in this process.
     fn failed(&self, e: Enc, why: &str) {
-        self.failed.lock().unwrap_or_else(|e| e.into_inner()).push(e);
+        self.out().failed.push(e);
         eprintln!("capture: the encoder {e:?} failed ({why}) — going on with {:?}", self.now());
+    }
+    fn out(&self) -> std::sync::MutexGuard<'_, Out> {
+        self.out.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Those that hang together: both ways to the NVIDIA card go through its driver.
+    fn same_driver(e: Enc) -> Vec<Enc> {
+        if e == Enc::Nvenc { vec![Enc::Nvenc, Enc::Nv] } else { vec![e] }
+    }
+    /// No answer: the driver is busy or hangs, which looks the same. Not used until it answers; after a second time not at all.
+    fn silent(&self, e: Enc) {
+        let again = {
+            let mut o = self.out();
+            o.times += 1;
+            let again = o.times > 1;
+            if again { &mut o.failed } else { &mut o.silent }.extend(Self::same_driver(e));
+            again
+        };
+        eprintln!("capture: the encoder {e:?} does not answer{} — going on with {:?}", if again { " again" } else { "" }, self.now());
+    }
+    /// It has answered after all.
+    fn answered(&self, e: Enc) {
+        self.out().silent.retain(|x| !Self::same_driver(e).contains(x));
+        eprintln!("capture: the encoder {e:?} was busy and has answered: {:?} from the next change of quality or connection on", self.now());
     }
 }
 
@@ -496,6 +532,15 @@ fn encoder_chain(kind: Enc, p: &StreamParams) -> String {
     }
 }
 
+/// Where the frames from linux_pw.c enter the pipeline, at most fps a second (the framerate in the caps is what the encoder
+/// spreads the bitrate over). A frame that finds the encoder busy replaces the queued one.
+fn frames_in(w: u32, h: u32, fps: u32) -> String {
+    format!(
+        "appsrc name=src is-live=true format=time do-timestamp=true max-buffers=1 leaky-type=downstream \
+         caps=video/x-raw,format=BGRx,width={w},height={h},framerate={fps}/1"
+    )
+}
+
 /// The picture at the stream's size for these encoders: scaled by any graphics card through OpenGL, without one on the processor.
 fn raw_chain(w: u32, h: u32) -> String {
     let out = "video/x-raw,format=I420,colorimetry=bt709";
@@ -525,28 +570,16 @@ impl Asked {
         if can { &self.recovery } else { &self.key }.store(true, Ordering::SeqCst);
         can
     }
-    /// Passes it on, encodes, and notes what can be asked for next.
-    fn encode(&self, e: &mut dyn RefEncoder, yuv: &[u8], ms: i64) -> Option<linux_h264::Encoded> {
-        for t in std::mem::take(&mut *self.shown.lock().unwrap_or_else(|e| e.into_inner())) {
-            e.ack(t);
-        }
-        if self.recovery.swap(false, Ordering::SeqCst) {
-            e.request_recovery();
-        }
-        if self.key.swap(false, Ordering::SeqCst) {
-            e.request_keyframe();
-        }
-        let f = e.encode(yuv, ms);
-        self.can_recover.store(e.can_recover(), Ordering::SeqCst);
-        f
+    /// A picture with all that was asked for.
+    fn job(&self, yuv: Vec<u8>, ms: i64, kbps: u32) -> Job {
+        let shown = std::mem::take(&mut *self.shown.lock().unwrap_or_else(|e| e.into_inner()));
+        Job { yuv, ms, kbps, shown, recovery: self.recovery.swap(false, Ordering::SeqCst), key: self.key.swap(false, Ordering::SeqCst) }
     }
 }
 
 impl Display for LinuxDisplay {
     fn start_stream(&self, p: &StreamParams, sink: Arc<Sink>) -> Result<Box<dyn Stream>> {
         let (fps, params) = (self.s.refresh.max(p.fps), *p);
-        // frames come from linux_pw.c at most fps a second (the framerate in the caps is what the
-        // encoder spreads the bitrate over); a frame that finds the encoder busy replaces the queued one
         let describe = move |kind: Enc, kbps: u32, (width, height): (u32, u32), px: (u32, u32)| {
             let (cw, ch) = canvas(px, (width, height));
             let rest = if kind.by_hand() {
@@ -557,10 +590,7 @@ impl Display for LinuxDisplay {
                     encoder_chain(kind, &StreamParams { bitrate_kbps: kbps, width, height, ..params })
                 )
             };
-            format!(
-                "appsrc name=src is-live=true format=time do-timestamp=true max-buffers=1 leaky-type=upstream \
-                 caps=video/x-raw,format=BGRx,width={cw},height={ch},framerate={fps}/1 ! {rest}"
-            )
+            format!("{} ! {rest}", frames_in(cw, ch, fps))
         };
         let start = || {
             let source = {
@@ -719,6 +749,8 @@ struct Capture {
     rebuild: AtomicBool,
     /// another monitor is being shown: a source that fails meanwhile is the switch's matter
     switching: AtomicBool,
+    /// the encoder was left hanging: closing its pipeline could hang too
+    hung: AtomicBool,
     asked: Asked,
 }
 
@@ -756,6 +788,8 @@ extern "C" {
     fn ipd_pw_failed(p: *mut IpdPw) -> i32;
     fn ipd_pw_kick(p: *mut IpdPw);
     fn ipd_pw_cursor_left(p: *mut IpdPw) -> i32;
+    #[cfg(test)]
+    fn ipd_pw_fits(offset: u64, stride: i64, h: i64, row: u64, size: u64) -> i32;
     fn ipd_pw_compose(p: *mut IpdPw, dst: *mut u8, stride: i32, w: i32, h: i32);
 }
 
@@ -858,6 +892,7 @@ impl Capture {
             cur: Mutex::new(r),
             rebuild: AtomicBool::new(false),
             switching: AtomicBool::new(false),
+            hung: AtomicBool::new(false),
             asked: Asked::default(),
         })
     }
@@ -943,13 +978,20 @@ impl Capture {
         let mut r = self.cur.lock().unwrap_or_else(|e| e.into_inner());
         // one consumer at a time: the old connection goes before the new one is made
         unsafe { ipd_pw_stop(std::mem::replace(&mut r.pw.p, std::ptr::null_mut())) };
-        let _ = r.pipe.set_null();
+        let hung = self.hung.load(Ordering::SeqCst);
+        if !hung {
+            let _ = r.pipe.set_null();
+        }
         let kbps = self.kbps.load(Ordering::SeqCst);
         let size = *self.size.lock().unwrap_or_else(|e| e.into_inner());
         let source = *self.source.lock().unwrap_or_else(|e| e.into_inner());
         match Self::launch(&self.encoders, &self.describe, source, kbps, size) {
             Ok(n) => {
-                *r = n;
+                let old = std::mem::replace(&mut *r, n);
+                if hung {
+                    self.hung.store(false, Ordering::SeqCst);
+                    let _ = std::thread::Builder::new().name("ipd-close".into()).spawn(move || drop(old));
+                }
                 *self.applied.lock().unwrap_or_else(|e| e.into_inner()) = (kbps, Instant::now());
             }
             Err(e) => {
@@ -963,14 +1005,15 @@ impl Capture {
 
 fn pull_video(capture: &Capture, sink: &Sink, stop: &AtomicBool, dead: &AtomicBool) {
     let mut last_cfg: Option<(Vec<u8>, Vec<u8>)> = None;
-    let mut last_err = Instant::now() - Duration::from_secs(10);
     let mut force_key = false;
     let mut failing_since: Option<Instant> = None;
     let mut detached = false;
-    let mut soft: Option<(Box<dyn RefEncoder>, u32)> = None; // and the bitrate it has
+    let mut soft: Option<Guarded> = None;
     // frames that failed, and good ones since: an encoder that fails is made anew once (the card may have slept), then another is taken
     const TRIES: u32 = 3;
     let (mut bad, mut good) = (0, 0);
+    // the same for a pipeline that breaks on the way: how many times, and frames since
+    let (mut broken, mut whole) = (0, 0);
     let started = Instant::now();
     while !stop.load(Ordering::SeqCst) {
         if dead.load(Ordering::SeqCst) {
@@ -1000,6 +1043,11 @@ fn pull_video(capture: &Capture, sink: &Sink, stop: &AtomicBool, dead: &AtomicBo
             }
             failing_since = None;
         }
+        // nobody is watching: the moment to go back to an encoder that was only busy
+        if !sink.attached() && capture.encoders.now() != capture.kind() {
+            capture.restart();
+            continue;
+        }
         if capture.source_failed() {
             eprintln!("capture: the PipeWire stream failed — reconnecting");
             capture.restart();
@@ -1007,17 +1055,21 @@ fn pull_video(capture: &Capture, sink: &Sink, stop: &AtomicBool, dead: &AtomicBo
         }
         let (pipe, _enc, appsink) = capture.running();
         let Some(s) = appsink.pull(Duration::from_millis(100)) else {
-            if let Some(e) = pipe.error() {
-                eprintln!("capture: {e}");
+            let why = pipe.error().or_else(|| appsink.is_eos().then(|| "the stream ended".into()));
+            if let Some(e) = why {
                 let kind = capture.kind();
-                if kind.by_hand() || kind == Enc::Nv {
+                (broken, whole) = (broken + 1, 0);
+                eprintln!("capture: {e}");
+                if kind != Enc::X264 && broken >= 2 {
+                    broken = 0;
                     capture.encoders.failed(kind, "its pipeline");
-                    capture.restart();
+                } else if broken > 3 {
+                    eprintln!("capture: no encoder works, ending the session"); // the iPad connects again, to a new display
+                    dead.store(true, Ordering::SeqCst);
+                    continue;
                 }
-            }
-            if appsink.is_eos() && last_err.elapsed() > Duration::from_secs(5) {
-                eprintln!("capture: the stream ended");
-                last_err = Instant::now();
+                std::thread::sleep(Duration::from_millis(50));
+                capture.restart();
             }
             continue;
         };
@@ -1025,33 +1077,52 @@ fn pull_video(capture: &Capture, sink: &Sink, stop: &AtomicBool, dead: &AtomicBo
             last_cfg = Some(cfg);
         }
         let Some((mut data, pts, mut keyframe)) = s.read() else { continue };
+        whole += 1;
+        if whole >= 60 {
+            broken = 0;
+        }
         let (mut ltr, mut recovery) = (None, false);
         if let Some((w, h, fps)) = capture.soft() {
             let kbps = capture.kbps.load(Ordering::SeqCst);
+            let (kind, was) = (capture.kind(), bad);
+            let (to_make, limit) = capture.encoders.limits;
+            let mut fault = None;
             if soft.is_none() {
                 capture.asked.can_recover.store(false, Ordering::SeqCst);
-                soft = (capture.encoders.make)(capture.kind(), w, h, fps, kbps).map(|e| (e, kbps));
-            }
-            let was = bad;
-            let f = match &mut soft {
-                Some((e, rate)) => {
-                    if *rate != kbps {
-                        e.set_bitrate(kbps);
-                        *rate = kbps;
-                    }
-                    let f = capture.asked.encode(e.as_mut(), &data, started.elapsed().as_millis() as i64);
-                    if f.is_some() {
-                        last_cfg = e.config().cloned();
-                    } else {
-                        bad += 1;
-                    }
-                    f
-                }
-                None => {
+                let (a, b) = (capture.encoders.clone(), capture.encoders.clone());
+                let (g, f) = Guarded::start(move || (a.make)(kind, w, h, fps, kbps), kbps, to_make, limit, move || b.answered(kind));
+                if f == Some(Fault::Failed) {
                     bad += TRIES;
-                    None
                 }
-            };
+                fault = f;
+                soft = Some(g);
+            }
+            let mut f = None;
+            if let (Some(g), None) = (&soft, &fault) {
+                match g.encode(capture.asked.job(std::mem::take(&mut data), started.elapsed().as_millis() as i64, kbps)) {
+                    Ok(d) => {
+                        capture.asked.can_recover.store(d.can_recover, Ordering::SeqCst);
+                        if d.frame.is_some() {
+                            last_cfg = d.config;
+                        } else {
+                            bad += 1;
+                        }
+                        f = d.frame;
+                    }
+                    Err(Fault::Failed) => bad += TRIES, // its thread is gone
+                    Err(e) => fault = Some(e),
+                }
+            }
+            if fault == Some(Fault::Silent) {
+                (bad, good) = (0, 0);
+                capture.encoders.silent(kind); // before it is left: it may answer at once
+                if let Some(g) = soft.take() {
+                    g.leave();
+                }
+                capture.hung.store(true, Ordering::SeqCst);
+                capture.restart();
+                continue;
+            }
             let Some(f) = f else {
                 good = 0;
                 if bad / TRIES > was / TRIES {
@@ -1059,7 +1130,7 @@ fn pull_video(capture: &Capture, sink: &Sink, stop: &AtomicBool, dead: &AtomicBo
                 }
                 if bad >= 2 * TRIES {
                     bad = 0;
-                    capture.encoders.failed(capture.kind(), &format!("{w}x{h}"));
+                    capture.encoders.failed(kind, &format!("{w}x{h}"));
                     capture.restart();
                 } else {
                     capture.kick(); // a screen that stands still has no next frame
@@ -1417,31 +1488,31 @@ fn layout(state: &State, connector: &str, scale: f64, before: &Snapshot) -> Resu
     if !ours.5.iter().any(|s| (s - scale).abs() < 0.01) {
         bail!("scale {scale} is not supported for {}x{} (supported: {:?})", ours.1, ours.2, ours.5);
     }
+    let mode_now = |conn: &str| Some(modes_of(conn)?.iter().find(|m| is_current(m))?.0.clone());
+    let as_now = |l: &LogicalInfo| (l.0, l.1, l.2, l.3, l.4, l.5.iter().filter_map(|s| Some((s.0.clone(), mode_now(&s.0)?))).collect::<Vec<_>>());
     // the other monitors: as they were before, if they are all still there; otherwise as they are now
     let saved_ok = !before.logical.is_empty()
         && before.logical.iter().all(|l| l.5.iter().all(|(conn, mode)| modes_of(conn).is_some_and(|v| v.iter().any(|m| &m.0 == mode))));
     let others: Vec<(i32, i32, f64, u32, bool, Vec<(String, String)>)> = if saved_ok {
         before.logical.clone()
     } else {
-        logical
-            .iter()
-            .filter(|l| !l.5.iter().any(|m| m.0 == connector))
-            .map(|l| {
-                let mons = l.5.iter().filter_map(|s| Some((s.0.clone(), modes_of(&s.0)?.iter().find(|m| is_current(m))?.0.clone()))).collect();
-                (l.0, l.1, l.2, l.3, l.4, mons)
-            })
-            .collect()
+        logical.iter().filter(|l| !l.5.iter().any(|m| m.0 == connector)).map(as_now).collect()
     };
+    // plugged in since then: as they are now, to the right of the others (where they stand now may be taken again)
+    let later = logical.iter().filter(|l| saved_ok && l.5.iter().all(|m| m.0 != connector && !before.connectors.contains(&m.0)));
+    let later: Vec<_> = later.map(as_now).collect();
     let mut out: Layout = Vec::new();
     let mut right = 0i32;
-    for l in &others {
+    for (l, x) in others.iter().map(|l| (l, Some(l.0))).chain(later.iter().map(|l| (l, None))) {
+        let left = x.unwrap_or(right);
         for (conn, mode) in &l.5 {
             let m = modes_of(conn).and_then(|v| v.iter().find(|m| &m.0 == mode)).ok_or_else(|| anyhow!("{conn}: mode {mode} gone"))?;
             let w = if l.3 % 2 == 1 { m.2 } else { m.1 };
             let w = if layout_logical { (w as f64 / l.2).round() as i32 } else { w };
-            right = right.max(l.0 + w);
+            right = right.max(left + w);
         }
-        out.push((l.0, l.1, l.2, l.3, l.4, l.5.iter().map(|(c, m)| (c.clone(), m.clone(), HashMap::new())).collect()));
+        let (y, main) = if x.is_some() { (l.1, l.4) } else { (0, false) };
+        out.push((left, y, l.2, l.3, main, l.5.iter().map(|(c, m)| (c.clone(), m.clone(), HashMap::new())).collect()));
     }
     let primary = out.is_empty();
     out.push((right, 0, scale, 0, primary, vec![(connector.to_string(), ours.0.clone(), HashMap::new())]));
@@ -1979,6 +2050,210 @@ mod keysym_tests {
         assert!(by_hand >= 100 && !x264 && made == 2, "after a hitch it is made anew and stays: {by_hand} {x264} {made}");
     }
 
+    /// Hangs in one frame, until it is let go.
+    struct Hanging(Dying, Arc<AtomicBool>);
+    impl RefEncoder for Hanging {
+        fn request_keyframe(&mut self) {}
+        fn request_recovery(&mut self) -> bool {
+            false
+        }
+        fn can_recover(&self) -> bool {
+            false
+        }
+        fn ack(&mut self, _: i64) {}
+        fn set_bitrate(&mut self, _: u32) {}
+        fn config(&self) -> Option<&(Vec<u8>, Vec<u8>)> {
+            None
+        }
+        fn encode(&mut self, yuv: &[u8], ms: i64) -> Option<linux_h264::Encoded> {
+            let f = self.0.encode(yuv, ms);
+            if f.is_none() {
+                hang(&self.1);
+            }
+            f.or(Some(linux_h264::Encoded { data: b"late".to_vec(), keyframe: true, ltr: None, recovery: false }))
+        }
+    }
+    fn hang(go: &AtomicBool) {
+        while !go.swap(false, Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_busy_driver_is_waited_for_aside_and_a_hung_one_left() {
+        let go = Arc::new(AtomicBool::new(false)); // lets the one that hangs go on
+        let made = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (g, m) = (go.clone(), made.clone());
+        let make: Make = Box::new(move |_, _, _, _, _| {
+            // the first hangs in its sixth frame, the second lives, the third hangs while it is made
+            match m.fetch_add(1, Ordering::SeqCst) {
+                0 => Some(Box::new(Hanging(Dying(5), g.clone()))),
+                1 => Some(Box::new(Dying(100_000))),
+                _ => {
+                    hang(&g);
+                    None
+                }
+            }
+        });
+        let mut encoders = Encoders::new("", |e| matches!(e, Enc::Nvenc | Enc::Nv), make);
+        encoders.limits = (Duration::from_millis(300), Duration::from_millis(300));
+        let encoders = Arc::new(encoders);
+        let describe = |kind: Enc, kbps: u32, _: (u32, u32), _: (u32, u32)| {
+            assert!(kind != Enc::Nv, "the same driver");
+            let rest = match kind {
+                Enc::Nvenc => "identity name=enc".into(),
+                _ => format!("x264enc name=enc tune=zerolatency bitrate={kbps} ! h264parse ! video/x-h264,stream-format=avc,alignment=au"),
+            };
+            format!("videotestsrc name=src is-live=true ! video/x-raw,format=I420,width=64,height=64,framerate=60/1 ! {rest} ! appsink name=sink sync=false")
+        };
+        let c = Capture::start(encoders.clone(), Box::new(describe), PwSource { node: 0, w: 64, h: 64, fps: 60, screen: false }, 8000, (64, 64)).unwrap();
+        let (sink, stop, dead) = (Sink::new(), AtomicBool::new(false), AtomicBool::new(false));
+        let attach = || {
+            let (tx, rx) = std::sync::mpsc::sync_channel(10_000);
+            sink.attach(tx);
+            rx
+        };
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst); // also when an assertion fails
+            }
+        }
+        std::thread::scope(|s| {
+            let _stop = Stop(&stop);
+            s.spawn(|| pull_video(&c, &sink, &stop, &dead));
+            let mut rx = attach();
+            // the next frames of one kind; the longest wait for a frame until then
+            let until = |rx: &std::sync::mpsc::Receiver<Event>, by_hand: bool| {
+                let (t, mut last, mut gap, mut n) = (Instant::now(), Instant::now(), Duration::ZERO, 0);
+                while n < 20 {
+                    assert!(t.elapsed() < Duration::from_secs(8), "no frames, by hand: {by_hand}");
+                    if let Ok(Event::Frame { data, .. }) = rx.recv_timeout(Duration::from_millis(100)) {
+                        assert!(data != b"late", "a frame from the one that was left");
+                        gap = gap.max(last.elapsed());
+                        last = Instant::now();
+                        n = if (data == b"by hand") == by_hand { n + 1 } else { 0 };
+                    }
+                }
+                gap
+            };
+            let wait = |want: Enc| {
+                let t = Instant::now();
+                while c.kind() != want || encoders.now() != want {
+                    assert!(t.elapsed() < Duration::from_secs(5), "{:?} {:?} instead of {want:?}", c.kind(), encoders.now());
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            // it hangs: another one goes on
+            let gap = until(&rx, false);
+            assert!(gap > Duration::from_millis(250) && gap < Duration::from_secs(2), "{gap:?}");
+            assert_eq!((encoders.now(), made.load(Ordering::SeqCst)), (Enc::X264, 1));
+            // it was busy: usable again, but not in the middle of the picture
+            go.store(true, Ordering::SeqCst);
+            let t = Instant::now();
+            while encoders.now() != Enc::Nvenc {
+                assert!(t.elapsed() < Duration::from_secs(2), "not taken back");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            until(&rx, false);
+            assert_eq!(c.kind(), Enc::X264);
+            // the session ends: back to it before the next one
+            sink.detach();
+            wait(Enc::Nvenc);
+            rx = attach();
+            until(&rx, true);
+            // a second time, while it is made: not taken back even when it answers
+            c.resize(64, 64);
+            until(&rx, false);
+            go.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!((encoders.now(), made.load(Ordering::SeqCst)), (Enc::X264, 3));
+            until(&rx, false);
+        });
+    }
+
+    #[test]
+    fn a_picture_past_the_end_of_its_buffer_is_not_read() {
+        let fits = |offset, stride, h, size| unsafe { ipd_pw_fits(offset, stride, h, 40, size) == 1 };
+        assert!(fits(0, 40, 10, 400) && fits(100, 40, 10, 500), "exactly");
+        assert!(fits(0, 64, 10, 9 * 64 + 40), "the last row needs no padding");
+        assert!(!fits(0, 64, 10, 9 * 64 + 39) && !fits(1, 40, 10, 400));
+        assert!(!fits(401, 40, 10, 400) && !fits(u32::MAX as u64, 40, 1, 400), "it begins past the end");
+        assert!(!fits(0, -40, 1, 400) && !fits(0, -40, 10, 400) && !fits(0, 0, 10, 400) && !fits(0, 39, 10, 400), "rows over each other");
+        assert!(!fits(0, 40, 0, 400) && !fits(0, 40, -1, 400));
+        assert!(!fits(0, i32::MAX as i64, i32::MAX as i64, u32::MAX as u64), "no overflow");
+    }
+
+    #[test]
+    fn a_busy_encoder_gets_the_newest_frame_next() {
+        let pipe = Pipeline::launch(&format!("{} ! identity sleep-time=60000 ! appsink name=sink sync=false", frames_in(16, 16, 60))).unwrap();
+        let (src, sink) = (pipe.by_name("src").unwrap(), pipe.by_name("sink").unwrap());
+        pipe.play(Duration::ZERO).unwrap();
+        for i in 0..10u8 {
+            let side = if i < 5 { 16 } else { 32 }; // the monitor changes its size on the way
+            if i == 5 {
+                src.set_caps("video/x-raw,format=BGRx,width=32,height=32,framerate=60/1");
+            }
+            src.push_with(side * side * 4, |p| unsafe { p.write_bytes(i, side * side * 4) });
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut got = vec![];
+        while let Some(s) = sink.pull(Duration::from_millis(500)) {
+            let d = s.read().unwrap().0;
+            got.push((d[0], d.len()));
+        }
+        assert!(pipe.error().is_none());
+        assert_eq!(got.last(), Some(&(9, 32 * 32 * 4)), "{got:?}");
+    }
+
+    /// The pipeline of an encoder breaks on the way, times `times` (then it is whole). What is used in the end, whether the session was given
+    /// up, and how many frames came after the last break.
+    fn breaking(first: Enc, how: &'static str, times: u32) -> (Enc, bool, usize) {
+        let encoders = Arc::new(Encoders::new(if first == Enc::X264 { "x264" } else { "va" }, |_| true, Box::new(|_, _, _, _, _| None)));
+        let left = Arc::new(std::sync::atomic::AtomicU32::new(times));
+        let l = left.clone();
+        let describe = move |kind: Enc, _: u32, _: (u32, u32), _: (u32, u32)| {
+            let breaks = kind == first && l.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+            let fault = if breaks { format!("identity {how}") } else { "identity".into() };
+            format!(
+                "videotestsrc name=src is-live=true ! video/x-raw,format=I420,width=64,height=64,framerate=60/1 ! {fault} ! \
+                 x264enc name=enc tune=zerolatency ! h264parse ! video/x-h264,stream-format=avc,alignment=au ! appsink name=sink sync=false"
+            )
+        };
+        let c = Capture::start(encoders, Box::new(describe), PwSource { node: 0, w: 64, h: 64, fps: 60, screen: false }, 8000, (64, 64)).unwrap();
+        let (sink, stop, dead) = (Sink::new(), AtomicBool::new(false), AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1000);
+        sink.attach(tx);
+        let mut n = 0;
+        std::thread::scope(|s| {
+            s.spawn(|| pull_video(&c, &sink, &stop, &dead));
+            let (t, mut last) = (Instant::now(), times);
+            while t.elapsed() < Duration::from_secs(6) && !dead.load(Ordering::SeqCst) && n < 100 {
+                let now = left.load(Ordering::SeqCst);
+                if now != last {
+                    (last, n) = (now, 0);
+                }
+                n += matches!(rx.recv_timeout(Duration::from_millis(50)), Ok(Event::Frame { .. })) as usize;
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        (c.kind(), dead.load(Ordering::SeqCst), n)
+    }
+
+    #[test]
+    fn a_pipeline_that_breaks_on_the_way_does_not_leave_a_still_picture() {
+        for how in ["error-after=20", "eos-after=20"] {
+            let (kind, dead, n) = breaking(Enc::Va, how, 1);
+            assert!(kind == Enc::Va && !dead && n >= 100, "{how}: once, a new one goes on: {kind:?} {dead} {n}");
+            let (kind, dead, n) = breaking(Enc::Va, how, 99);
+            assert!(kind == Enc::X264 && !dead && n >= 100, "{how}: again and again, x264 goes on: {kind:?} {dead} {n}");
+        }
+        let (_, dead, n) = breaking(Enc::X264, "error-after=20", 2);
+        assert!(!dead && n >= 100, "x264 has more tries: {dead} {n}");
+        let (_, dead, _) = breaking(Enc::X264, "error-after=20", 99);
+        assert!(dead, "nothing is left: the session ends and the iPad connects again");
+    }
+
     #[test]
     fn a_bitrate_change_during_a_rebuild_does_not_hang() {
         let describe = |_: Enc, kbps: u32, _: (u32, u32), _: (u32, u32)| {
@@ -2085,6 +2360,25 @@ mod keysym_tests {
         (1, monitors.collect(), logical.collect(), HashMap::new())
     }
 
+    /// Putting the scale back must not switch off a monitor that was plugged in meanwhile.
+    #[test]
+    fn a_monitor_plugged_in_later_stays_on() {
+        let mut st = state(&[
+            ("eDP-1", "", (2560, 1600), 1.333, 0, false),
+            ("Meta-0", "0x01", (2560, 1920), 1.0, 0, false),
+            ("DP-2", "A1", (3840, 2160), 2.0, 0, true),
+            ("HDMI-1", "B2", (1920, 1080), 1.0, 0, false),
+        ]);
+        st.1[0].1.push(("165".into(), 2560, 1600, 165.0, 1.0, vec![1.0], HashMap::new()));
+        st.1[1].1[0].5 = vec![1.0, 2.0];
+        // HDMI-1 was there but off; Mutter's defaults have switched it on
+        let before =
+            Snapshot { connectors: vec!["eDP-1".into(), "HDMI-1".into()], logical: vec![(0, 0, 1.0, 0, true, vec![("eDP-1".into(), "165".into())])] };
+        let l = layout(&st, "Meta-0", 2.0, &before).unwrap();
+        let short: Vec<_> = l.iter().map(|m| (m.0, m.1, m.2, m.4, m.5[0].0.as_str(), m.5[0].1.as_str())).collect();
+        assert_eq!(short, [(0, 0, 1.0, true, "eDP-1", "165"), (2560, 0, 2.0, false, "DP-2", "m"), (4480, 0, 2.0, false, "Meta-0", "m")]);
+    }
+
     #[test]
     fn mirroring_picks_the_chosen_screen_or_the_main_one() {
         let laptop = ("eDP-1", "0x00000000", (2560, 1600), 1.0, 0, true);
@@ -2152,7 +2446,8 @@ mod keysym_tests {
             if n % 100 == 99 {
                 asked.recovery();
             }
-            let f = asked.encode(e.as_mut(), &yuv, n * 16).unwrap();
+            let f = asked.job(yuv, n * 16, 20000).encode(e.as_mut()).unwrap();
+            asked.can_recover.store(e.can_recover(), Ordering::SeqCst);
             ms.push(t.elapsed().as_secs_f64() * 1000.0);
             asked.shown.lock().unwrap().extend(f.ltr);
             kinds[if f.keyframe { 0 } else if f.recovery { 1 } else { 2 }] += 1;

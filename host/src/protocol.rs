@@ -66,6 +66,9 @@ pub mod h2c {
     pub const INPUT_LOCK: u8 = 0x8F;
     /// u8 the bitrate cap in effect, Mbit/s · u8 the highest step · u8[3] the steps of this link: after HELLO and on every change
     pub const STREAM_RATE: u8 = 0x94;
+    /// — the computer's user ended the session from its menu: the client stays disconnected until its user picks a
+    /// computer, the cable is plugged in again or a computer knocks
+    pub const ENDED: u8 = 0x95;
 }
 
 /// Writes a message with a single write to avoid small packets.

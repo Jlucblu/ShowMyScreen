@@ -58,12 +58,16 @@ SIGN_ID="<code signing identity>" host/macos/make-app.sh --install
 ```
 
 This builds **ShowMyScreen Host.app**, copies it to `/Applications` and opens it. It lives in the menu bar
-(status, log, open at login, quit) and asks for Screen Recording and Accessibility on first launch;
+(status, log, open at login, updates, quit) and asks for Screen Recording and Accessibility on first launch;
 System Audio Recording is asked on the first connection. Pairing is confirmed in a dialog, its code is typed in on the iPad.
 Log: `~/Library/Logs/ShowMyScreen/host.log` (today's; one file a day, `host-YYYY-MM-DD.log`, kept for 30 days). Sign with a certificate from your keychain (a self-signed
 "Code Signing" certificate is enough). Without `SIGN_ID` the script uses a certificate named
 "iPad Display Host Signing" if the keychain has one, otherwise it signs ad hoc and macOS asks for the
 permissions again after every rebuild.
+
+**Check for Updates…** in the menu asks GitHub whether a newer version is out; the app also asks by itself, at start and once a day
+(the window with the answer has the switch), and the same item then names the version. Nothing is installed by itself: the window opens the
+release's page. The request carries the program's name and nothing about you or the computer.
 
 Or run the host in a terminal (the terminal then needs those permissions):
 
@@ -85,11 +89,15 @@ After that the pair reconnects without asking. Network traffic is encrypted (X25
 **Gestures:** tap — click (double tap — double click) · drag — drag · long press — hold the left button · two-finger tap — right click ·
 two-finger pan — scroll · three-finger tap — switch sound between iPad and computer · three-finger hold — the floating panel (or the list of computers when not connected) · three-finger swipe — like the trackpad: ←/→ desktops, ↑ Mission Control, ↓ App Exposé · pinch — zoom the iPad's own picture (the computer's screen does not change).
 
+**The menu on the Mac:** *Show On…* — the devices found on the network or resting on the cable; the ones shown on are checked, and a click on one (or
+*Disconnect All…*) disconnects it after a question: it then stays away until it is picked here or picks this computer itself · *Sound…* — this
+computer or the device, never both · *Display Mode…* — second display, or a computer's screen mirrored · Block Input from Devices · Trusted Devices.
+
 **Floating panel** (it fades after 6 s untouched): menu (a hold: the computers) · keyboard · stream mode — the speedometer: full sharpness (needle left), balance (top), low
 latency (right); a tap moves it on, the session and its sound go on · bitrate cap — 8, 20 or 40 Mbit/s
 (over Wi-Fi 8, 14 or 20; each link keeps its own; or auto, for both links: the cap follows the link) · statistics · trackpad (the finger
 moves the cursor from where it is, as on a Mac trackpad; a tap and at once a move selects text or drags) · input lock (view only; the computer's menu has
-**Block Input from iPad** too, which the iPad cannot lift) · disconnect.
+**Block Input from Devices** too, which the iPad cannot lift) · disconnect.
 **Menu** (the panel's gear): *Broadcast* — stream mode, bitrate, sound output, screen, disconnect timer; *Control* — trackpad,
 view only, pointer speed, panel position, the gestures; *Details* — which indicators to show over the picture, diagnostics, connection
 log, about. A tap on the computer's name opens the computers: the ones found, connecting by address, automatic

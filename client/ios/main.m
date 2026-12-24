@@ -735,7 +735,12 @@ static const NSTimeInterval kBackgroundGrace = 30;
 }
 
 - (void)disconnect {
-    // stay disconnected: no automatic return until the user picks a computer or plugs in a cable
+    [self stayDisconnected];
+    [_client disconnect]; // and every dial under way
+}
+
+// No automatic return until the user picks a computer or plugs in a cable, or a computer knocks.
+- (void)stayDisconnected {
     _userDisconnected = YES;
     [self keepSleepMinutes:0];
     [self updateAdvert];
@@ -743,7 +748,16 @@ static const NSTimeInterval kBackgroundGrace = 30;
     _userConnecting = NO; // a computer picked and not reached yet: that is off as well
     _sleepAnew = NO;
     [_picker dropPick];
-    [_client disconnect]; // and every dial under way
+}
+
+// "Disconnect" in the computer's menu: as if it was tapped here.
+- (void)ipdClientEndedByHost {
+    _userDisconnected = YES;
+    if (self.userPickPending) return; // on its way to another computer already
+    [self stayDisconnected];
+    [_client cancelAutomaticDials];
+    _picker.message = NSLocalizedString(@"The session was ended on the computer.", nil);
+    [_picker addEvent:_picker.message];
 }
 
 - (void)ipdClientHostNotAllowed {

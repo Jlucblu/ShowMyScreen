@@ -11,6 +11,28 @@ extern "C" {
     fn ipd_nv_bitrate(h: *mut c_void, kbps: i32);
 }
 
+/// Only one at a time in the process: with two of them alive in different threads the driver's library (libnvcuvid 595.112)
+/// crashed in half of the test runs, some time after one was closed.
+static ALIVE: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+/// How long a new one waits for the last one to go (a test uses its own for seconds).
+const WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 120 } else { 1 });
+
+/// The right to have one.
+struct Slot;
+impl Slot {
+    fn take() -> Option<Slot> {
+        let g = ALIVE.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut g, _) = ALIVE.1.wait_timeout_while(g, WAIT, |alive| *alive).unwrap_or_else(|e| e.into_inner());
+        (!std::mem::replace(&mut *g, true)).then(|| Slot)
+    }
+}
+impl Drop for Slot {
+    fn drop(&mut self) {
+        *ALIVE.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        ALIVE.1.notify_one();
+    }
+}
+
 pub fn available() -> bool {
     static HERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); // (loading it is not made for two threads)
     *HERE.get_or_init(|| unsafe { ipd_nv_load() == 0 })
@@ -58,6 +80,7 @@ impl Kept {
 
 pub struct Encoder {
     h: *mut c_void,
+    _slot: Slot, // given back after drop() has closed it
     w: usize,
     hh: usize,
     config: Option<(Vec<u8>, Vec<u8>)>,
@@ -79,8 +102,9 @@ impl Encoder {
         if !available() {
             return None;
         }
+        let slot = Slot::take()?;
         let p = unsafe { ipd_nv_new(w as i32, h as i32, fps as i32, kbps as i32) };
-        (!p.is_null()).then(|| Encoder { h: p, w: w as usize, hh: h as usize, config: None, kept: Kept::default(), n: 0, key: true, recover: false })
+        (!p.is_null()).then(|| Encoder { h: p, _slot: slot, w: w as usize, hh: h as usize, config: None, kept: Kept::default(), n: 0, key: true, recover: false })
     }
 }
 

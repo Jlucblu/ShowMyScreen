@@ -173,6 +173,7 @@
 "Forget this computer?" = "Forget this computer?";
 "Pairing removed · %@" = "Pairing removed · %@";
 "Session ended" = "Session ended";
+"The session was ended on the computer." = "The session was ended on the computer.";
 "Indicators on" = "Indicators on";
 "Indicators off" = "Indicators off";
 "Now connected" = "Connected";

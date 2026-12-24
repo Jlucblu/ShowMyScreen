@@ -1,5 +1,6 @@
 use crate::autorate::AutoCap;
 use crate::conn::Conn;
+use crate::devices::DEVICES;
 use crate::platform::{
     now_us, start_audio, AudioCapture, AudioPacket, Event, MouseButton, PointerAction, Sink, Stream, StreamParams,
 };
@@ -50,6 +51,19 @@ impl std::fmt::Display for Left {
 }
 
 impl std::error::Error for Left {}
+
+/// The session was ended from this computer's menu: over the cable, leave the device alone until it is plugged in again
+/// or picked in the menu.
+#[derive(Debug)]
+pub struct EndedHere;
+
+impl std::fmt::Display for EndedHere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("disconnected from this computer's menu")
+    }
+}
+
+impl std::error::Error for EndedHere {}
 
 /// This computer may not capture its screen (macOS: Screen Recording not granted). The session ended
 /// before making a virtual display; trying again changes nothing until the user grants it.
@@ -800,6 +814,11 @@ fn low_latency_size(w: u32, h: u32) -> (u32, u32) {
     (round16(w as f64 * k), round16(h as f64 * k))
 }
 
+/// A device's id as it announces it over Bonjour: the start of its key.
+fn device_id(key: &[u8; 32]) -> String {
+    crate::secure::hex(&key[..8])
+}
+
 fn send(w: &Mutex<Tx>, ty: u8, parts: &[&[u8]]) -> std::io::Result<()> {
     w.lock().unwrap().send(ty, parts)
 }
@@ -819,6 +838,7 @@ pub fn run(
     conn.set_read_timeout_conn(Some(Duration::from_secs(5)))?;
     let mut reader = conn.try_clone_conn()?;
     let cancel = conn.try_clone_conn()?;
+    let cut = conn.try_clone_conn()?;
     // closes the link when the reader stops, so a writer blocked on a dead link (seen over USB: 36 s
     // until the send timed out) gives up at once instead of holding the session
     let closer = Mutex::new(conn.try_clone_conn()?);
@@ -831,6 +851,7 @@ pub fn run(
     // (IDENTITY) and then decides whether to take this computer or stay with the current one.
     if link == Link::Usb {
         reader.set_read_timeout_conn(Some(FIRST_WORD))?;
+        DEVICES.met(None, "device");
     }
     let (mut ty, mut payload) = read_msg(&mut *reader).map_err(|e| match e.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
         Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) if link == Link::Usb => Silent.into(),
@@ -840,11 +861,12 @@ pub fn run(
         reader.set_read_timeout_conn(Some(Duration::from_secs(5)))?;
     }
     let mut peer: Option<[u8; 32]> = None;
-    let mut device = String::from("iPad");
+    let mut device = String::from("device");
     if ty == c2h::IDENTITY && link == Link::Usb {
         peer = payload.get(..32).and_then(|k| k.try_into().ok());
         let name = String::from_utf8_lossy(payload.get(32..).unwrap_or_default()).into_owned();
         device = name.clone();
+        DEVICES.met(peer.map(|k| device_id(&k)), &name);
         crate::protocol::write_msg(&mut *writer, h2c::IDENTITY, &[&sec.public_key(), sec.name.as_bytes()])?;
         // the iPad may ask its user first
         reader.set_read_timeout_conn(Some(Duration::from_secs(60)))?;
@@ -922,7 +944,8 @@ pub fn run(
     eprintln!("session ready to stream after {} ms (handshake + HELLO)", t0.elapsed().as_millis());
     crate::knock::session_started();
     let left = AtomicBool::new(false); // the iPad said it is leaving for another computer
-    let _ended = Ended { peer, device: &device, link, left: &left };
+    let shown = DEVICES.begin(peer.map(|k| device_id(&k)), &device, link, cut);
+    let _ended = Ended { peer, device: &device, link, left: &left, shown: &shown };
     crate::platform::set_status(crate::platform::Status::Connected(&device, link.label()));
     // GNOME refuses new screencast sessions while the screen is locked: keep the link, let the iPad go
     // dark (SLEEP) and try again every second until the screen is unlocked or the iPad goes away
@@ -935,6 +958,11 @@ pub fn run(
                     waiting = true;
                     eprintln!("{} screen locked: waiting for it to be unlocked (the iPad stays dark)", wall_clock());
                     send(&writer, h2c::SLEEP, &[&[1]])?;
+                }
+                if shown.ended() {
+                    send(&writer, h2c::ENDED, &[])?;
+                    std::thread::sleep(Duration::from_millis(300)); // it closes the connection when it has read this
+                    return Err(EndedHere.into());
                 }
                 send(&writer, h2c::PING, &[&now_us().to_be_bytes()])?; // a gone iPad ends the wait
                 std::thread::sleep(Duration::from_secs(1));
@@ -1007,7 +1035,7 @@ pub fn run(
         let post = sc.spawn(|| crate::input::post(pointer_rx, stream, &alive));
         let (reshape, asked) = sync_channel(1);
         let shape = sc.spawn(|| follow_shape(&media.size, stream, asked));
-        let res = writer_loop(&writer, rx, sink, stream, &stats, &alive, &params, &media.size, reshape, &media.rate, hello.russian, &udp, wifi_kbps, &audio, &mut audio_seen);
+        let res = writer_loop(&writer, rx, sink, stream, &stats, &alive, &params, &media.size, reshape, &media.rate, hello.russian, &udp, wifi_kbps, &audio, &mut audio_seen, &shown);
         alive.store(false, Ordering::SeqCst);
         writer.lock().unwrap().conn.shutdown_conn();
         let rres = rd.join().unwrap_or_else(|_| bail!("reader thread panicked"));
@@ -1022,6 +1050,9 @@ pub fn run(
     let (sw, sh) = *media.size.cur.lock().unwrap();
     pipe.set_size(sw, sh); // a reconnect reuses the pipeline only at its current size
     drop(pipe); // kept briefly so a reconnect is quick (any early return above hands it back too)
+    if shown.ended() {
+        return Err(EndedHere.into());
+    }
     if left.load(Ordering::SeqCst) {
         return Err(Left.into());
     }
@@ -1070,11 +1101,12 @@ struct Ended<'a> {
     device: &'a str,
     link: Link,
     left: &'a AtomicBool,
+    shown: &'a crate::devices::Session<'a>,
 }
 
 impl Drop for Ended<'_> {
     fn drop(&mut self) {
-        crate::knock::session_ended(self.peer, self.device, self.link, self.left.load(Ordering::SeqCst));
+        crate::knock::session_ended(self.peer, self.device, self.link, self.left.load(Ordering::SeqCst) || self.shown.ended());
     }
 }
 
@@ -1273,6 +1305,7 @@ fn writer_loop(
     wifi_kbps: u32,
     audio: &Audio,
     audio_seen: &mut u64,
+    shown: &crate::devices::Session,
 ) -> Result<()> {
     let mut config: Option<(Vec<u8>, Vec<u8>)> = None; // latest SPS/PPS, prefixed to keyframes over UDP
     let mut udp_sock: Option<(u64, std::net::UdpSocket)> = None; // paced sending happens outside the lock
@@ -1300,6 +1333,15 @@ fn writer_loop(
     let mut misfit = false; // ... or a stream of another shape than the screen shown
     let mut lock_seen = u64::MAX; // the input lock is reported on the first pass
     while alive.load(Ordering::SeqCst) {
+        if shown.ended() {
+            // the client closes the connection when it has read this; closed from here at once, it might be lost with it
+            send(w, h2c::ENDED, &[])?;
+            let until = std::time::Instant::now() + Duration::from_secs(1);
+            while alive.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            break;
+        }
         let now = now_us();
         if now >= next_power {
             // the computer's screens went to sleep (or woke): the iPad goes dark with them

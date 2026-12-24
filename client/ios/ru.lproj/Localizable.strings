@@ -172,6 +172,7 @@
 "Forget this computer?" = "Забыть компьютер?";
 "Pairing removed · %@" = "Удалено сопряжение · %@";
 "Session ended" = "Трансляция завершена";
+"The session was ended on the computer." = "Трансляцию завершили на компьютере.";
 "Indicators on" = "Индикаторы включены";
 "Indicators off" = "Индикаторы скрыты";
 "Now connected" = "Подключено";

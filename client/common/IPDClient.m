@@ -30,7 +30,7 @@ enum {
     C2H_HELLO = 0x01, C2H_FRAME_SHOWN = 0x02, C2H_PONG = 0x03, C2H_KEYFRAME_REQ = 0x04, C2H_POINTER = 0x05, C2H_SCROLL = 0x06, C2H_AUDIO_MODE = 0x07, C2H_KEY_TEXT = 0x08, C2H_KEY = 0x09,
     C2H_SEC_HELLO = 0x10, C2H_SEC_NONCE = 0x11, C2H_SEC_CONFIRM = 0x12, C2H_IDENTITY = 0x13, C2H_BUSY = 0x14, C2H_UDP = 0x15, C2H_UDP_OFF = 0x16, C2H_NACK = 0x17, C2H_LOG = 0x18, C2H_WAKE = 0x19, C2H_LEAVING = 0x1A, C2H_STREAM_MODE = 0x1B, C2H_DISPLAY_MODE = 0x1C, C2H_POINTER_REL = 0x1D, C2H_INPUT_LOCK = 0x1E, C2H_STREAM_RATE = 0x1F,
     H2C_CONFIG = 0x81, H2C_FRAME = 0x82, H2C_PING = 0x83, H2C_STATS = 0x84, H2C_AUDIO_CONFIG = 0x85, H2C_AUDIO = 0x86, H2C_AUDIO_STATE = 0x87,
-    H2C_SEC_HELLO = 0x90, H2C_SEC_NONCE = 0x91, H2C_SEC_CONFIRM = 0x92, H2C_IDENTITY = 0x93, H2C_BUSY = 0x88, H2C_UDP_READY = 0x89, H2C_SLEEP = 0x8A, H2C_INPUT_UDP = 0x8B, H2C_STREAM_MODE = 0x8C, H2C_DISPLAY_MODE = 0x8D, H2C_NOT_ALLOWED = 0x8E, H2C_INPUT_LOCK = 0x8F, H2C_STREAM_RATE = 0x94,
+    H2C_SEC_HELLO = 0x90, H2C_SEC_NONCE = 0x91, H2C_SEC_CONFIRM = 0x92, H2C_IDENTITY = 0x93, H2C_BUSY = 0x88, H2C_UDP_READY = 0x89, H2C_SLEEP = 0x8A, H2C_INPUT_UDP = 0x8B, H2C_STREAM_MODE = 0x8C, H2C_DISPLAY_MODE = 0x8D, H2C_NOT_ALLOWED = 0x8E, H2C_INPUT_LOCK = 0x8F, H2C_STREAM_RATE = 0x94, H2C_ENDED = 0x95,
 };
 
 static double nowSec(void) { return CACurrentMediaTime(); }
@@ -1200,6 +1200,13 @@ static BOOL isLoopbackPeer(int fd) {
         if (type == H2C_BUSY) {
             [self logLater:@"session ended: the computer is busy"];
             [self failed:NSLocalizedString(@"The computer is busy with another device.", nil)];
+            break;
+        }
+        if (type == H2C_ENDED) {
+            [self logLater:@"session ended on the computer"];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if ([self.delegate respondsToSelector:@selector(ipdClientEndedByHost)]) [self.delegate ipdClientEndedByHost];
+            });
             break;
         }
         if (type == H2C_NOT_ALLOWED) {

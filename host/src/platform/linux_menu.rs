@@ -561,7 +561,7 @@ impl ItemBus {
 }
 
 /// (name, opacity): connected, and dimmed while there is no iPad.
-const ICONS: [(&str, &str); 2] = [("showmyscreen-symbolic", "1"), ("showmyscreen-idle-symbolic", "0.5")];
+const ICONS: [(&str, &str); 2] = [("showmyscreen-symbolic", "1"), ("showmyscreen-idle-symbolic", "0.65")];
 
 /// The icons as files, which the desktop recolours to its bar.
 fn write_icons() -> Result<String> {
@@ -570,7 +570,7 @@ fn write_icons() -> Result<String> {
     std::fs::create_dir_all(&dir)?;
     for (name, opacity) in ICONS {
         let svg = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path fill="#2e3436" fill-opacity="{opacity}" fill-rule="evenodd" d="M2.5 2.5h11a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 1 12V4a1.5 1.5 0 0 1 1.5-1.5zM2.5 4v8h9V4zM13.25 7.25a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5z"/></svg>"##
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path fill="#2e3436" fill-opacity="{opacity}" fill-rule="evenodd" d="M2 1.5h12a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2zM2 3.5v9h10v-9zM14 7a1 1 0 1 0 0 2 1 1 0 0 0 0-2z"/></svg>"##
         );
         // some trays look for themed files, others for the bare name in the folder
         std::fs::write(dir.join(format!("{name}.svg")), &svg)?;

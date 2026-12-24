@@ -18,14 +18,14 @@ On the Mac, in this order (decided 2026-12-22); the Windows and Linux hosts are 
    With one: decode-bench first (is 60 fps steady, does the iPad 3 take more than 1152×864), then the cable,
    Wi-Fi, sound, gestures, the keyboard, sleep and reconnecting.
 5. **Updates through the GitHub releases** (asked for 2026-12-24; best in the first release: a version without the check never
-   hears of the next one). The host asks `api.github.com/repos/Jlucblu/ShowMyScreen/releases/latest` at start and once a day (drafts
-   and pre-releases are left out there; 60 requests an hour from one address without an account; a User-Agent is required: the
-   program's name, nothing about the user), compares the version with its own and shows "Version X is out…" in the menu, which opens
-   the release's page. Off in the menu; no answer: silence. The comparison and the menu item are common code, the request is each system's
-   own (the host has no TLS library). The iPad app: the host tells it when it is older than the host's; it is installed from the computer.
-   Installing by itself later, if at all: it needs a check of the signature and, on the Mac, a notarized app.
-   First the releases themselves: there are none yet, and the workflow on a `v*` tag only runs the tests: it has to build and attach the
-   files, or they are added by hand.
+   hears of the next one). Written for the Mac: `host/src/updates.rs` (the answer, the comparison, the schedule, the choice kept: common code) and
+   `platform::fetch` (the request: each system's own, the host has no TLS library). To try the menu: `IPD_TEST_LATEST=v9.9.9` stands for
+   GitHub's answer. Left:
+   - Linux and Windows: `fetch`, the menu item with its answer, and the start in main.rs, which is for the Mac's app only now;
+   - the iPad app: the host tells it when it is older than the host's; it is installed from the computer;
+   - the releases themselves: there are none yet, and the workflow on a `v*` tag only runs the tests: it has to build and attach the
+     files, or they are added by hand. The tag has to be `vX.Y.Z`, not marked as a pre-release;
+   - installing by itself later, if at all: it needs a check of the signature and, on the Mac, a notarized app.
 
 On the other machines:
 
@@ -37,28 +37,20 @@ On the other machines:
 - **Linux after the 2026-12-20 common-code changes**: the live session is done but for a drop mid-drag and a
   dead cable handing over to Wi-Fi. Left from the review of the Linux adapter of 2026-12-18, checked again against the code
   on 2026-12-24 (by reading; the line numbers are those of `f8d2287`), the most useful first:
-  1. *An error of VA-API or x264 while running* only goes to the log (linux.rs:1013): the encoder is changed for NVENC and
-     OpenH264 alone, so on AMD and Intel the picture stands still and the session goes on. At the end of the stream the loop
-     also turns without a pause. VA-API: the next encoder, as for the others; x264: a few tries, then end the session.
-  2. *Frame and cursor bounds* in linux_pw.c: `maxsize - offset` wraps when the offset is larger, and `chunk->size` and a
-     negative stride are not checked (219-221); the cursor's `bitmap_offset`, `offset` and `stride` are not checked against the
-     size of the metadata (164, 186). A bad buffer is read past its end.
-  3. *A full queue drops the new frame*: `leaky-type=upstream` (linux.rs:561) drops the incoming buffer, `downstream` the oldest
-     (gstappsrc.h); the comment above it wants the latter. An old picture is shown when the encoder is busy.
-  4. *A monitor plugged in during a session is switched off* when the scale is restored: `layout` (linux.rs:1421) takes the saved
-     layout if its monitors are all there, and does not see that there is a new one.
-  5. *Each move of the pointer waits for Mutter's answer* (`Input::call`, linux.rs:1514), and *each typed letter starts
+  1. *Each move of the pointer waits for Mutter's answer* (`Input::call`, linux.rs:1514), and *each typed letter starts
      `gsettings`* (1629). Send moves without waiting; read the layouts once and follow their changes.
-  6. *`max_fps` of the client is not kept*: `refresh.max(p.fps)` (linux.rs:547). No effect on the iPad 4 (60 on both sides).
-  7. *`then_some` on NULL* in gst.rs:122 and 240: an unref of NULL at every wait without a frame, several times a second on a still
-     screen. `then(|| …)`.
-  8. *`failed`* in linux_pw.c (46, 96, 451) is written and read by two threads: make it atomic.
-  9. *A RemoteDesktop session that was not started yet* cannot be stopped: Mutter answers "Session not started", so an error in
-     `open_cast` before Start (linux.rs:232-291) leaves it until the host ends.
-  10. *Small*: PrepareForSleep asked for twice a second instead of its signal (91); fixed offsets into GstBuffer (gst.rs:264);
+  2. *`max_fps` of the client is not kept*: `refresh.max(p.fps)` (linux.rs:547). No effect on the iPad 4 (60 on both sides).
+  3. *A RemoteDesktop session that was not started yet* cannot be stopped: Mutter answers "Session not started", so an error in
+     `open_cast` before Start (linux.rs:232-291) leaves it until the host ends. Tried on Mutter 50: so it is, and closing the D-Bus
+     connection that made it ends it. So: a connection for each cast.
+  4. *Small*: PrepareForSleep asked for twice a second instead of its signal (91); fixed offsets into GstBuffer (gst.rs:264);
       SPS and PPS copied on every frame (1024).
 
-  Done since the review: the deadlock of `cur` and `applied`, the sound of another output unmuted, a button held after a drop
+  Left open by the fixes of 2026-12-24: the layout to go back to is taken once, so a change made in GNOME's settings during a session is lost
+  when the scale is restored; `chunk->size` of a frame is not compared with what the frame needs (what Mutter sends there is not checked).
+
+  Done since the review: a pipeline that breaks on the way, the bounds of frame and cursor, the newest frame for a busy encoder, a
+  monitor plugged in during a session, NULL in gst.rs, `failed` atomic (all 2026-12-24); the deadlock of `cur` and `applied`, the sound of another output unmuted, a button held after a drop
   (released by the common code).
 - **Linux: one path for every desktop** (GNOME, KDE, X11, then Sway / Hyprland; planned 2026-12-22). Today
   the screen, capture and input go through Mutter, so only GNOME works. Linux only: macOS and Windows keep
@@ -92,7 +84,12 @@ On the other machines:
      **The default on NVIDIA** since 2026-12-24, with a fallback: an encoder that fails is made anew once, then the next one is
      taken (NVENC directly, NVENC in GStreamer, VA-API, x264) without ending the session. The way through the computer's memory stays: measured
      frame by frame (not by throughput, which had said 3.5 ms) it costs under 1 ms, ~8.4 against ~7.7 ms, and handing the picture over
-     within the card (CUDA) is no faster than the download (4.9 against 4.5 ms). Not done: scaling on the CPU when OpenGL is there but fails.
+     within the card (CUDA) is no faster than the download (4.9 against 4.5 ms). 
+     A driver that does not answer (2 s for a frame, 5 s to be made) is no longer waited for: VA-API or x264 goes on, NVENC comes back between
+     sessions or at a change of quality if it was only busy, and not after a second time. Tried with a stand-in encoder only.
+     One NVENC encoder at a time in the process: with two alive libnvcuvid (driver 595.112) crashed in half of the test runs, cause
+     not found. Not done: scaling on the CPU when OpenGL is there but fails; a GStreamer pipeline (OpenGL, VA-API) that hangs without an
+     error. An idea: one CUDA context kept for good makes a new encoder in ~50 instead of ~190 ms.
   4. *Screen and capture through `evdi` in the host*, switched on by hand; the Mutter path stays.
   5. *Input through `uinput`*: touches, scrolling, keys. It sends key codes only: layouts and emoji need
      their own solution.
@@ -121,6 +118,17 @@ On the other machines:
   (About shows when it ends: "Signed until", from the app's profile); Linux packages
   (.deb, Flatpak or AppImage).
 - **Android client** (MediaCodec, AudioTrack, NSD, Monocypher, UDP with FEC/NACK; Wi-Fi first).
+
+- **Several iPads on one computer** (planned; asked for 2026-12-24). First the limits of NVENC: with two encoders alive in one process
+  libnvcuvid (driver 595.112) crashed, so linux_nvenc.rs allows one at a time. What is known: two test threads, one encoder closed while the other
+  lives, the crash some time later in a thread of the library; not with many encoders of the same kind made and closed in 1–6 threads, nor with
+  one CUDA context shared by all, nor cured by an end-of-stream before closing or by locking open and close. To find: the smallest program that crashes; whether
+  a process per iPad, one encoder thread for all, or GStreamer's NVENC beside it is safe; how many sessions the card and the driver
+  allow, and the time per frame with 2, 3, 4 streams; the same for VA-API and x264. Then the rest: a virtual display, sound and input for each iPad.
+  Ready for it: the Mac's menu and devices.rs (a list of sessions, each ended by its id). To come with it: the sound switch is one for all
+  so far, and the menu ticks every device; it needs one per device, with the computer silent while any of them plays.
+- **The Mac's new menu on Linux and Windows:** "Show On…" with Disconnect (DEVICES.shown, end, resting, wake in devices.rs), "Sound…",
+  "Display Mode…", "Devices connected: N", "device" instead of "iPad". Best in the shared menu.rs of the Windows branch.
 
 ## To discuss
 

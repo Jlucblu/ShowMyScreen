@@ -6,11 +6,12 @@ use crate::platform::{self, Status};
 use crate::secure::Security;
 use crate::session;
 use anyhow::Result;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub struct Knock {
+    /// one address, or several with commas between
     pub addr: String,
     pub port: u16,
     pub name: String,
@@ -75,6 +76,33 @@ pub fn channel() -> mpsc::Receiver<Knock> {
     rx
 }
 
+/// The IPv4 addresses to try before a fresh look at the network, and after it. An iPad on the cable is on the network twice:
+/// over Wi-Fi, and over the cable with a link-local address, which is dead once the cable is out (2026-12-24: every
+/// knock from the menu went there).
+fn split_addresses(addr: &str) -> (Vec<Ipv4Addr>, Vec<Ipv4Addr>) {
+    addr.split(',').filter_map(|a| a.parse::<Ipv4Addr>().ok()).partition(|ip| !ip.is_link_local())
+}
+
+/// Connects to an iPad; `find` looks for it on the network when the addresses known do not answer.
+fn reach(k: &Knock, wait: Duration, find: impl FnOnce() -> Vec<platform::Found>) -> std::result::Result<TcpStream, String> {
+    let mut why = String::from("unknown address");
+    let mut tried: Vec<SocketAddr> = Vec::new();
+    let mut dial = |to: SocketAddr| {
+        if tried.contains(&to) {
+            return None;
+        }
+        tried.push(to);
+        TcpStream::connect_timeout(&to, wait).map_err(|e| why = e.to_string()).ok()
+    };
+    let (network, cable) = split_addresses(&k.addr);
+    if let Some(c) = network.into_iter().find_map(|a| dial((a, k.port).into())) {
+        return Ok(c);
+    }
+    let found = find().into_iter().filter(|f| f.name == k.name).filter_map(|f| Some(SocketAddr::new(f.addr.parse().ok()?, f.port)));
+    let c = found.chain(cable.into_iter().map(|a| (a, k.port).into())).find_map(&mut dial);
+    c.ok_or(why)
+}
+
 /// Runs knocks one at a time; a knock that leads to a session lasts as long as the session.
 pub fn serve<F: Fn(Box<dyn Conn>, Link) -> Result<()>>(rx: mpsc::Receiver<Knock>, hub: &Hub, run_session: &F) {
     for k in rx {
@@ -84,14 +112,9 @@ pub fn serve<F: Fn(Box<dyn Conn>, Link) -> Result<()>>(rx: mpsc::Receiver<Knock>
         }
         eprintln!("{} knocking on '{}' at {}:{}", session::wall_clock(), k.name, k.addr, k.port);
         platform::set_status(Status::Knocking(&k.name));
-        let addr = (k.addr.as_str(), k.port).to_socket_addrs().ok().and_then(|mut a| a.next());
-        let conn = match addr.map(|a| TcpStream::connect_timeout(&a, Duration::from_secs(5))) {
-            Some(Ok(c)) => c,
-            other => {
-                let why = match other {
-                    Some(Err(e)) => e.to_string(),
-                    _ => "unknown address".into(),
-                };
+        let conn = match reach(&k, Duration::from_secs(5), || platform::find_ipads_within(Duration::from_secs(1))) {
+            Ok(c) => c,
+            Err(why) => {
                 eprintln!("knock: cannot reach '{}': {why}", k.name);
                 platform::set_status(Status::Unreachable(&k.name));
                 continue;
@@ -261,9 +284,35 @@ mod tests {
     #[test]
     #[ignore]
     fn find_ipads_live() {
-        for f in platform::find_ipads() {
-            println!("{} {}:{} {:?}", f.name, f.addr, f.port, f.txt);
+        for secs in [1, 3] {
+            let t = Instant::now();
+            for f in platform::find_ipads_within(Duration::from_secs(secs)) {
+                println!("{} {}:{} {:?}", f.name, f.addr, f.port, f.txt);
+            }
+            println!("{:?}", t.elapsed());
         }
+    }
+
+    #[test]
+    fn a_dead_address_of_the_cable_does_not_hide_the_ipad() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let found = |name: &str| platform::Found { name: name.into(), addr: "127.0.0.1".into(), port, txt: HashMap::new() };
+        let knock = |addr: &str| Knock { addr: addr.into(), port, name: "iPad".into() };
+        let wait = Duration::from_millis(300);
+        let quick = |k: &Knock| reach(k, wait, || panic!("the network's address comes first"));
+        assert!(quick(&knock("127.0.0.1")).is_ok());
+        assert!(quick(&knock("169.254.1.2,127.0.0.1")).is_ok());
+        // only the cable's address is known: a fresh look before it
+        let t = Instant::now();
+        assert!(reach(&knock("169.254.1.2"), wait, || vec![found("another"), found("iPad")]).is_ok());
+        assert!(t.elapsed() < wait, "the dead address was tried first");
+        assert!(reach(&knock(""), wait, || vec![found("iPad")]).is_ok());
+        assert_eq!(reach(&knock(""), wait, || vec![found("another")]).unwrap_err(), "unknown address");
+        // the address known does not answer any more, the iPad has another one now
+        let gone = Knock { port: 1, ..knock("127.0.0.1") };
+        assert!(reach(&gone, wait, || vec![found("iPad")]).is_ok());
+        assert!(reach(&gone, wait, Vec::new).is_err());
     }
 
     #[test]

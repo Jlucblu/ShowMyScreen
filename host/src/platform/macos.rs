@@ -69,6 +69,7 @@ extern "C" {
     fn ipd_mac_ask_pairing(peer: *const c_char, code: *const c_char, over: *const bool) -> i32;
     fn ipd_mac_show_code(window: u32, peer: *const c_char, code: *const c_char);
     fn ipd_mac_hide_code(window: u32);
+    fn ipd_mac_fetch(url: *const c_char, agent: *const c_char, out: *mut c_char, out_len: usize) -> i32;
 }
 
 fn c(s: &str) -> std::ffi::CString {
@@ -670,10 +671,76 @@ fn mac_keycode(hid: u16) -> Option<u16> {
     })
 }
 
+/// GET over HTTPS: the status and the text, which is cut at 1 MB.
+pub fn fetch(url: &str) -> Result<(u16, String)> {
+    let mut buf = vec![0u8; 1 << 20];
+    let status = unsafe { ipd_mac_fetch(c(url).as_ptr(), c("ShowMyScreen").as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    let text = from_c(buf.as_ptr() as *const c_char);
+    match u16::try_from(status) {
+        Ok(s) if s > 0 => Ok((s, text)),
+        _ => bail!("{text}"),
+    }
+}
+
 // ---------- called from the menu (macos_app.m) ----------
 
+/// A newer release: its version and its page into the buffers (NUL-terminated); 0: none.
+#[no_mangle]
+pub extern "C" fn ipd_rust_update(version: *mut c_char, version_len: usize, page: *mut c_char, page_len: usize) -> i32 {
+    let Some(v) = crate::updates::UPDATES.newer() else { return 0 };
+    to_c(&v.to_string(), version, version_len);
+    to_c(&v.page(), page, page_len);
+    1
+}
 
-/// "Show on iPad" was picked: connect to that iPad.
+/// The menu's "Check for Updates": asks and waits; 0: no answer.
+#[no_mangle]
+pub extern "C" fn ipd_rust_update_now() -> i32 {
+    crate::updates::check() as i32
+}
+
+/// Whether it is asked once a day.
+#[no_mangle]
+pub extern "C" fn ipd_rust_update_check() -> u8 {
+    crate::updates::UPDATES.on() as u8
+}
+
+#[no_mangle]
+pub extern "C" fn ipd_rust_set_update_check(on: u8) {
+    crate::updates::UPDATES.set(on != 0);
+}
+
+
+/// Calls `each` with the id, the name and the link (0 cable, 1 Wi-Fi) of every device shown on now.
+#[no_mangle]
+pub extern "C" fn ipd_rust_shown(ctx: *mut c_void, each: extern "C" fn(*mut c_void, *const c_char, *const c_char, i32)) {
+    for s in crate::devices::DEVICES.shown() {
+        each(ctx, c(&s.id).as_ptr(), c(&s.name).as_ptr(), (s.link == crate::hub::Link::Net) as i32);
+    }
+}
+
+/// The same for devices on the cable that are left alone (link -1).
+#[no_mangle]
+pub extern "C" fn ipd_rust_resting(ctx: *mut c_void, each: extern "C" fn(*mut c_void, *const c_char, *const c_char, i32)) {
+    for r in crate::devices::DEVICES.resting() {
+        each(ctx, c(&r.id).as_ptr(), c(&r.name).as_ptr(), -1);
+    }
+}
+
+/// The menu's "Disconnect", after its question; an empty id: all of them.
+#[no_mangle]
+pub extern "C" fn ipd_rust_end(id: *const c_char) {
+    let id = from_c(id);
+    crate::devices::DEVICES.end((!id.is_empty()).then_some(id.as_str()));
+}
+
+/// The menu picked a device on the cable: it is dialed again. 0: it does not rest there any more.
+#[no_mangle]
+pub extern "C" fn ipd_rust_wake_cable(id: *const c_char) -> i32 {
+    crate::devices::DEVICES.wake(Some(&from_c(id))) as i32
+}
+
+/// A device was picked in "Show On…": connect to it.
 #[no_mangle]
 pub extern "C" fn ipd_rust_knock(addr: *const c_char, port: u16, name: *const c_char) {
     crate::knock::request(crate::knock::Knock { addr: from_c(addr), port, name: from_c(name) });
@@ -747,7 +814,7 @@ pub extern "C" fn ipd_rust_input_lock() -> u8 {
     crate::session::INPUT_LOCK.flags()
 }
 
-/// The menu's "Block Input from iPad": on locks input from this side; off lifts the iPad's lock as well.
+/// The menu's "Block Input from Devices": on locks input from this side; off lifts the iPad's lock as well.
 #[no_mangle]
 pub extern "C" fn ipd_rust_set_view_only(on: u8) {
     crate::session::INPUT_LOCK.set_host(on != 0);
@@ -762,10 +829,13 @@ pub extern "C" fn ipd_rust_is_paired(id: *const c_char) -> i32 {
 /// This computer's Bonjour id into buf (NUL-terminated).
 #[no_mangle]
 pub extern "C" fn ipd_rust_my_id(buf: *mut c_char, len: usize) {
-    let id = crate::knock::my_id();
-    let n = id.len().min(len.saturating_sub(1));
+    to_c(&crate::knock::my_id(), buf, len);
+}
+
+fn to_c(s: &str, buf: *mut c_char, len: usize) {
+    let n = s.len().min(len.saturating_sub(1));
     unsafe {
-        std::ptr::copy_nonoverlapping(id.as_ptr() as *const c_char, buf, n);
+        std::ptr::copy_nonoverlapping(s.as_ptr() as *const c_char, buf, n);
         *buf.add(n) = 0;
     }
 }
@@ -776,7 +846,7 @@ pub fn find_services(service_type: &str, wait: std::time::Duration) -> Vec<super
     let ty = c(service_type);
     let n = unsafe { ipd_mac_find_services(ty.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, wait.as_millis() as i32) };
     let text = |p: &[c_char]| from_c(p.as_ptr());
-    buf.iter()
+    let mut all: Vec<super::Found> = buf.iter()
         .take(n.max(0) as usize)
         .map(|f| super::Found {
             name: text(&f.name),
@@ -788,7 +858,9 @@ pub fn find_services(service_type: &str, wait: std::time::Duration) -> Vec<super
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
         })
-        .collect()
+        .collect();
+    all.sort_by_key(|f| f.addr.starts_with("169.254.")); // the cable's address last: it dies with the cable
+    all
 }
 
 #[cfg(test)]

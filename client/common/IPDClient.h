@@ -50,6 +50,8 @@ typedef NS_ENUM(uint8_t, IPDMouseButton) { IPDMouseLeft = 0, IPDMouseRight = 1, 
 // The computer cannot show its screen until its user allows it (macOS: Screen Recording): the automatic
 // return should leave it alone for a while. Comes before ipdClientConnectFailed: with the explanation.
 - (void)ipdClientHostNotAllowed;
+// The computer's user ended the session from its menu: do not return there by itself. Comes before the status changes.
+- (void)ipdClientEndedByHost;
 @end
 
 @interface IPDClient : NSObject

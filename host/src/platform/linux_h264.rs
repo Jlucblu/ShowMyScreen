@@ -22,7 +22,8 @@ pub fn planes(w: usize, h: usize) -> ([usize; 2], [usize; 2], usize) {
 
 /// The library is there, in the version the headers are of.
 pub fn available() -> bool {
-    unsafe { ipd_oh_load() == 0 }
+    static HERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); // (loading it is not made for two threads)
+    *HERE.get_or_init(|| unsafe { ipd_oh_load() == 0 })
 }
 
 // ---------- reading what the encoder made ----------
@@ -652,8 +653,8 @@ mod tests {
 
     #[test]
     fn a_token_of_another_encoder_means_nothing() {
-        for ((_, mut a), (_, mut b)) in small().into_iter().zip(small()) {
-            let t = a.encode(&picture(0), 0).unwrap().ltr.unwrap();
+        let before: Vec<i64> = small().into_iter().map(|(_, mut a)| a.encode(&picture(0), 0).unwrap().ltr.unwrap()).collect();
+        for ((_, mut b), t) in small().into_iter().zip(before) {
             b.encode(&picture(0), 0).unwrap();
             b.ack(t);
             assert!(!b.request_recovery());

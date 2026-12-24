@@ -3,6 +3,20 @@
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
 ### 2026-12-24
+- **Disconnect from the computer's menu (macOS host, client).** In "Show On…" the device shown on is checked; a click disconnects it after a question,
+  "Disconnect All…" does so for all. The computer tells it (ENDED, 0x95), and it does not come back by itself, as after a Disconnect on the iPad.
+  On the cable the host leaves it alone too; it is in the menu as "on the cable", and a click brings it back without unplugging. That goes for
+  "Charge only" as well. An older client returns by itself. Both links in the tests, not tried on the iPad yet.
+- **The Mac's menu regrouped, for several devices to come.** "Devices connected: N" at the top; three lists: "Show On…", "Sound…" (this computer, or
+  devices), "Display Mode…" (second display, or the screens to mirror). It says "device" where it said "iPad", but for a device's own name. There is
+  still one session at a time: the other devices are grey meanwhile (a click on them did nothing before).
+  Tried with the iPad 4: disconnecting over both links, back from the menu over the cable and from the iPad over Wi-Fi, sound, mirroring and back.
+- **Fixed: "Show On…" could not reach an iPad that had been on the cable (macOS host).** On the cable the iPad is on the network twice, and the menu
+  kept the cable's own address (169.254…), which is dead once the cable is out. The network's address comes first now, and when none known answers
+  the host looks on the network again, on each interface; so does the safety net. With the cable in, the search now finds both addresses.
+- **Check for Updates in the menu (macOS host).** It asks for the latest release on GitHub and answers in a window, which opens the release's page.
+  The app also asks at start and once a day (after 15 minutes again when there is no answer), and the item then says "Version X Is Out…"; the switch
+  for that is in the same window. Nothing is installed by itself. The request names the program only. There are no releases yet: tried with GitHub's real answers, the menu not yet.
 - **No pairing without the code (all hosts, client).** An iPad the computer had forgotten still knew the computer and said yes at once, with no
   code asked. The computer's question came up all the same: Pair let the iPad in with nothing compared, and the question stayed for up to 110 s
   after the iPad had hung up. A yes within a second is now refused without a question, always and not only for a minute after a no or Forget;
@@ -17,6 +31,19 @@ What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
   ripple of OpenH264. Under 1 ms a frame slower than through GStreamer (`IPD_ENCODER=nv` goes back to that).
 - **An encoder that fails is replaced (Linux host).** It is made anew once, then the next one goes on in the same session: NVENC, NVENC through
   GStreamer, VA-API, x264. Until now only GStreamer's NVENC had a fallback.
+- **A graphics driver that hangs no longer stops the picture for good (Linux host).** The encoder runs in a thread of its own; after 2 s without
+  an answer another encoder goes on in the same session. One that was only busy is used again from the next session or change of quality on.
+  Tested with an encoder that hangs on purpose, not with a real hang.
+- **Fixed: a crash inside NVIDIA's library when two NVENC encoders were alive (Linux host).** Seen in the tests only, in about half of the runs; now
+  there is one at a time, and 32 runs passed. A host with one iPad has only one.
+- **A larger icon in the top bar (Linux host).** It fills its space like the system's own icons, with thicker lines, and is dimmed less while no
+  iPad is connected.
+- **From the review of the Linux host.** Each found by a test that failed first, but for the last one:
+  - a busy encoder gets the newest frame next; the queue kept the old one and dropped the new;
+  - an encoder pipeline that breaks on the way is made anew, then the next encoder is taken, also for VA-API; when x264 breaks four times the
+    session ends and the iPad connects again. Before, the picture stood still on AMD and Intel;
+  - a monitor plugged in during a session stays on when the host restores the scale of the iPad's display;
+  - a frame or cursor image that reaches past the end of its buffer is skipped (also: an atomic flag, no unref of NULL).
 - **Recovery frames on Linux, on trial (host).** `IPD_ENCODER=openh264` encodes on the CPU through OpenH264 with long-term
   references: after a loss the next frame refers only to a picture the iPad has shown, instead of a whole keyframe, on any graphics card
   (OpenGL scales). In the tests frames are lost anywhere, one in twelve, and the decoder then shows exactly the

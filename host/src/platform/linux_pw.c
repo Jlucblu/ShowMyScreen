@@ -31,7 +31,7 @@ struct ipd_pw {
     int want_w, want_h, fps;
 
     int w, h;          // negotiated size
-    int dmabuf, bad_reads;
+    int dmabuf, bad_reads, bad_buffers;
     uint32_t fourcc;
     uint64_t modifier;
     uint8_t *frame;    // last frame, BGRx, stride w*4
@@ -43,7 +43,7 @@ struct ipd_pw {
 
     int dirty;
     uint64_t last_emit;
-    int failed;
+    _Atomic int failed; // written by the PipeWire thread, read by the one that pulls the video
     int state;
     char err[256];
 };
@@ -142,14 +142,29 @@ static void on_param_changed(void *data, uint32_t id, const struct spa_pod *para
     pw_stream_update_params(p->stream, params, 3);
 }
 
-// cursor image → premultiplied BGRA
-static void take_bitmap(struct ipd_pw *p, const struct spa_meta_bitmap *bm) {
+// h rows of row bytes, stride apart, from offset on lie within size bytes
+int ipd_pw_fits(uint64_t offset, int64_t stride, int64_t h, uint64_t row, uint64_t size) {
+    if (h <= 0 || stride < 0 || (uint64_t)stride < row || offset > size) return 0;
+    return (uint64_t)stride * (uint64_t)(h - 1) + row <= size - offset; // (32-bit numbers all: no overflow)
+}
+
+static void bad_buffer(struct ipd_pw *p, const char *what) {
+    if (p->bad_buffers++ == 0) fprintf(stderr, "capture: a %s past the end of its buffer, skipped\n", what);
+}
+
+// cursor image → premultiplied BGRA; room: the bytes from bm to the end of the metadata. 1: taken
+static int take_bitmap(struct ipd_pw *p, const struct spa_meta_bitmap *bm, size_t room) {
     int w = bm->size.width, h = bm->size.height;
-    if (w <= 0 || h <= 0 || w > 1024 || h > 1024) return;
+    if (w <= 0 || h <= 0 || w > 1024 || h > 1024) return 0;
+    int stride = bm->stride ? bm->stride : w * 4;
+    if (!ipd_pw_fits(bm->offset, stride, h, (uint64_t)w * 4, room)) {
+        bad_buffer(p, "cursor image");
+        return 0;
+    }
     size_t need = (size_t)w * h * 4;
     if (need > p->cbits_cap) {
         uint8_t *n = realloc(p->cbits, need);
-        if (!n) return;
+        if (!n) return 0;
         p->cbits = n;
         p->cbits_cap = need;
     }
@@ -159,10 +174,9 @@ static void take_bitmap(struct ipd_pw *p, const struct spa_meta_bitmap *bm) {
     case SPA_VIDEO_FORMAT_BGRA: ri = 2; gi = 1; bi = 0; ai = 3; break;
     case SPA_VIDEO_FORMAT_ARGB: ri = 1; gi = 2; bi = 3; ai = 0; break;
     case SPA_VIDEO_FORMAT_ABGR: ri = 3; gi = 2; bi = 1; ai = 0; break;
-    default: return;
+    default: return 0;
     }
     const uint8_t *src = SPA_PTROFF(bm, bm->offset, const uint8_t);
-    int stride = bm->stride ? bm->stride : w * 4;
     for (int y = 0; y < h; y++) {
         const uint8_t *s = src + (size_t)y * stride;
         uint8_t *d = p->cbits + (size_t)y * w * 4;
@@ -172,6 +186,7 @@ static void take_bitmap(struct ipd_pw *p, const struct spa_meta_bitmap *bm) {
     }
     p->cw = w;
     p->ch = h;
+    return 1;
 }
 
 static int read_cursor(struct ipd_pw *p, struct spa_buffer *buf) {
@@ -183,12 +198,12 @@ static int read_cursor(struct ipd_pw *p, struct spa_buffer *buf) {
         p->cur_visible = 0;
         return changed;
     }
-    if (mc->bitmap_offset >= sizeof *mc) {
+    const struct spa_meta *meta = spa_buffer_find_meta(buf, SPA_META_Cursor);
+    if (mc->bitmap_offset >= sizeof *mc && !ipd_pw_fits(mc->bitmap_offset, sizeof(struct spa_meta_bitmap), 1, sizeof(struct spa_meta_bitmap), meta->size)) {
+        bad_buffer(p, "cursor image");
+    } else if (mc->bitmap_offset >= sizeof *mc) {
         const struct spa_meta_bitmap *bm = SPA_PTROFF(mc, mc->bitmap_offset, const struct spa_meta_bitmap);
-        if (bm->format != 0 && bm->size.width > 0) {
-            take_bitmap(p, bm);
-            changed = 1;
-        }
+        if (bm->format != 0 && bm->size.width > 0) changed = take_bitmap(p, bm, meta->size - mc->bitmap_offset);
     }
     if (!p->cur_visible || mc->position.x != p->cx || mc->position.y != p->cy || mc->hotspot.x != p->hx || mc->hotspot.y != p->hy)
         changed = 1;
@@ -218,7 +233,10 @@ static int read_frame(struct ipd_pw *p, struct spa_buffer *buf) {
     int stride = d->chunk->stride ? d->chunk->stride : p->w * 4;
     const uint8_t *src = SPA_PTROFF(d->data, d->chunk->offset, const uint8_t);
     size_t row = (size_t)p->w * 4;
-    if ((size_t)stride * (p->h - 1) + row > d->maxsize - d->chunk->offset) return 0;
+    if (!ipd_pw_fits(d->chunk->offset, stride, p->h, row, d->maxsize)) {
+        bad_buffer(p, "frame");
+        return 0;
+    }
     if (stride == (int)row) memcpy(p->frame, src, row * p->h);
     else
         for (int y = 0; y < p->h; y++) memcpy(p->frame + y * row, src + (size_t)y * stride, row);

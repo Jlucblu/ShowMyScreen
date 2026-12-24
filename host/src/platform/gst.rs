@@ -119,7 +119,7 @@ impl Pipeline {
     pub fn by_name(&self, name: &str) -> Option<Element> {
         let n = CString::new(name).ok()?;
         let e = unsafe { gst_bin_get_by_name(self.el, n.as_ptr()) };
-        (!e.is_null()).then_some(Element(e))
+        (!e.is_null()).then(|| Element(e)) // (not then_some: its Element would be dropped, NULL too)
     }
 
     /// Goes to PLAYING and waits up to timeout for the change (live sources finish asynchronously).
@@ -237,7 +237,7 @@ impl Element {
     /// appsink: next sample or None after timeout.
     pub fn pull(&self, timeout: std::time::Duration) -> Option<Sample> {
         let s = unsafe { gst_app_sink_try_pull_sample(self.0, timeout.as_nanos() as u64) };
-        (!s.is_null()).then_some(Sample(s))
+        (!s.is_null()).then(|| Sample(s))
     }
     pub fn is_eos(&self) -> bool {
         unsafe { gst_app_sink_is_eos(self.0) != 0 }

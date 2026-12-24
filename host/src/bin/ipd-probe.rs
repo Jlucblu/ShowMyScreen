@@ -736,6 +736,10 @@ fn main() -> Result<()> {
                     0x87 => println!("AUDIO_STATE {}", if p.first() == Some(&1) { "iPad" } else { "computer" }),
                     0x88 => bail!("host busy: {}", String::from_utf8_lossy(&p)),
                     0x89 => println!("UDP_READY"),
+                    0x95 => {
+                        println!("ENDED on the computer");
+                        return Ok(());
+                    }
                     0x8D => println!("DISPLAY_MODE {}", if p.first() == Some(&1) { "mirroring" } else { "second display" }),
                     other => println!("message {other:#x} ({} B)", p.len()),
                 }

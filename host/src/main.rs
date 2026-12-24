@@ -1,6 +1,7 @@
 mod audio_codec;
 mod autorate;
 mod conn;
+mod devices;
 mod fit;
 mod hub;
 mod input;
@@ -18,11 +19,14 @@ mod secure;
 mod session;
 mod test_loss;
 mod udp;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the Mac's menu shows it; Linux and Windows later
+mod updates;
 mod usbmux;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use conn::Conn;
+use devices::DEVICES;
 use std::time::Duration;
 
 #[derive(Parser, Debug, Clone)]
@@ -172,6 +176,9 @@ fn run(args: Args) -> Result<()> {
     if !args.test_picture {
         platform::start_menu();
     }
+    if platform::is_app_bundle() && !args.test_picture {
+        updates::start(secure::config_dir().join("update-check"));
+    }
     let hub = hub::Hub::new();
     let run_session = |c: Box<dyn Conn>, link: hub::Link| {
         let secure = link == hub::Link::Net;
@@ -184,6 +191,17 @@ fn run(args: Args) -> Result<()> {
         let cable = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         eprintln!("test picture: listening on {}, cable {}", listener.local_addr()?, cable.local_addr()?);
         std::thread::scope(|sc| {
+            // the bench has no menu: 4 s after a session began (3 of them pass before the first picture, DISPLAY_COOLDOWN), "Disconnect" for whatever runs
+            if std::env::var_os("IPD_TEST_END").is_some() {
+                sc.spawn(|| loop {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if !DEVICES.shown().is_empty() {
+                        std::thread::sleep(Duration::from_secs(4));
+                        DEVICES.end(None);
+                        return;
+                    }
+                });
+            }
             let run_session = &run_session;
             for (l, link) in [(listener, hub::Link::Net), (cable, hub::Link::Usb)] {
                 sc.spawn(move || {
@@ -279,7 +297,6 @@ fn log_once(last: &mut String, msg: String) {
 /// Connects to the iPad whenever it is on the cable. A device that answered "charge only" is left
 /// alone until it is unplugged (usbmuxd gives a re-plugged device a new id).
 fn usb_watch(args: &Args, hub: &hub::Hub, run_session: &dyn Fn(Box<dyn Conn>, hub::Link) -> Result<()>) -> ! {
-    let mut declined: std::collections::HashSet<u64> = Default::default();
     let mut last = String::new();
     let mut backoff = retry::Backoff::default();
     let mut no_permission = false; // the last session found no Screen Recording permission
@@ -303,16 +320,15 @@ fn usb_watch(args: &Args, hub: &hub::Hub, run_session: &dyn Fn(Box<dyn Conn>, hu
                     .filter(|d| d.connection_type == "USB")
                     .filter(|d| args.udid.as_deref().map_or(true, |u| d.serial.eq_ignore_ascii_case(u)))
                     .collect();
-                declined.retain(|id| usb.iter().any(|d| d.id == *id));
-                if hub.cable_recheck.swap(false, std::sync::atomic::Ordering::SeqCst) && !declined.is_empty() {
+                DEVICES.plugged(&usb.iter().map(|d| d.id).collect::<Vec<_>>());
+                if hub.cable_recheck.swap(false, std::sync::atomic::Ordering::SeqCst) && DEVICES.wake(None) {
                     eprintln!("an iPad picked this computer over Wi-Fi: trying the cable again");
-                    declined.clear();
                 }
                 if usb.is_empty() {
                     backoff.reset(); // a new plug starts over
                 }
                 let now = std::time::Instant::now();
-                if let Some(d) = usb.iter().find(|d| !declined.contains(&d.id)).filter(|_| backoff.ready(now)) {
+                if let Some(d) = usb.iter().find(|d| !DEVICES.rests(d.id)).filter(|_| backoff.ready(now)) {
                     match usbmux::connect_id(d.id, args.port) {
                         Ok(c) => {
                             last.clear();
@@ -323,11 +339,15 @@ fn usb_watch(args: &Args, hub: &hub::Hub, run_session: &dyn Fn(Box<dyn Conn>, hu
                             match result {
                                 Err(e) if e.downcast_ref::<session::Declined>().is_some() => {
                                     eprintln!("the iPad chose charge only — leaving it alone until the cable is plugged in again");
-                                    declined.insert(d.id);
+                                    DEVICES.rest(d.id);
+                                }
+                                Err(e) if e.downcast_ref::<session::EndedHere>().is_some() => {
+                                    eprintln!("USB session ended: {e:#} — leaving it alone until the cable is plugged in again or it is picked there");
+                                    DEVICES.rest(d.id);
                                 }
                                 Err(e) if e.downcast_ref::<session::Left>().is_some() => {
                                     eprintln!("the iPad switched to another computer — leaving it alone until the cable is plugged in again");
-                                    declined.insert(d.id);
+                                    DEVICES.rest(d.id);
                                 }
                                 Err(e) if e.downcast_ref::<session::NotAllowed>().is_some() => {
                                     eprintln!("USB session refused: {e:#}");

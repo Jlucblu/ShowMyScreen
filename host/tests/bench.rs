@@ -314,6 +314,22 @@ fn a_cable_session_runs_in_the_clear() {
     assert!(v.all.contains("link: plain (USB)") && v.all.contains("capture started"), "{}", v.all);
 }
 
+/// "Disconnect" in the computer's menu: the client hears it before the connection goes, and may come again.
+#[test]
+fn a_session_ended_on_the_computer_tells_the_client() {
+    for (name, usb) in [("ended", false), ("ended-cable", true)] {
+        let b = Bench::start_env(name, &["--pair"], &[("IPD_TEST_END", "1")]);
+        let (port, how): (u16, &[&str]) = if usb { (b.cable, &["--usb", "--seconds", "30"]) } else { (b.port, &["--udp", "--seconds", "30"]) };
+        let t = Instant::now();
+        let v = b.verdict(b.probe(port, how));
+        assert!(v.all.contains("ENDED on the computer"), "{}", v.all);
+        assert!(t.elapsed() < Duration::from_secs(12), "not ended: {:?}", t.elapsed());
+        b.wait_for("session ended: disconnected from this computer's menu");
+        assert!(!b.log().contains("safety net: will bring"), "it would be called back\n{}", b.log());
+        b.verdict(b.probe(port, if usb { &["--usb", "--seconds", "3"] } else { &["--seconds", "3"] })).good(30);
+    }
+}
+
 /// iOS sometimes loses a connection right after the cable goes in: nothing comes, and the next one works.
 #[test]
 fn a_silent_cable_connection_is_given_up_within_a_second() {
