@@ -1,3 +1,5 @@
+#[cfg_attr(not(windows), allow(dead_code))] // Media Foundation's encoders; VideoToolbox and GStreamer give AVCC
+mod annexb;
 mod audio_codec;
 mod autorate;
 mod conn;
@@ -10,6 +12,8 @@ mod keys;
 mod knock;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the app's log: macOS and Linux
 mod logfiles;
+#[cfg_attr(not(windows), allow(dead_code))] // Media Foundation's encoders; VideoToolbox keeps its own
+mod ltr;
 mod platform;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // capture pacing: macOS for now
 mod pace;
@@ -19,7 +23,6 @@ mod secure;
 mod session;
 mod test_loss;
 mod udp;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the Mac's menu shows it; Linux and Windows later
 mod updates;
 mod usbmux;
 
@@ -76,8 +79,9 @@ struct Args {
     /// Do not announce this computer on the network: iPads do not list it and connect by its address
     #[arg(long)]
     no_bonjour: bool,
-    /// The log goes to ~/.local/state/showmyscreen/host.log (one file a day, a month kept), not to the terminal
-    #[cfg(target_os = "linux")]
+    /// The log goes to ~/.local/state/showmyscreen/host.log (Windows: %LOCALAPPDATA%\ipad-display\logs; one file a day, a month
+    /// kept), not to the terminal
+    #[cfg(any(target_os = "linux", windows))]
     #[arg(long)]
     log_to_file: bool,
     /// For tests (tests/bench.rs): a made-up picture instead of a display; answers only on 127.0.0.1:LISTEN
@@ -87,6 +91,15 @@ struct Args {
     /// List usbmuxd devices and exit
     #[arg(long)]
     list: bool,
+    /// Once, as administrator: download and install the Virtual Display Driver (VirtualDrivers, MIT), which gives
+    /// the iPad a display of its own; without it the iPad shows this computer's screen
+    #[cfg(windows)]
+    #[arg(long)]
+    install_display_driver: bool,
+    /// As administrator: remove that driver's display
+    #[cfg(windows)]
+    #[arg(long, conflicts_with = "install_display_driver")]
+    remove_display_driver: bool,
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -111,9 +124,22 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
-    if args.log_to_file {
+    #[cfg(any(target_os = "linux", windows))]
+    let log_to_file = args.log_to_file;
+    #[cfg(windows)]
+    let log_to_file = platform::without_terminal() || log_to_file; // asked in any case: it also lets go of a console window
+    #[cfg(any(target_os = "linux", windows))]
+    if log_to_file {
         platform::log_to_file()?;
+    }
+    #[cfg(windows)]
+    if args.install_display_driver {
+        return platform::install_display_driver();
+    } else if args.remove_display_driver {
+        return platform::remove_display_driver();
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    if log_to_file {
         eprintln!("--- ShowMyScreen Host {} started at {}", env!("CARGO_PKG_VERSION"), session::wall_clock());
     }
     if app {
@@ -176,7 +202,8 @@ fn run(args: Args) -> Result<()> {
     if !args.test_picture {
         platform::start_menu();
     }
-    if platform::is_app_bundle() && !args.test_picture {
+    // where there is a menu to tell it: on the Mac only the app has one
+    if (platform::is_app_bundle() || cfg!(any(target_os = "linux", windows))) && !args.test_picture {
         updates::start(secure::config_dir().join("update-check"));
     }
     let hub = hub::Hub::new();

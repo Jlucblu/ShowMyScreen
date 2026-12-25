@@ -46,6 +46,9 @@ fn main() {
             println!("cargo:rustc-link-lib=framework={fw}");
         }
     }
+    if os == "windows" {
+        windows_manifest();
+    }
     if os == "linux" {
         // GStreamer runtime libraries, linked by their versioned names (no -dev packages needed)
         // direct PipeWire capture (frames + cursor metadata): needs libpipewire-0.3-dev, libegl-dev, libgles-dev
@@ -87,5 +90,29 @@ fn main() {
         for lib in ["gstreamer-1.0", "gstapp-1.0", "gstvideo-1.0", "gobject-2.0", "glib-2.0"] {
             println!("cargo:rustc-link-lib=dylib:+verbatim=lib{lib}.so.0");
         }
+    }
+}
+
+/// Puts windows/ipd-host.manifest into the program (and into its tests, which open the same dialogs).
+fn windows_manifest() {
+    use std::path::Path;
+    use std::process::Command;
+    println!("cargo:rerun-if-changed=windows/ipd-host.manifest");
+    if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|e| e == "msvc") {
+        let path = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("windows/ipd-host.manifest");
+        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", path.display());
+        return;
+    }
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::copy("windows/ipd-host.manifest", Path::new(&out).join("ipd-host.manifest")).unwrap();
+    std::fs::write(Path::new(&out).join("manifest.rc"), "1 24 \"ipd-host.manifest\"\n").unwrap(); // resource 1 of type RT_MANIFEST
+    let made = ["x86_64-w64-mingw32-windres", "llvm-windres", "windres"]
+        .iter()
+        .any(|w| Command::new(w).args(["manifest.rc", "-O", "coff", "-o", "manifest.o"]).current_dir(&out).status().is_ok_and(|s| s.success()));
+    if made {
+        println!("cargo:rustc-link-arg={}", Path::new(&out).join("manifest.o").display());
+    } else {
+        println!("cargo:warning=no windres: the program will ask about pairing in the terminal, not in a window");
     }
 }

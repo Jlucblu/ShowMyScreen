@@ -1,14 +1,13 @@
 //! The host's menu in the desktop's top bar: a StatusNotifierItem with a com.canonical.dbusmenu menu, which
 //! Ubuntu, KDE, Xfce and others show without anything of ours installed (plain GNOME needs the AppIndicator
 //! extension; without a tray the host just runs without the menu). The same items as in the macOS menu.
-use super::{linux_app, Found, Status};
-use crate::protocol::AudioMode;
-use crate::session::{AUDIO_SWITCH, DISPLAY_SWITCH, INPUT_LOCK};
+use super::menu::*;
+use super::{linux_app, linux_pairing, Found};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zbus::blocking::Connection;
 use zbus::zvariant::{ObjectPath, Value};
@@ -16,217 +15,6 @@ use zbus::zvariant::{ObjectPath, Value};
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const ITEM_PATH: &str = "/StatusNotifierItem";
 const MENU_PATH: &str = "/MenuBar";
-
-// ---------- what the menu says ----------
-
-#[derive(Clone, Debug, PartialEq)]
-enum Act {
-    /// connect to the iPad of this name
-    Knock(String),
-    Sound(AudioMode),
-    SecondDisplay,
-    Mirror,
-    MirrorScreen(String),
-    BlockInput,
-    /// forget the paired iPad of this id, called so; asks first
-    Forget(String, String),
-    OpenLog,
-    Login,
-    Quit,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum Mark {
-    None,
-    /// one of a group
-    Radio(bool),
-    Check(bool),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct Item {
-    /// the same item in every layout (the id on D-Bus follows from it)
-    key: String,
-    /// empty: a separator
-    label: String,
-    enabled: bool,
-    mark: Mark,
-    act: Option<Act>,
-    children: Vec<Item>,
-}
-
-impl Item {
-    fn new(key: &str, label: impl Into<String>) -> Item {
-        Item { key: key.into(), label: label.into(), enabled: true, mark: Mark::None, act: None, children: Vec::new() }
-    }
-    fn act(mut self, a: Act) -> Item {
-        self.act = Some(a);
-        self
-    }
-    fn mark(mut self, m: Mark) -> Item {
-        self.mark = m;
-        self
-    }
-    fn enabled(mut self, on: bool) -> Item {
-        self.enabled = on;
-        self
-    }
-}
-
-/// An iPad on the network, from its announcement.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Ipad {
-    name: String,
-    /// an older app does not tell: None
-    known: Option<IpadState>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-struct IpadState {
-    here: bool,
-    /// the name of the computer it is connected to, this one or another
-    at: Option<String>,
-    paired: bool,
-}
-
-/// A screen that can be mirrored; shown: the one mirroring shows or would show.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Screen {
-    pub key: String,
-    pub name: String,
-    pub shown: bool,
-}
-
-/// Everything the menu depends on.
-#[derive(Clone, Debug, PartialEq)]
-struct View {
-    status: State,
-    ipads: Vec<Ipad>,
-    audio: AudioMode,
-    mirror: bool,
-    screens: Vec<Screen>,
-    /// InputLock::flags
-    lock: u8,
-    /// the paired ones: id and name
-    devices: Vec<(String, String)>,
-    /// the log goes to a file
-    log: bool,
-    /// started at login
-    login: bool,
-}
-
-/// Status, kept.
-#[derive(Clone, Debug, PartialEq)]
-enum State {
-    Waiting,
-    Connected(String, String),
-    Error(String),
-    Knocking(String),
-    Declined(String),
-    Unreachable(String),
-}
-
-fn status_text(s: &State, ru: bool) -> String {
-    let t = |en: String, r: String| if ru { r } else { en };
-    match s {
-        State::Waiting => t("Waiting for iPad".into(), "Ожидание iPad".into()),
-        State::Connected(d, l) => t(format!("Connected: {d} · {l}"), format!("Подключён: {d} · {l}")),
-        State::Error(e) => t(format!("Error: {e}"), format!("Ошибка: {e}")),
-        State::Knocking(d) => t(format!("Knocking on {d}…"), format!("Стучусь в {d}…")),
-        State::Declined(d) => t(format!("{d} stayed with another computer"), format!("{d} остался на другом компьютере")),
-        State::Unreachable(d) => t(format!("{d} did not answer"), format!("{d} не отвечает")),
-    }
-}
-
-fn ipad_item(p: &Ipad, ru: bool) -> Item {
-    let t = |en: &str, r: &str| if ru { r.to_string() } else { en.to_string() };
-    // short: GNOME makes the whole menu as wide as its longest line when the list opens
-    let mut label = p.name.clone();
-    if let Some(k) = &p.known {
-        label += " · ";
-        label += &k.at.clone().unwrap_or_else(|| t("free", "свободен"));
-        if !k.paired {
-            label += &t(" · new", " · новый");
-        }
-    }
-    let here = p.known.as_ref().is_some_and(|k| k.here);
-    Item::new(&format!("ipad {}", p.name), label).act(Act::Knock(p.name.clone())).enabled(!here).mark(if here { Mark::Check(true) } else { Mark::None })
-}
-
-fn build(v: &View, ru: bool) -> Vec<Item> {
-    let t = |en: &str, r: &str| if ru { r.to_string() } else { en.to_string() };
-    let line = |n: u32| Item::new(&format!("line {n}"), "");
-    let mut show_on = Item::new("show on", t("Show on iPad", "Показать на iPad"));
-    show_on.children = v.ipads.iter().map(|p| ipad_item(p, ru)).collect();
-    if show_on.children.is_empty() {
-        show_on.children.push(Item::new("no ipads", t("No iPads on the network", "Нет iPad в сети")).enabled(false));
-    }
-    // with one screen the item switches; with several it opens their list
-    let several = v.screens.len() > 1;
-    let mut mirror = Item::new("mirror", if several { t("Mirror Screen", "Дублировать экран") } else { t("Mirror This Screen", "Дублировать этот экран") })
-        .mark(Mark::Radio(v.mirror));
-    if several {
-        let one = |s: &Screen| Item::new(&format!("screen {}", s.key), s.name.clone()).act(Act::MirrorScreen(s.key.clone())).mark(Mark::Radio(v.mirror && s.shown));
-        mirror.children = v.screens.iter().map(one).collect();
-    } else {
-        mirror = mirror.act(Act::Mirror);
-    }
-    let mut block = t("Block Input from iPad", "Блокировать ввод с iPad");
-    if v.lock == 1 {
-        block += &t(" (locked on the iPad)", " (заблокирован на iPad)");
-    }
-    let mut items = vec![
-        Item::new("status", status_text(&v.status, ru)).enabled(false),
-        line(1),
-        show_on,
-        line(2),
-        Item::new("sound ipad", t("Sound on iPad", "Звук на iPad")).act(Act::Sound(AudioMode::Ipad)).mark(Mark::Radio(v.audio == AudioMode::Ipad)),
-        Item::new("sound here", t("Sound on This Computer", "Звук на компьютере"))
-            .act(Act::Sound(AudioMode::Computer))
-            .mark(Mark::Radio(v.audio == AudioMode::Computer)),
-        line(3),
-        Item::new("second", t("iPad as Second Display", "iPad как второй монитор")).act(Act::SecondDisplay).mark(Mark::Radio(!v.mirror)),
-        mirror,
-        line(4),
-        Item::new("block", block).act(Act::BlockInput).mark(Mark::Check(v.lock != 0)),
-        line(5),
-    ];
-    if !v.devices.is_empty() {
-        let mut trusted = Item::new("trusted", t("Trusted Devices", "Доверенные устройства"));
-        let one = |(id, name): &(String, String)| {
-            let twins = v.devices.iter().filter(|d| d.1 == *name).count() > 1; // two of one name: the id tells
-            let name = if twins { format!("{name} ({})", id.get(..4).unwrap_or(id)) } else { name.clone() };
-            Item::new(&format!("forget {id}"), t(&format!("Forget “{name}”…"), &format!("Забыть «{name}»…"))).act(Act::Forget(id.clone(), name))
-        };
-        trusted.children = v.devices.iter().map(one).collect();
-        items.push(trusted);
-    }
-    if v.log {
-        items.push(Item::new("log", t("Open Log", "Открыть журнал")).act(Act::OpenLog));
-    }
-    items.push(Item::new("login", t("Open at Login", "Открывать при входе")).act(Act::Login).mark(Mark::Check(v.login)));
-    items.push(line(6));
-    items.push(Item::new("quit", t("Quit ShowMyScreen", "Завершить ShowMyScreen")).act(Act::Quit));
-    items
-}
-
-/// iPads from their announcements, by name. `paired`: whether the device of this id is.
-fn ipads(found: &[Found], my_id: &str, paired: impl Fn(&str) -> bool) -> Vec<Ipad> {
-    let mut v: Vec<Ipad> = found
-        .iter()
-        .map(|f| {
-            let get = |k: &str| f.txt.get(k).filter(|s| !s.is_empty());
-            let known = get("id").map(|id| IpadState {
-                here: get("at").is_some_and(|at| at == my_id),
-                at: get("at").map(|_| get("atn").cloned().unwrap_or_else(|| "?".into())),
-                paired: paired(id),
-            });
-            Ipad { name: f.name.clone(), known }
-        })
-        .collect();
-    v.sort_by(|a, b| a.name.cmp(&b.name));
-    v
-}
 
 /// The desktop's language, from the first of these that is set.
 fn is_russian(vars: [Option<String>; 3]) -> bool {
@@ -239,23 +27,6 @@ pub fn russian() -> bool {
 }
 
 // ---------- state ----------
-
-static STATUS: Mutex<State> = Mutex::new(State::Waiting);
-
-pub fn set_status(s: Status) {
-    *lock(&STATUS) = match s {
-        Status::Waiting => State::Waiting,
-        Status::Connected(d, l) => State::Connected(d.into(), l.into()),
-        Status::Error(m) => State::Error(m.into()),
-        Status::Knocking(d) => State::Knocking(d.into()),
-        Status::Declined(d) => State::Declined(d.into()),
-        Status::Unreachable(d) => State::Unreachable(d.into()),
-    };
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 /// A changed layout. GNOME's tray asks for the properties of new items only, so those of the others are sent.
 #[derive(Debug, Default)]
@@ -380,21 +151,16 @@ struct Menu {
 impl Menu {
     fn view(&self) -> View {
         View {
-            status: lock(&STATUS).clone(),
-            ipads: ipads(&lock(&self.found), &crate::knock::my_id(), crate::knock::is_paired),
-            audio: AUDIO_SWITCH.get(),
-            mirror: DISPLAY_SWITCH.get(),
             screens: super::linux::menu_screens(&self.conn),
-            lock: INPUT_LOCK.flags(),
-            devices: crate::knock::devices(),
             log: linux_app::has_log(),
             login: linux_app::opens_at_login(),
+            ..view(&lock(&self.found))
         }
     }
     /// Brings the layout up to date and tells the desktop what changed.
     fn refresh(&self) {
         let v = self.view();
-        let on = matches!(v.status, State::Connected(..));
+        let on = !v.shown.is_empty();
         let (changed, revision) = {
             let mut l = lock(&self.layout);
             (l.update(build(&v, self.ru)), l.revision)
@@ -414,36 +180,16 @@ impl Menu {
     }
     fn clicked(&self, id: i32) {
         let Some(act) = lock(&self.layout).find(id).filter(|i| i.enabled).and_then(|i| i.act.clone()) else { return };
+        let desk = Desk { ru: self.ru, ask: linux_pairing::ask, tell: linux_pairing::tell_update, open: linux_app::open_page };
+        let Some(act) = perform(act, &lock(&self.found), &desk) else { return };
         match act {
-            Act::Knock(name) => {
-                if let Some(f) = lock(&self.found).iter().find(|f| f.name == name) {
-                    crate::knock::request(crate::knock::Knock { addr: f.addr.clone(), port: f.port, name });
-                }
-            }
-            Act::Sound(m) => AUDIO_SWITCH.set(m),
-            Act::SecondDisplay => DISPLAY_SWITCH.set(false),
-            Act::Mirror => DISPLAY_SWITCH.set(true),
-            Act::MirrorScreen(key) => DISPLAY_SWITCH.set_screen(&key),
-            Act::BlockInput => INPUT_LOCK.set_host(!INPUT_LOCK.locked()),
-            Act::Forget(id, name) => {
-                static ASKING: Mutex<Vec<String>> = Mutex::new(Vec::new()); // one question about a device at a time
-                if lock(&ASKING).contains(&id) {
-                    return;
-                }
-                lock(&ASKING).push(id.clone());
-                std::thread::spawn(move || {
-                    if super::linux_pairing::ask_forget(&name) {
-                        crate::knock::forget_device(&id);
-                    }
-                    lock(&ASKING).retain(|a| *a != id);
-                });
-            }
             Act::OpenLog => linux_app::open_log(),
             Act::Login => linux_app::toggle_login(),
             Act::Quit => {
                 eprintln!("quit from the menu");
                 super::mdns::quit();
             }
+            _ => {}
         }
     }
 }
@@ -656,7 +402,7 @@ fn run() -> Result<()> {
 
 /// Puts the menu into the top bar; without one (no desktop, no tray) the host runs on as before.
 pub fn start() {
-    super::linux_pairing::start();
+    linux_pairing::start();
     if let Err(e) = run() {
         eprintln!("menu: {e:#}");
     }
@@ -664,100 +410,9 @@ pub fn start() {
 
 #[cfg(test)]
 mod tests {
+    use super::super::menu::tests::view;
     use super::*;
-
-    fn view() -> View {
-        View { status: State::Waiting, ipads: vec![], audio: AudioMode::Ipad, mirror: false, screens: vec![], lock: 0, devices: vec![], log: false, login: false }
-    }
-    fn screen(key: &str, shown: bool) -> Screen {
-        Screen { key: key.into(), name: format!("{key} name"), shown }
-    }
-    fn item<'a>(items: &'a [Item], key: &str) -> &'a Item {
-        items.iter().find(|i| i.key == key).unwrap()
-    }
-
-    #[test]
-    fn the_first_line_tells_the_state_in_both_languages() {
-        let s = State::Connected("iPad".into(), "USB".into());
-        let items = build(&View { status: s, ..view() }, true);
-        assert_eq!((items[0].label.as_str(), items[0].enabled), ("Подключён: iPad · USB", false));
-        assert_eq!(build(&view(), false)[0].label, "Waiting for iPad");
-    }
-
-    #[test]
-    fn one_screen_is_a_switch_and_several_a_list() {
-        let one = build(&View { screens: vec![screen("a", true)], mirror: true, ..view() }, false);
-        assert_eq!((item(&one, "mirror").act.clone(), item(&one, "mirror").children.len()), (Some(Act::Mirror), 0));
-        assert_eq!((&item(&one, "mirror").mark, &item(&one, "second").mark), (&Mark::Radio(true), &Mark::Radio(false)));
-
-        let two = build(&View { screens: vec![screen("a", false), screen("b", true)], mirror: true, ..view() }, false);
-        let m = item(&two, "mirror");
-        assert_eq!((m.act.clone(), m.label.as_str()), (None, "Mirror Screen"));
-        assert_eq!(m.children[1].act, Some(Act::MirrorScreen("b".into())));
-        assert_eq!((&m.children[0].mark, &m.children[1].mark), (&Mark::Radio(false), &Mark::Radio(true)));
-        // as a second display none of them is marked
-        let off = build(&View { screens: vec![screen("a", false), screen("b", true)], ..view() }, false);
-        assert_eq!(item(&off, "mirror").children[1].mark, Mark::Radio(false));
-    }
-
-    #[test]
-    fn a_lock_set_on_the_ipad_shows_as_such() {
-        let label = |lock| item(&build(&View { lock, ..view() }, false), "block").clone();
-        assert_eq!((label(0).mark, label(2).mark, label(1).mark), (Mark::Check(false), Mark::Check(true), Mark::Check(true)));
-        assert!(label(1).label.contains("on the iPad") && !label(3).label.contains("on the iPad"));
-    }
-
-    #[test]
-    fn paired_ipads_can_be_forgotten() {
-        assert!(!build(&view(), false).iter().any(|i| i.key == "trusted")); // none: nothing to forget
-        let d = |id: &str, name: &str| (id.repeat(8), name.to_string());
-        let items = build(&View { devices: vec![d("0a", "iPad"), d("0b", "mini"), d("0c", "iPad")], ..view() }, true);
-        let f = item(&items, "trusted");
-        assert_eq!((f.label.as_str(), f.act.clone()), ("Доверенные устройства", None));
-        let labels: Vec<_> = f.children.iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(labels, ["Забыть «iPad (0a0a)»…", "Забыть «mini»…", "Забыть «iPad (0c0c)»…"]);
-        assert_eq!(f.children[1].act, Some(Act::Forget("0b".repeat(8), "mini".into())));
-    }
-
-    #[test]
-    fn the_log_opens_only_when_it_is_a_file() {
-        let off = build(&view(), false);
-        assert!(!off.iter().any(|i| i.key == "log"));
-        assert_eq!(item(&off, "login").mark, Mark::Check(false));
-        let on = build(&View { log: true, login: true, ..view() }, true);
-        assert_eq!((item(&on, "log").act.clone(), item(&on, "log").label.as_str()), (Some(Act::OpenLog), "Открыть журнал"));
-        assert_eq!((item(&on, "login").act.clone(), &item(&on, "login").mark), (Some(Act::Login), &Mark::Check(true)));
-    }
-
-    #[test]
-    fn ipads_tell_where_they_are() {
-        let f = |name: &str, txt: &[(&str, &str)]| Found {
-            name: name.into(),
-            addr: String::new(),
-            port: 1,
-            txt: txt.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
-        };
-        let all = [
-            f("d old app", &[]),
-            f("c elsewhere", &[("id", "3"), ("at", "zz"), ("atn", "Mac")]),
-            f("b free", &[("id", "2"), ("at", "")]),
-            f("a here", &[("id", "1"), ("at", "me"), ("atn", "legion")]),
-        ];
-        let v = View { ipads: ipads(&all, "me", |id| id != "2"), ..view() };
-        let items = build(&v, false);
-        let list = &item(&items, "show on").children;
-        let labels: Vec<_> = list.iter().map(|i| (i.label.as_str(), i.enabled)).collect();
-        assert_eq!(
-            labels,
-            [
-                ("a here · legion", false),
-                ("b free · free · new", true),
-                ("c elsewhere · Mac", true),
-                ("d old app", true)
-            ]
-        );
-        assert!(!item(&build(&view(), false), "show on").children[0].enabled); // "No iPads on the network"
-    }
+    use crate::hub::Link;
 
     #[test]
     fn an_item_keeps_its_id_while_the_list_changes() {
@@ -783,10 +438,15 @@ mod tests {
         assert_eq!(c.props, [(l.id("second"), state(0)), (l.id("mirror"), state(1))]);
         assert!(!c.shape && c.gone.is_empty()); // an open menu stays as it is
 
-        let here = |here| Ipad { name: "a".into(), known: Some(IpadState { here, at: None, paired: true }) };
-        l.update(build(&View { ipads: vec![here(true)], ..view() }, false));
-        let c = l.update(build(&View { ipads: vec![here(false)], ..view() }, false)).unwrap();
-        assert_eq!((c.gone.len(), c.gone[0].0, c.gone[0].1.len()), (1, l.id("ipad a"), 2)); // the check mark goes
+        // a session starts: the list and the first line say so
+        let shown = super::super::menu::tests::shown("1", "iPad", Link::Net);
+        let c = l.update(build(&View { shown: vec![shown], ..view() }, false)).unwrap();
+        assert!(c.shape && c.props.iter().any(|(id, p)| *id == l.id("status") && p.contains_key("label")));
+
+        let check = |i: Item| vec![i.mark(Mark::Check(true))];
+        l.update(check(Item::new("a", "a")));
+        let c = l.update(vec![Item::new("a", "a")]).unwrap();
+        assert_eq!((c.gone.len(), c.gone[0].0, c.gone[0].1.len()), (1, l.id("a"), 2)); // the check mark goes
     }
 
     #[test]

@@ -103,7 +103,8 @@ pub fn config_dir() -> PathBuf {
     if cfg!(target_os = "macos") {
         home.join("Library/Application Support/ipad-display")
     } else if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or(home).join("ipad-display")
+        // not APPDATA: that one roams between a user's computers, and the key says which computer this is
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or(home).join("ipad-display")
     } else {
         std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config")).join("ipad-display")
     }

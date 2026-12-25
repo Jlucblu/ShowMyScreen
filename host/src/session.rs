@@ -924,7 +924,7 @@ pub fn run(
     let (shape, mut params) = options.for_client(&hello);
     let full = (params.width, params.height);
     let mode = if hello.balanced { 1 } else if hello.low_latency { 2 } else { 0 };
-    let mirrored = DISPLAY_SWITCH.get().then(crate::platform::mirror_shape).flatten();
+    let mirrored = (DISPLAY_SWITCH.get() || !crate::platform::has_second_display()).then(crate::platform::mirror_shape).flatten();
     (params.width, params.height) = mirrored_size(mode_size(full, mode), mirrored);
 
     // without the permission the capture fails only after the virtual display was made (the computer's
@@ -1061,23 +1061,8 @@ pub fn run(
 
 /// Local time as HH:MM:SS for the log, so moments the user remembers can be found.
 pub(crate) fn wall_clock() -> String {
-    #[repr(C)]
-    struct Tm {
-        sec: i32, min: i32, hour: i32, mday: i32, mon: i32, year: i32, wday: i32, yday: i32, isdst: i32,
-        gmtoff: i64, zone: *const std::ffi::c_char,
-    }
-    extern "C" {
-        fn time(t: *mut i64) -> i64;
-        fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
-    }
-    unsafe {
-        let now = time(std::ptr::null_mut());
-        let mut tm: Tm = std::mem::zeroed();
-        if localtime_r(&now, &mut tm).is_null() {
-            return String::new();
-        }
-        format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec)
-    }
+    let (h, m, s) = crate::logfiles::local_clock();
+    format!("{h:02}:{m:02}:{s:02}")
 }
 
 /// Whether a frame goes to the client. After a lost frame (`waiting_key`) only a keyframe repairs the

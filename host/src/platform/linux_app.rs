@@ -89,12 +89,22 @@ pub fn has_log() -> bool {
 
 /// Shows today's log in the desktop's text viewer.
 pub fn open_log() {
-    let Some(path) = LOG_DIR.get().map(|d| d.join(day_file(local_today()))) else { return };
-    match std::process::Command::new("xdg-open").arg(&path).stdin(std::process::Stdio::null()).spawn() {
+    if let Some(path) = LOG_DIR.get().map(|d| d.join(day_file(local_today()))) {
+        open(path.as_os_str());
+    }
+}
+
+/// Opens a page in the browser.
+pub fn open_page(url: &str) {
+    open(url.as_ref());
+}
+
+fn open(what: &std::ffi::OsStr) {
+    match std::process::Command::new("xdg-open").arg(what).stdin(std::process::Stdio::null()).spawn() {
         Ok(mut c) => {
             std::thread::spawn(move || c.wait()); // no zombie is left
         }
-        Err(e) => eprintln!("open log: xdg-open: {e}"),
+        Err(e) => eprintln!("xdg-open: {e}"),
     }
 }
 

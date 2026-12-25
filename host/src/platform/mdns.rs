@@ -42,7 +42,9 @@ pub fn quit() {
 fn exit_handler(daemon: &'static mdns_sd::ServiceDaemon) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        for sig in [1, 2, 15] {
+        // Windows has no SIGHUP; a closed console comes to its own handler there (windows.rs)
+        let signals: &[i32] = if cfg!(windows) { &[2, 15] } else { &[1, 2, 15] };
+        for &sig in signals {
             unsafe { signal(sig, on_signal) };
         }
         std::thread::spawn(move || loop {

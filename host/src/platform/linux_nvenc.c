@@ -145,8 +145,10 @@ void *ipd_nv_new(void *with, int w, int h, int fps, int kbps) {
     s->init.frameRateDen = 1;
     s->init.enablePTD = 1;
     s->init.encodeConfig = &s->cfg;
-    if (nv.nvEncInitializeEncoder(s->enc, &s->init)) {
-        fprintf(stderr, "NVENC: %s\n", nv.nvEncGetLastErrorString(s->enc));
+    st = nv.nvEncInitializeEncoder(s->enc, &s->init);
+    if (st) {
+        // (the driver's own words are often empty)
+        fprintf(stderr, "NVENC: %dx%d does not start, error %d %s\n", w, h, (int)st, nv.nvEncGetLastErrorString(s->enc));
         goto fail;
     }
     NV_ENC_CREATE_INPUT_BUFFER in = {NV_ENC_CREATE_INPUT_BUFFER_VER};

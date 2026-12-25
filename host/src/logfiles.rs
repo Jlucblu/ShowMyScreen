@@ -46,11 +46,46 @@ pub fn to_prune(names: &[String], today: Day, keep: i64) -> Vec<String> {
     names.iter().filter(|n| day_of(n).is_some_and(|d| days(today) - days(d) >= keep)).cloned().collect()
 }
 
+#[cfg(unix)]
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
 /// Today on this computer's clock.
 #[cfg(unix)]
 pub fn local_today() -> Day {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    local_day(now)
+    local_day(unix_now())
+}
+
+/// Hours, minutes and seconds on this computer's clock.
+#[cfg(unix)]
+pub fn local_clock() -> (u32, u32, u32) {
+    let tm = local(unix_now());
+    (tm.hour as u32, tm.min as u32, tm.sec as u32)
+}
+
+#[cfg(windows)]
+pub fn local_today() -> Day {
+    let t = system_time();
+    Day { y: t[0] as i32, m: t[1] as u32, d: t[3] as u32 }
+}
+
+#[cfg(windows)]
+pub fn local_clock() -> (u32, u32, u32) {
+    let t = system_time();
+    (t[4] as u32, t[5] as u32, t[6] as u32)
+}
+
+/// SYSTEMTIME: year, month, weekday, day, hour, minute, second, millisecond.
+#[cfg(windows)]
+fn system_time() -> [u16; 8] {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(out: *mut [u16; 8]);
+    }
+    let mut t = [0u16; 8];
+    unsafe { GetLocalTime(&mut t) };
+    t
 }
 
 /// The local day of a moment (seconds since 1970).
@@ -91,6 +126,15 @@ mod tests {
     use super::*;
 
     const DEC20: Day = Day { y: 2026, m: 12, d: 20 };
+
+    #[test]
+    fn the_clock_is_plausible() {
+        let (h, m, s) = local_clock();
+        assert!(h < 24 && m < 60 && s <= 60, "{h}:{m}:{s}"); // 60: a leap second
+        // the local day is the UTC day or one beside it
+        let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / 86_400;
+        assert!((days(local_today()) - utc).abs() <= 1);
+    }
 
     #[test]
     fn one_file_a_day() {

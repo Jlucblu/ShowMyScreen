@@ -4,7 +4,7 @@ Use an old iPad as a low-latency USB second monitor.
 
 **Stack:** Rust host with per-OS adapters (macOS: `CGVirtualDisplay` + ScreenCaptureKit + VideoToolbox H.264 + CGEvent + Core Audio tap),
 transport over usbmuxd, Objective-C client for iOS 9.3 and 10 (`AVSampleBufferDisplayLayer`, RemoteIO).
-Host status: macOS ✅ · Linux (GNOME on Wayland) ✅ · Windows — planned.
+Host status: macOS ✅ · Linux (GNOME on Wayland) ✅ · Windows — in the making (branch `mac/windows-host`).
 
 ## Supported iPads
 
@@ -89,7 +89,7 @@ After that the pair reconnects without asking. Network traffic is encrypted (X25
 **Gestures:** tap — click (double tap — double click) · drag — drag · long press — hold the left button · two-finger tap — right click ·
 two-finger pan — scroll · three-finger tap — switch sound between iPad and computer · three-finger hold — the floating panel (or the list of computers when not connected) · three-finger swipe — like the trackpad: ←/→ desktops, ↑ Mission Control, ↓ App Exposé · pinch — zoom the iPad's own picture (the computer's screen does not change).
 
-**The menu on the Mac:** *Show On…* — the devices found on the network or resting on the cable; the ones shown on are checked, and a click on one (or
+**The host's menu** (macOS: the menu bar; Linux: the top bar; Windows: the icon beside the clock): *Show On…* — the devices found on the network or resting on the cable; the ones shown on are checked, and a click on one (or
 *Disconnect All…*) disconnects it after a question: it then stays away until it is picked here or picks this computer itself · *Sound…* — this
 computer or the device, never both · *Display Mode…* — second display, or a computer's screen mirrored · Block Input from Devices · Trusted Devices.
 
@@ -133,6 +133,7 @@ The iPad's monitor appears to the right of the others at 200%; arrange it in Set
 If GNOME's text scaling is above 100%, the default size grows by it so apps get the same room as from a Mac.
 Three-finger swipes: ←/→ workspaces, ↑ overview, ↓ app grid.
 The host has a menu in the top bar; plain GNOME (not Ubuntu) needs the AppIndicator extension for it.
+**Check for Updates…** in it works as on the Mac (through `curl` or `wget`): the answer is a notification, with a button that turns the daily question off or on.
 
 ## Tests
 

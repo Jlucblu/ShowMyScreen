@@ -342,7 +342,7 @@ fn geometry(st: &State, connector: &str) -> Option<((u32, u32), (f64, f64))> {
 static OURS: Mutex<String> = Mutex::new(String::new());
 
 /// The computer's screens for the menu.
-pub fn menu_screens(conn: &Connection) -> Vec<super::linux_menu::Screen> {
+pub fn menu_screens(conn: &Connection) -> Vec<super::menu::Screen> {
     let Ok(st) = display_state(conn) else { return Vec::new() };
     let ours = OURS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let shown = mirror_target(&st, Some(&ours), &crate::session::DISPLAY_SWITCH.screen());
@@ -356,7 +356,7 @@ pub fn menu_screens(conn: &Connection) -> Vec<super::linux_menu::Screen> {
         .map(|(key, name, c)| {
             let twins = screens.iter().filter(|s| s.1 == *name).count() > 1; // two of one model: the port tells
             let name = if twins { format!("{name} ({c})") } else { name.clone() };
-            super::linux_menu::Screen { key: key.clone(), name, shown: shown.as_deref() == Some(c) }
+            super::menu::Screen { key: key.clone(), name, shown: shown.as_deref() == Some(c) }
         })
         .collect()
 }

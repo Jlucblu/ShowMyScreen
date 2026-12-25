@@ -236,7 +236,6 @@ mod tests {
     /// Goes to the network: a project with releases answers with one, ours with one or with none yet.
     #[test]
     #[ignore]
-    #[cfg(target_os = "macos")]
     fn github_answers() {
         let (status, body) = crate::platform::fetch("https://api.github.com/repos/BurntSushi/ripgrep/releases/latest").unwrap();
         let tag = tag(&body).map(str::to_string);

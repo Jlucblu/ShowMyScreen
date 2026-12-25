@@ -18,10 +18,10 @@ On the Mac, in this order (decided 2026-12-22); the Windows and Linux hosts are 
    With one: decode-bench first (is 60 fps steady, does the iPad 3 take more than 1152×864), then the cable,
    Wi-Fi, sound, gestures, the keyboard, sleep and reconnecting.
 5. **Updates through the GitHub releases** (asked for 2026-12-24; best in the first release: a version without the check never
-   hears of the next one). Written for the Mac: `host/src/updates.rs` (the answer, the comparison, the schedule, the choice kept: common code) and
-   `platform::fetch` (the request: each system's own, the host has no TLS library). To try the menu: `IPD_TEST_LATEST=v9.9.9` stands for
+   hears of the next one). Written: `host/src/updates.rs` (the answer, the comparison, the schedule, the choice kept: common code) and
+   `platform::fetch` (the request: macOS' own library; on Linux and Windows the system's `curl` or `wget`, http.rs; the host has no TLS library). To try the menu: `IPD_TEST_LATEST=v9.9.9` stands for
    GitHub's answer. Left:
-   - Linux and Windows: `fetch`, the menu item with its answer, and the start in main.rs, which is for the Mac's app only now;
+   - Linux and Windows: to try there (`cargo test the_systems_program -- --ignored --nocapture`, then the menu); wget has not been run at all;
    - the iPad app: the host tells it when it is older than the host's; it is installed from the computer;
    - the releases themselves: there are none yet, and the workflow on a `v*` tag only runs the tests: it has to build and attach the
      files, or they are added by hand. The tag has to be `vX.Y.Z`, not marked as a pre-release;
@@ -29,11 +29,39 @@ On the Mac, in this order (decided 2026-12-22); the Windows and Linux hosts are 
 
 On the other machines:
 
-- **Windows host** (required). A ready signed virtual display driver instead of our own; DXGI Desktop
-  Duplication → Media Foundation H.264 with long-term references; SendInput; WASAPI loopback. The common
-  code is ready for it: shortcuts (keys.rs: a platform only posts one key event), held buttons released
-  at a session's end, float audio → 16-bit, Bonjour through mdns-sd, Windows socket error codes. Not
-  built on Windows yet.
+- **Windows host** (required; branch `mac/windows-host`). Written and compiled on the Mac (`host/windows/build.sh`), tried on a Windows
+  machine after each step:
+  1. *The common code on Windows*: compiles; its tests and the bench (`cargo test` in host/) are still to be run there.
+  2. *Mirroring, no driver needed*: DXGI Desktop Duplication → D3D11 video processor (scaling, NV12) → the
+     Media Foundation H.264 encoder of the graphics card. The cursor is drawn into the picture by us (Desktop
+     Duplication leaves it out). Written, not run on Windows yet: first `cargo test the_screen_goes_through_the_encoder
+     -- --ignored --nocapture`, then with the iPad (a still screen, video, the lock screen, a resolution change, a
+     full-screen game). Left: Microsoft's encoder on the CPU where the card has none, a turned (portrait) screen, the
+     choice of the screen.
+  3. *Input*: SendInput for touches, the wheel, shortcuts (keys.rs) and text. Written, not run on Windows yet: first
+     `cargo test the_cursor_goes_where_it_is_told -- --ignored --nocapture`, then with the iPad (a tap, a double tap, a drag, the
+     right button, the trackpad over two screens, scrolling in a browser and in an old program, text in two languages,
+     Ctrl+C, the three-finger swipes). Programs run as administrator take no input from a host that is not.
+  4. *The second display*: the ready signed Virtual Display Driver (VirtualDrivers, MIT, 26.12.3), installed once with
+     administrator rights (`ipd-host --install-display-driver`; `--remove-display-driver` takes it away). Its monitor is always there;
+     the host puts it on the desktop for a session only, without rights. Written, not run on Windows yet: after installing,
+     with no host running, `cargo test the_second_display_comes_and_goes -- --ignored --nocapture`, then with the iPad (the size and
+     the scale of 200 %, a place and a scale chosen in Settings kept, switching to mirroring and back, Ctrl+C and a closed
+     console, sleep, two graphics cards). Our own setup of the driver's sizes is read only as it starts.
+  5. *Sound*: taken from the programs (process loopback, Windows 10 2004 and later), not from the output device, whose
+     loopback some drivers silence together with the speakers. Written, not run on Windows yet: first `cargo test
+     the_sound_is_taken_while_the_speakers_are_silent -- --ignored --nocapture`, then with the iPad (music and video in step, the
+     switch on the iPad, the volume keys on the computer bring the sound back there, headphones plugged in meanwhile, a host closed
+     or killed while muted). Only the default output is muted: a program sent to another one is heard on both.
+  6. *The app*: the log in files (`--log-to-file`), Open at Login (for the menu) and sleep are written, not run on Windows yet: the
+     iPad goes dark with the computer's screens, a touch wakes them, a laptop's closed lid keeps the iPad's display. The icon beside
+     the clock with the menu shared with the Linux host, the pairing question as a dialog, no console window without a terminal, the display driver
+     installed from the menu: written as well. To check: the icon on a light and a dark taskbar and at 150 %, the list of iPads
+     filling in, the question closing when the iPad gives up, Forget, Open at Login after a restart, the taskbar restarted, shutting
+     down with an iPad connected. Mirroring shows the main screen only: no list of screens in the menu yet.
+  7. *Long-term references*: written (`host/src/ltr.rs`), used where the encoder takes them and says with each frame what it did;
+     otherwise keyframes as before. To measure on each card: `cargo test a_decoder_that_missed_frames -- --ignored --nocapture`,
+     then the delay on the iPad (more reference frames must not make its decoder wait). Then the installer.
 - **Linux after the 2026-12-20 common-code changes**: the live session is done but for a drop mid-drag and a
   dead cable handing over to Wi-Fi. Left from the review of the Linux adapter of 2026-12-18, checked again against the code
   on 2026-12-24 (by reading; the line numbers are those of `f8d2287`), the most useful first:
@@ -140,8 +168,10 @@ On the other machines:
   session with two iPads. Then the rest: a virtual display, sound and input for each iPad.
   Ready for it: the Mac's menu and devices.rs (a list of sessions, each ended by its id). To come with it: the sound switch is one for all
   so far, and the menu ticks every device; it needs one per device, with the computer silent while any of them plays.
-- **The Mac's new menu on Linux and Windows:** "Show On…" with Disconnect (DEVICES.shown, end, resting, wake in devices.rs), "Sound…",
-  "Display Mode…", "Devices connected: N", "device" instead of "iPad". Best in the shared menu.rs of the Windows branch.
+- **The new menu on Linux and Windows** (menu.rs, written in the Windows branch, not run there yet). To check on each: `cargo test`; Disconnect over the
+  cable and over Wi-Fi with its question, back from the menu over both, "Disconnect All…", the sound to the computer and back, the
+  mode (Linux with two screens too), the updates item with `IPD_TEST_LATEST=v9.9.9` and without, the daily choice kept after a restart. On GNOME: how wide
+  the menu becomes, and whether three buttons fit into the notification.
 
 ## To discuss
 

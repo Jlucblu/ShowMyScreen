@@ -131,7 +131,7 @@ impl Bench {
             .stdin(Stdio::null()) // nobody to ask about a pairing
             .env("HOME", &dir)
             .env("XDG_CONFIG_HOME", dir.join("config"))
-            .env("APPDATA", &dir)
+            .env("LOCALAPPDATA", &dir)
             .envs(env.iter().copied())
             .stderr(Stdio::piped())
             .spawn()

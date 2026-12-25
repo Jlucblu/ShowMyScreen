@@ -145,7 +145,7 @@ pub type ScreenRect = (f64, f64, f64, f64);
 /// Trackpad: the cursor at `p` moved by `d` (points), over all the computer's screens as the Mac's own
 /// trackpad moves it: across to a screen it touches, along an edge with nothing beyond, never off every
 /// screen. A cursor on no screen starts from the centre of the first one (the screen the iPad shows).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Linux works out trackpad positions in input::Held
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Mutter moves its cursor by itself
 pub fn move_across(screens: &[ScreenRect], p: (f64, f64), d: (f64, f64)) -> (f64, f64) {
     // how far inside its far edges a stopped cursor stays (the edge itself is the next screen's)
     const EDGE: f64 = 0.5;
@@ -265,6 +265,7 @@ pub fn pick_screen(screens: &[MirrorScreen], chosen: &str) -> u32 {
 /// What the menu-bar item shows (app mode only).
 pub enum Status<'a> {
     Waiting,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // menu.rs counts the devices itself
     Connected(&'a str, &'a str),
     Error(&'a str),
     /// knocking on this iPad (from the menu)
@@ -310,9 +311,11 @@ pub use macos::{advertise, ask_pairing, create_display, hide_pairing_code, is_ap
 pub use macos::{lid_closed, screens_asleep, wake_screens, watch_power};
 #[cfg(target_os = "linux")]
 pub use linux::{lid_closed, screens_asleep, wake_screens, watch_power};
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+pub use windows_app::{lid_closed, log_to_file, screens_asleep, wake_screens, watch_power};
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub use power_default::*;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod power_default {
     /// starts tracking sleep and wake (call once at startup)
     pub fn watch_power() {}
@@ -344,14 +347,15 @@ pub fn capture_allowed() -> bool {
     true
 }
 
-/// GET over HTTPS through the system's own library: the status and the text (updates.rs). macOS only so far.
+/// GET over HTTPS by the system's own means: the status and the text (updates.rs).
 #[cfg(target_os = "macos")]
 pub use macos::fetch;
 #[cfg(not(target_os = "macos"))]
-#[allow(dead_code)]
-pub fn fetch(_url: &str) -> anyhow::Result<(u16, String)> {
-    anyhow::bail!("not written for this system yet")
+pub fn fetch(url: &str) -> anyhow::Result<(u16, String)> {
+    http::fetch(url, "ShowMyScreen")
 }
+#[cfg(any(not(target_os = "macos"), test))]
+mod http;
 
 /// The size of the screen mirroring would show now, before there is a stream (see Stream::mirror_shape).
 pub fn mirror_shape() -> Option<(f64, f64)> {
@@ -362,8 +366,18 @@ pub fn mirror_shape() -> Option<(f64, f64)> {
     return macos::mirror_shape();
     #[cfg(target_os = "linux")]
     return linux::mirror_shape();
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    return windows::mirror_shape();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     None
+}
+
+/// Whether this computer can give the iPad a display of its own; if not, it shows the computer's screen.
+pub fn has_second_display() -> bool {
+    #[cfg(windows)]
+    return windows::has_second_display();
+    #[cfg(not(windows))]
+    true
 }
 
 /// The display cannot be created right now but can be later (Linux: GNOME inhibits screencast sessions
@@ -378,7 +392,7 @@ mod mdns;
 #[cfg(target_os = "linux")]
 pub use linux::before_exit;
 /// Last things before the process exits on a signal (Linux: unmute the computer).
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn before_exit() {}
 
 /// A service found over Bonjour.
@@ -400,7 +414,7 @@ pub fn find_ipads_within(wait: std::time::Duration) -> Vec<Found> {
     const TYPE: &str = "_ipad-display._tcp";
     #[cfg(target_os = "macos")]
     return macos::find_services(TYPE, wait);
-    // Linux, Windows: mdns-sd (on Windows not built yet)
+    // Linux, Windows: mdns-sd
     #[cfg(not(target_os = "macos"))]
     return mdns::browse(TYPE, wait).unwrap_or_else(|e| {
         eprintln!("Bonjour browse failed: {e:#}");
@@ -431,14 +445,47 @@ pub use linux_pairing::{ask_pairing, hide_pairing_code, show_pairing_code, CODE_
 #[cfg(target_os = "linux")]
 mod linux_menu;
 #[cfg(target_os = "linux")]
-pub use linux_menu::{set_status, start as start_menu};
+pub use {linux_menu::start as start_menu, menu::set_status};
 /// The menu of a host that is not an app bundle (Linux: in the desktop's top bar).
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub use windows::{before_exit, install_display_driver, remove_display_driver, start_menu};
+#[cfg(windows)]
+pub use {menu::set_status, windows_app::without_terminal, windows_dialog::{ask_pairing, hide_pairing_code, show_pairing_code, CODE_ON_SCREEN}};
+#[cfg(any(target_os = "linux", windows, test))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+mod menu;
+#[cfg(any(target_os = "linux", windows, test))]
+mod questions;
+#[cfg(windows)]
+mod windows_dialog;
+#[cfg(any(windows, test))]
+mod windows_tray;
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn start_menu() {}
 
+#[cfg(any(windows, test))]
+mod windows_cursor;
+#[cfg(any(windows, test))]
+mod windows_app;
+#[cfg(any(windows, test))]
+mod windows_audio;
+#[cfg(any(windows, test))]
+mod windows_display;
+#[cfg(any(windows, test))]
+mod windows_input;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+mod windows_capture;
+#[cfg(windows)]
+mod windows_encoder;
+#[cfg(windows)]
+pub use windows::{advertise, create_display, is_app_bundle, now_us, run_app, run_main_loop, start_app_mode, start_audio};
+
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg_attr(windows, allow(dead_code))]
 mod unsupported;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub use unsupported::{advertise, ask_pairing, create_display, hide_pairing_code, is_app_bundle, now_us, run_app, run_main_loop, set_status, show_pairing_code, start_app_mode, start_audio, CODE_ON_SCREEN};
 
 #[cfg(test)]

@@ -3,6 +3,11 @@
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
 ### 2026-12-25
+- **The Mac's new menu on Linux and Windows,** from one description (`platform/menu.rs`): "Devices connected: N", "Show On…" with Disconnect after a
+  question and a click that brings back a device resting on the cable, "Sound…", "Display Mode…", "device" where it said "iPad". The icon is
+  bright while a device is shown on. Compiled for both on the Mac and the common part tested there; not run on either yet.
+- **Check for Updates on Linux and Windows.** The same question to GitHub at start and once a day, asked by the system's `curl` (Linux: or `wget`).
+  The answer is a notification on Linux and a dialog on Windows, each with the choice of asking daily. `curl` tried on the Mac; not run on either yet.
 - **The host's memory (RAM) no longer grows with every connection (Linux host).** The C library kept freed buffers of whole pictures for each thread:
   213 MB of the host's own after the first connections, 307 after eight more. They go back to the system a second after a session or a
   capture ends (2-7 ms, nobody is watching then). In a test with 12 new captures and 30 new encoders 31 MB were left instead of 268; not measured with the iPad yet.
@@ -11,7 +16,7 @@ What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 - **Disconnect from the computer's menu (macOS host, client).** In "Show On…" the device shown on is checked; a click disconnects it after a question,
   "Disconnect All…" does so for all. The computer tells it (ENDED, 0x95), and it does not come back by itself, as after a Disconnect on the iPad.
   On the cable the host leaves it alone too; it is in the menu as "on the cable", and a click brings it back without unplugging. That goes for
-  "Charge only" as well. An older client returns by itself. Both links in the tests, not tried on the iPad yet.
+  "Charge only" as well. An older client returns by itself. Both links in the tests and on the iPad 4.
 - **The Mac's menu regrouped, for several devices to come.** "Devices connected: N" at the top; three lists: "Show On…", "Sound…" (this computer, or
   devices), "Display Mode…" (second display, or the screens to mirror). It says "device" where it said "iPad", but for a device's own name. There is
   still one session at a time: the other devices are grey meanwhile (a click on them did nothing before).
@@ -21,7 +26,36 @@ What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
   the host looks on the network again, on each interface; so does the safety net. With the cable in, the search now finds both addresses.
 - **Check for Updates in the menu (macOS host).** It asks for the latest release on GitHub and answers in a window, which opens the release's page.
   The app also asks at start and once a day (after 15 minutes again when there is no answer), and the item then says "Version X Is Out…"; the switch
-  for that is in the same window. Nothing is installed by itself. The request names the program only. There are no releases yet: tried with GitHub's real answers, the menu not yet.
+  for that is in the same window. Nothing is installed by itself. The request names the program only. There are no releases yet: tried with GitHub's real answers and with a made-up version 9.9.9.
+- **Windows host, seventh step: a lost frame no longer costs a keyframe** where the graphics card's encoder keeps long-term
+  references: the next frame refers to one the iPad has shown, as on the Mac. A frame counts as such only if the encoder says so;
+  one that does not is answered with keyframes, as before. Compiled on the Mac, not run on Windows yet.
+- **Windows host, sixth step: the icon beside the clock and its menu,** the same as on Linux; both are now drawn from one description
+  (`platform/menu.rs`, `questions.rs`). Pairing and Forget ask in a dialog above the other windows, where Return does not agree; the
+  pairing one closes when the iPad gives up. Without the display driver the menu offers to install it. Started from Explorer
+  or at login the host has no console window and logs to a file. Compiled on the Mac, not run on Windows yet; Linux type-checked only.
+- **Windows host: sleep and the log.** The iPad goes dark when the computer's screens sleep and a touch wakes them; with a laptop's lid
+  closed the iPad's display stays. `--log-to-file` writes the log to `%LOCALAPPDATA%\ipad-display\logs`, a file a day, a month kept.
+  Compiled on the Mac, not run on Windows yet.
+- **Windows host, fifth step: sound.** What the programs play goes to the iPad while the computer's output is muted; another output
+  that becomes the default is muted as well, and turning the sound on at the computer brings it back there. The output is unmuted when the
+  session ends, the console closes, or, after a killed host, at the next start. Compiled on the Mac, not run on Windows yet.
+- **Windows host, fourth step: the second display.** `ipd-host --install-display-driver`, once, as administrator, downloads the signed
+  Virtual Display Driver (VirtualDrivers, MIT; a fixed version, its SHA-256 checked) and gives it the iPads' sizes. For a session
+  the host puts its monitor on the desktop in the iPad's own pixels at a scale of 200 %, and takes it off afterwards; where it stood
+  and a scale chosen in Windows' settings are kept. The iPad switches between it and mirroring without a new session. Without the
+  driver the iPad shows the computer's screen as before. Compiled on the Mac, not run on Windows yet.
+- **Windows host, third step: input.** Touches, the trackpad (over all the screens, with the iPad's own acceleration only), the wheel
+  in small steps, shortcuts by the key's place on the keyboard, text in any language whatever the layout. A second tap within 12 points
+  lands on the first one's place: Windows counts a double click only within 4 pixels. Three-finger swipes: the desktop beside, Task
+  View, show the desktop. Compiled on the Mac, not run on Windows yet.
+- **Windows host, second step: mirroring.** The main screen goes to the iPad: Desktop Duplication, the pointer drawn in by us, scaling and
+  colours on the graphics card, its own H.264 encoder (NVIDIA, AMD or Intel, whichever card the screen is on). The stream takes the
+  screen's shape; the bitrate, the stream mode and keyframes change in place. No sound yet, only the main screen, not turned.
+  Compiled on the Mac, not run on Windows yet.
+- **Windows host, first step:** the common code compiles for Windows, on the Mac too (`host/windows/build.sh`); the `.exe` needs only
+  Windows' own libraries. The clock of the log is Windows' own, the computer's key is in `%LOCALAPPDATA%` (it stays on
+  this computer). No screen, sound or input yet, and not run on Windows yet.
 - **No pairing without the code (all hosts, client).** An iPad the computer had forgotten still knew the computer and said yes at once, with no
   code asked. The computer's question came up all the same: Pair let the iPad in with nothing compared, and the question stayed for up to 110 s
   after the iPad had hung up. A yes within a second is now refused without a question, always and not only for a minute after a no or Forget;

@@ -1,6 +1,8 @@
-//! Pairing on the desktop: the code and the question as a notification (org.freedesktop.Notifications), which GNOME,
-//! KDE, Xfce and others show with nothing of ours installed. It stays until it is answered or no longer needed.
+//! Questions on the desktop: the pairing code, forgetting and disconnecting a device, updates. Each is a notification
+//! (org.freedesktop.Notifications), which GNOME, KDE, Xfce and others show with nothing of ours installed. It stays until
+//! it is answered or no longer needed.
 //! Without a notification service that has buttons the code goes to the log and the question to the terminal (secure.rs).
+use super::questions::{self, Question};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -14,6 +16,8 @@ const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 /// The key of the button that agrees; any other one, or closing the notification, is a no.
 const YES: &str = "yes";
+/// The key of the button that turns asking for updates once a day on or off.
+const DAILY: &str = "daily";
 /// No answer by then is a no: the handshake gives up after 120 s (secure.rs HANDSHAKE_TIMEOUT), and a question left
 /// open would refuse every later one (one at a time).
 const ANSWER_WITHIN: Duration = Duration::from_secs(110);
@@ -28,49 +32,35 @@ struct Text {
     buttons: Vec<String>,
 }
 
-/// The name comes from the network, before the iPad is trusted: no lines of its own, not endless.
-fn one_line(name: &str) -> String {
-    name.chars().map(|c| if c.is_control() { ' ' } else { c }).take(40).collect()
+/// A question as the service takes it. Its body may have markup: none from the iPad's name. A code alone has no buttons.
+fn note(q: Question) -> Text {
+    let body = q.body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let buttons = q.yes.map(|yes| vec![YES.into(), yes, "cancel".into(), q.no]).unwrap_or_default();
+    Text { title: q.title, body, buttons }
 }
 
-/// The same for the body, which may have markup: none from the name.
-fn plain(name: &str) -> String {
-    one_line(name).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
-
-/// ask: a new iPad, which this computer's user has to let in; otherwise only the code. The code is in the title,
-/// which is never cut or folded away.
-fn text(peer: &str, code: &str, ask: bool, ru: bool) -> Text {
-    let t = |en: &str, r: &str| if ru { r.to_string() } else { en.to_string() };
-    let peer = plain(peer);
-    let body = match (ask, ru) {
-        (true, false) => format!("Type it in on “{peer}”, then press Pair. If the iPad did not ask for the code, press Cancel and forget this computer on it."),
-        (true, true) => format!("Введите его на «{peer}», затем нажмите «Сопрячь». Если iPad не спросил код, нажмите «Отмена» и забудьте на нём этот компьютер."),
-        (false, false) => format!("Type it in on “{peer}”: it does not know this computer yet."),
-        (false, true) => format!("Введите его на «{peer}»: он ещё не знает этот компьютер."),
+/// What asking for updates brought, with a button for the choice of asking once a day.
+fn update_note(q: Question, daily: bool, ru: bool) -> Text {
+    let choice = match (daily, ru) {
+        (true, false) => "Don't Check Daily",
+        (false, false) => "Check Daily",
+        (true, true) => "Не проверять каждый день",
+        (false, true) => "Проверять каждый день",
     };
-    let buttons = if ask { vec![YES.into(), t("Pair", "Сопрячь"), "cancel".into(), t("Cancel", "Отмена")] } else { vec![] };
-    Text { title: t("Pairing code: ", "Код сопряжения: ") + code, body, buttons }
-}
-
-fn forget_text(name: &str, ru: bool) -> Text {
-    let (name, t) = (one_line(name), |en: &str, r: &str| if ru { r.to_string() } else { en.to_string() });
-    Text {
-        title: if ru { format!("Забыть «{name}»?") } else { format!("Forget “{name}”?") },
-        body: t(
-            "Connecting over Wi-Fi will need pairing again: forget this computer on the iPad too, so that it asks for the code. The cable needs no pairing.",
-            "Для подключения по Wi-Fi потребуется повторное сопряжение: забудьте этот компьютер и на iPad, чтобы он спросил код. По кабелю сопряжение не нужно.",
-        ),
-        buttons: vec![YES.into(), t("Forget", "Забыть"), "cancel".into(), t("Cancel", "Отмена")],
+    let mut buttons = Vec::new();
+    if let Some(open) = q.yes.clone() {
+        buttons.extend([YES.into(), open]);
     }
+    buttons.extend([DAILY.into(), choice.into(), "cancel".into(), q.no.clone()]);
+    Text { buttons, ..note(q) }
 }
 
-/// What a signal of the service says about notification `id`: Some(true) — the button that agrees (YES) pressed, Some(false) — any other
-/// button, or it was closed; None — not about it.
-fn answer(id: u32, signal: &Signal) -> Option<bool> {
+/// What a signal of the service says about notification `id`: the key of the button pressed, an empty one if it was closed;
+/// None — not about it.
+fn answer(id: u32, signal: &Signal) -> Option<&str> {
     match signal {
-        Signal::Pressed(i, key) if *i == id => Some(key == YES),
-        Signal::Closed(i) if *i == id => Some(false),
+        Signal::Pressed(i, key) if *i == id => Some(key),
+        Signal::Closed(i) if *i == id => Some(""),
         _ => None,
     }
 }
@@ -127,20 +117,25 @@ impl Note {
 
     /// The same; `over` set meanwhile is a no as well.
     fn wait_unless(&self, within: Duration, over: &AtomicBool) -> bool {
+        self.pressed(within, over) == YES
+    }
+
+    /// The key of the button pressed; empty: none.
+    fn pressed(&self, within: Duration, over: &AtomicBool) -> String {
         let until = Instant::now() + within;
         while Instant::now() < until && !over.load(Ordering::SeqCst) {
             let left = until.saturating_duration_since(Instant::now());
             match self.signals.recv_timeout(left.min(Duration::from_millis(200))) {
                 Ok(s) => {
-                    if let Some(yes) = answer(self.id, &s) {
-                        return yes;
+                    if let Some(key) = answer(self.id, &s) {
+                        return key.to_string();
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return false,
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-        false
+        String::new()
     }
 }
 
@@ -176,7 +171,7 @@ pub fn start() {
 }
 
 fn show(peer: &str, code: &str, ask: bool) -> Option<Note> {
-    Note::show(&text(peer, code, ask, super::linux_menu::russian()))
+    Note::show(&note(questions::pairing(peer, code, ask, super::linux_menu::russian())))
         .map_err(|e| eprintln!("pairing: no notification ({e:#}); the code for '{peer}' is {code}")) // nowhere else to see it
         .ok()
 }
@@ -190,16 +185,35 @@ pub fn ask_pairing(peer: &str, code: &str, over: &AtomicBool) -> bool {
     show(peer, code, true).is_some_and(|n| n.wait_unless(ANSWER_WITHIN, over))
 }
 
-/// Asks whether to forget a paired iPad; blocks until answered. A desktop that cannot ask: yes, as the menu said.
-pub fn ask_forget(name: &str) -> bool {
+/// Asks about something picked in the menu; blocks until answered. A desktop that cannot ask: yes, as the menu said.
+pub fn ask(q: &Question) -> bool {
     if !available() {
         return true;
     }
-    match Note::show(&forget_text(name, super::linux_menu::russian())) {
+    match Note::show(&note(q.clone())) {
         Ok(n) => n.wait(ANSWER_WITHIN),
         Err(e) => {
-            eprintln!("cannot ask whether to forget the device: {e:#}");
+            eprintln!("cannot ask “{}”: {e:#}", q.title);
             false
+        }
+    }
+}
+
+/// Tells about updates, with the choice of asking once a day; blocks until answered: whether to open the release's page,
+/// and the choice. A desktop without buttons: the log says it.
+pub fn tell_update(q: &Question, daily: bool) -> (bool, bool) {
+    if !available() {
+        return (false, daily);
+    }
+    match Note::show(&update_note(q.clone(), daily, super::linux_menu::russian())) {
+        Ok(n) => match n.pressed(ANSWER_WITHIN, &AtomicBool::new(false)).as_str() {
+            YES => (true, daily),
+            DAILY => (false, !daily),
+            _ => (false, daily),
+        },
+        Err(e) => {
+            eprintln!("updates: no notification ({e:#})");
+            (false, daily)
         }
     }
 }
@@ -236,43 +250,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_question_has_the_code_in_its_title_and_two_buttons() {
-        let q = text("iPad", "012 345", true, false);
-        assert_eq!(q.title, "Pairing code: 012 345");
+    fn a_question_has_two_buttons_and_no_markup() {
+        let q = note(questions::pairing("<b>Tom & Co</b>", "012 345", true, false));
         assert_eq!(q.buttons, ["yes", "Pair", "cancel", "Cancel"]);
-        assert!(q.body.contains("“iPad”"));
-        let ru = text("iPad", "012 345", true, true);
-        assert_eq!((ru.title.as_str(), ru.buttons[1].as_str()), ("Код сопряжения: 012 345", "Сопрячь"));
+        assert!(q.body.contains("“&lt;b&gt;Tom &amp; Co&lt;/b&gt;”"));
+        assert_eq!(note(questions::forgetting("Tom & Co", false)).title, "Forget “Tom & Co”?"); // a title has no markup: nothing to escape
+        assert!(note(questions::pairing("iPad", "012 345", false, false)).buttons.is_empty());
     }
 
     #[test]
-    fn forgetting_asks_first_and_names_the_ipad() {
-        let q = forget_text("Tom & Co\n", false);
-        assert_eq!(q.title, "Forget “Tom & Co ”?"); // a title has no markup: nothing to escape
-        assert_eq!(q.buttons, ["yes", "Forget", "cancel", "Cancel"]);
-        let ru = forget_text("iPad", true);
-        assert_eq!((ru.title.as_str(), ru.buttons[1].as_str()), ("Забыть «iPad»?", "Забыть"));
+    fn the_word_about_updates_has_the_choice_of_asking_daily() {
+        let n = |new, daily, ru| update_note(questions::update(new, true, ru), daily, ru).buttons;
+        assert_eq!(n(Some("9.9.9"), true, false), ["yes", "Open Page", "daily", "Don't Check Daily", "cancel", "Later"]);
+        assert_eq!(n(None, false, true), ["daily", "Проверять каждый день", "cancel", "OK"]);
     }
 
     #[test]
-    fn a_code_alone_asks_nothing() {
-        assert!(text("iPad", "012 345", false, false).buttons.is_empty());
-        assert!(text("iPad", "012 345", false, true).title.contains("012 345"));
-    }
-
-    #[test]
-    fn a_name_from_the_network_brings_no_markup_and_no_lines() {
-        assert_eq!(plain("<b>Tom & Co</b>\nPair"), "&lt;b&gt;Tom &amp; Co&lt;/b&gt; Pair");
-        assert_eq!(plain(&"й".repeat(500)).chars().count(), 40);
-    }
-
-    #[test]
-    fn only_the_first_button_of_this_question_is_a_yes() {
+    fn only_a_button_of_this_question_is_its_answer() {
         let pressed = |id, k: &str| Signal::Pressed(id, k.into());
-        assert_eq!(answer(7, &pressed(7, "yes")), Some(true));
-        assert_eq!(answer(7, &pressed(7, "cancel")), Some(false));
-        assert_eq!(answer(7, &pressed(7, "default")), Some(false));
-        assert_eq!(answer(7, &Signal::Closed(7)), Some(false));
+        assert_eq!(answer(7, &pressed(7, "yes")), Some(YES));
+        assert_eq!(answer(7, &pressed(7, "cancel")), Some("cancel"));
+        assert_eq!(answer(7, &Signal::Closed(7)), Some(""));
         assert_eq!(answer(7, &pressed(8, "yes")), None);
         assert_eq!(answer(7, &Signal::Closed(8)), None);
     }
@@ -304,7 +302,8 @@ mod tests {
     #[ignore]
     fn on_a_private_bus() {
         assert!(!available(), "there is a service already: not a private bus");
-        assert!(ask_forget("iPad"), "nobody to ask: the menu's word counts");
+        let forget = questions::forgetting("iPad", false);
+        assert!(ask(&forget), "nobody to ask: the menu's word counts");
         let (shown, closed) = (Shown::default(), std::sync::Arc::new(Mutex::new(Vec::new())));
         let bus = Connection::session().unwrap();
         bus.object_server().at(PATH, Service { shown: shown.clone(), closed: closed.clone() }).unwrap();
@@ -331,7 +330,7 @@ mod tests {
             assert_eq!(ask_pairing("iPad", "012 345", &AtomicBool::new(false)), yes, "{what}");
             t.join().unwrap();
         }
-        assert!(!Note::show(&text("iPad", "1", true, false)).unwrap().wait(Duration::from_millis(100)), "nobody answers");
+        assert!(!Note::show(&note(questions::pairing("iPad", "1", true, false))).unwrap().wait(Duration::from_millis(100)), "nobody answers");
         assert_eq!(*closed.lock().unwrap(), [1, 2, 3, 4], "each goes away after its answer");
 
         let (a, b) = (show_pairing_code("a", "111 111"), show_pairing_code("b", "222 222"));
@@ -343,7 +342,7 @@ mod tests {
         assert_eq!(closed.lock().unwrap()[4..], [6, 5]);
         for (n, what, yes) in [(7, "cancel", false), (8, "closed", false), (9, "yes", true)] {
             let t = press(n, what);
-            assert_eq!(ask_forget("iPad"), yes, "{what}");
+            assert_eq!(ask(&forget), yes, "{what}");
             t.join().unwrap();
         }
         assert_eq!(shown.lock().unwrap()[8].0, "Forget “iPad”?");
