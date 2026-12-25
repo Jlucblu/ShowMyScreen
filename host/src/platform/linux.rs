@@ -765,6 +765,14 @@ struct Running {
     soft: Option<(u32, u32, u32)>,
     /// the PipeWire node it shows
     node: u32,
+    /// goes after the pipeline
+    _keep: Option<linux_nvenc::Keep>,
+}
+
+/// GStreamer's NVENC falls under the same rule as ours (linux_nvenc.rs FIRST).
+fn pipeline(kind: Enc, desc: &str) -> Result<(Arc<Pipeline>, Option<linux_nvenc::Keep>)> {
+    let keep = if kind == Enc::Nv { linux_nvenc::keep() } else { None };
+    Ok((Arc::new(Pipeline::launch(desc)?), keep))
 }
 
 #[derive(Clone, Copy)]
@@ -871,14 +879,14 @@ impl Capture {
         }
     }
     fn launch_with(kind: Enc, desc: &str, source: PwSource, size: (u32, u32)) -> Result<Running> {
-        let pipe = Arc::new(Pipeline::launch(desc)?);
+        let (pipe, keep) = pipeline(kind, desc)?;
         let enc = Arc::new(pipe.by_name("enc").ok_or_else(|| anyhow!("no encoder element"))?);
         let sink = Arc::new(pipe.by_name("sink").ok_or_else(|| anyhow!("no appsink"))?);
         let src = Arc::new(pipe.by_name("src").ok_or_else(|| anyhow!("no appsrc"))?);
         // no waiting for PLAYING: the sink prerolls only on the first frame, which comes from PipeWire next
         pipe.play(Duration::ZERO)?;
         let pw = PwStream::start(source, src, size)?;
-        Ok(Running { pw, pipe, enc, sink, kind, soft: kind.by_hand().then_some((size.0, size.1, source.fps)), node: source.node })
+        Ok(Running { pw, pipe, enc, sink, kind, soft: kind.by_hand().then_some((size.0, size.1, source.fps)), node: source.node, _keep: keep })
     }
     fn start(encoders: Arc<Encoders>, describe: Describe, source: PwSource, kbps: u32, size: (u32, u32)) -> Result<Capture> {
         let r = Self::launch(&encoders, &describe, source, kbps, size)?;
@@ -924,7 +932,7 @@ impl Capture {
     fn cursor_left(&self) -> bool {
         self.cur.try_lock().is_ok_and(|r| unsafe { ipd_pw_cursor_left(r.pw.p) != 0 })
     }
-    /// A new stream size: the encoder is made anew (~200 ms), the virtual monitor and the session stay.
+    /// A new stream size: the encoder is made anew (NVENC ~30 ms), the virtual monitor and the session stay.
     fn resize(&self, width: u32, height: u32) {
         *self.size.lock().unwrap_or_else(|e| e.into_inner()) = (width, height); // before the flag: the rebuild reads it after
         self.restart();
@@ -1003,6 +1011,36 @@ impl Capture {
     }
 }
 
+impl Drop for Capture {
+    fn drop(&mut self) {
+        give_memory_back();
+    }
+}
+
+/// The C library keeps what a thread has freed for the next one, up to 20-40 MB (buffers of whole pictures) for each of a dozen
+/// threads: the host grew with every connection. In a second, when what is ending has ended, it goes back to the system.
+fn give_memory_back() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    if ASKED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let t = std::thread::Builder::new().name("ipd-memory".into()).spawn(|| {
+        std::thread::sleep(Duration::from_secs(1));
+        ASKED.store(false, Ordering::SeqCst);
+        let t = Instant::now();
+        unsafe { malloc_trim(0) };
+        if cfg!(test) {
+            println!("memory given back in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        }
+    });
+    if t.is_err() {
+        ASKED.store(false, Ordering::SeqCst);
+    }
+}
+
 fn pull_video(capture: &Capture, sink: &Sink, stop: &AtomicBool, dead: &AtomicBool) {
     let mut last_cfg: Option<(Vec<u8>, Vec<u8>)> = None;
     let mut force_key = false;
@@ -1015,7 +1053,12 @@ fn pull_video(capture: &Capture, sink: &Sink, stop: &AtomicBool, dead: &AtomicBo
     // the same for a pipeline that breaks on the way: how many times, and frames since
     let (mut broken, mut whole) = (0, 0);
     let started = Instant::now();
+    let mut watched = false;
     while !stop.load(Ordering::SeqCst) {
+        let now = sink.attached();
+        if std::mem::replace(&mut watched, now) && !now {
+            give_memory_back(); // a session has ended
+        }
         if dead.load(Ordering::SeqCst) {
             // end the session (its frame queue closes) so the iPad reconnects to a new display; a
             // moment first, so the session can tell the iPad the screen sleeps (it checks every 100 ms)
@@ -2358,6 +2401,76 @@ mod keysym_tests {
         let monitors = screens.iter().map(|&(c, serial, (w, h), ..)| (spec(c, serial), vec![("m".into(), w, h, 60.0, 1.0, vec![], current())], HashMap::new()));
         let logical = screens.iter().map(|&(c, serial, _, scale, turn, main)| (0, 0, scale, turn, main, vec![spec(c, serial)], HashMap::new()));
         (1, monitors.collect(), logical.collect(), HashMap::new())
+    }
+
+    /// cargo test --release -- --ignored --nocapture memory_live: the memory (RAM) of past sessions goes back to the system. Seen on
+    /// 2026-12-25: 213 MB after the first ones, 307 after eight more; 48 and 296 here.
+    #[test]
+    #[ignore]
+    fn memory_live() {
+        let anon = || {
+            let s = std::fs::read_to_string("/proc/self/status").unwrap();
+            let kb: u32 = s.lines().find_map(|l| l.strip_prefix("RssAnon:")).unwrap().trim().trim_end_matches(" kB").parse().unwrap();
+            kb / 1024
+        };
+        let round = |restarts: usize| {
+            let describe = |kind: Enc, _: u32, (w, h): (u32, u32), _: (u32, u32)| {
+                assert!(kind.by_hand());
+                format!("videotestsrc name=src is-live=true ! video/x-raw,format=BGRx,width=2560,height=1920,framerate=60/1 ! {} ! appsink name=sink sync=false max-buffers=1 drop=true", raw_chain(w, h))
+            };
+            let c = Capture::start(Encoders::real(), Box::new(describe), PwSource { node: 0, w: 2560, h: 1920, fps: 60, screen: false }, 8000, (1664, 1248)).unwrap();
+            let (sink, stop, dead) = (Sink::new(), AtomicBool::new(false), AtomicBool::new(false));
+            std::thread::scope(|s| {
+                s.spawn(|| pull_video(&c, &sink, &stop, &dead));
+                for i in 0..=restarts {
+                    // a session that comes and goes: its own thread takes the frames
+                    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+                    sink.attach(tx);
+                    std::thread::spawn(move || (0..40).for_each(|_| drop(rx.recv_timeout(Duration::from_secs(5))))).join().unwrap();
+                    sink.detach();
+                    if i < restarts {
+                        c.restart();
+                    }
+                }
+                stop.store(true, Ordering::SeqCst);
+            });
+        };
+        round(0);
+        std::thread::sleep(Duration::from_secs(3));
+        let first = anon();
+        for (what, restarts) in [("a new capture", 0), ("a new encoder x5", 5)] {
+            for i in 0..6 {
+                round(restarts);
+                println!("{what} {i}: {} MB", anon());
+            }
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        println!("after the first {first} MB, after all {} MB", anon());
+        assert!(anon() < first + 40);
+    }
+
+    /// Two sessions through GStreamer's NVENC, the first one ends: libnvcuvid crashed with the whole process.
+    #[test]
+    fn the_first_nvenc_pipeline_may_be_closed_while_another_runs() {
+        if !Enc::Nv.here() || !linux_nvenc::available() {
+            return;
+        }
+        let new = || {
+            for _ in 0..30 {
+                let p = pipeline(Enc::Nv, "videotestsrc is-live=true ! video/x-raw,width=640,height=480,framerate=60/1 ! nvh264enc ! appsink name=sink sync=false max-buffers=4").unwrap();
+                let sink = p.0.by_name("sink").unwrap();
+                if p.0.play(Duration::ZERO).is_ok() && sink.pull(Duration::from_secs(2)).is_some() {
+                    return (p, sink);
+                }
+                std::thread::sleep(Duration::from_millis(500)); // the other tests' encoders reach the driver's limit
+            }
+            panic!("no picture");
+        };
+        let (first, second) = (new(), new());
+        drop(first);
+        for _ in 0..180 {
+            assert!(second.1.pull(Duration::from_secs(5)).is_some());
+        }
     }
 
     /// Putting the scale back must not switch off a monitor that was plugged in meanwhile.

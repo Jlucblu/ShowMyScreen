@@ -78,6 +78,16 @@ fn daemon() -> Result<&'static mdns_sd::ServiceDaemon> {
     })
 }
 
+/// The address to reach a device at: one on the network before the cable's (169.254…, dead once the cable is out: an iPad that
+/// was on the cable announces both), IPv4 before IPv6, whose link-local addresses need a scope id.
+fn best(addrs: impl Iterator<Item = std::net::IpAddr>) -> Option<std::net::IpAddr> {
+    use std::net::IpAddr::{V4, V6};
+    addrs.min_by_key(|a| match a {
+        V4(a) => a.is_link_local() as u8,
+        V6(a) => 2 + a.is_unicast_link_local() as u8,
+    })
+}
+
 /// Services of a type announced on the local network, gathered for `wait`.
 #[allow(dead_code)] // used on Linux; Windows does not browse yet
 pub fn browse(service_type: &str, wait: std::time::Duration) -> Result<Vec<super::Found>> {
@@ -93,10 +103,7 @@ pub fn browse(service_type: &str, wait: std::time::Duration) -> Result<Vec<super
         let Ok(ev) = rx.recv_timeout(left) else { break };
         if let mdns_sd::ServiceEvent::ServiceResolved(info) = ev {
             let name = info.get_fullname().strip_suffix(&format!(".{ty}")).unwrap_or(info.get_fullname()).to_string();
-            // IPv4 first: the iPad's link-local IPv6 needs a scope id
-            let mut addrs: Vec<_> = info.get_addresses().iter().copied().collect();
-            addrs.sort_by_key(|a| !a.is_ipv4());
-            let Some(addr) = addrs.first() else { continue };
+            let Some(addr) = best(info.get_addresses().iter().copied()) else { continue };
             let txt = info.get_properties().iter().map(|p| (p.key().to_string(), p.val_str().to_string())).collect();
             found.retain(|f| f.name != name);
             found.push(super::Found { name, addr: addr.to_string(), port: info.get_port(), txt });
@@ -109,6 +116,17 @@ pub fn browse(service_type: &str, wait: std::time::Duration) -> Result<Vec<super
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_networks_address_comes_before_the_cables() {
+        let best = |a: &[&str]| super::best(a.iter().map(|a| a.parse().unwrap())).map(|a| a.to_string());
+        for a in [["169.254.7.8", "10.1.2.3"], ["10.1.2.3", "169.254.7.8"], ["fe80::1", "10.1.2.3"]] {
+            assert_eq!(best(&a).as_deref(), Some("10.1.2.3"), "{a:?}");
+        }
+        assert_eq!(best(&["fe80::1", "169.254.7.8"]).as_deref(), Some("169.254.7.8"), "only the cable: better than none");
+        assert_eq!(best(&["fe80::1", "2001:db8::1"]).as_deref(), Some("2001:db8::1"), "fe80:: needs a scope id");
+        assert_eq!(best(&[]), None);
+    }
+
     /// Lists iPads on the network: `cargo test -- --ignored --nocapture list_ipads`.
     #[test]
     #[ignore]

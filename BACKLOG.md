@@ -87,9 +87,9 @@ On the other machines:
      within the card (CUDA) is no faster than the download (4.9 against 4.5 ms). 
      A driver that does not answer (2 s for a frame, 5 s to be made) is no longer waited for: VA-API or x264 goes on, NVENC comes back between
      sessions or at a change of quality if it was only busy, and not after a second time. Tried with a stand-in encoder only.
-     One NVENC encoder at a time in the process: with two alive libnvcuvid (driver 595.112) crashed in half of the test runs, cause
-     not found. Not done: scaling on the CPU when OpenGL is there but fails; a GStreamer pipeline (OpenGL, VA-API) that hangs without an
-     error. An idea: one CUDA context kept for good makes a new encoder in ~50 instead of ~190 ms.
+     Several NVENC encoders at once in the process are safe since the small one that is kept first (see "Several iPads on one computer"
+     below). Not done: scaling on the CPU when OpenGL is there but fails; a GStreamer pipeline (OpenGL, VA-API) that hangs without an
+     error.
   4. *Screen and capture through `evdi` in the host*, switched on by hand; the Mutter path stays.
   5. *Input through `uinput`*: touches, scrolling, keys. It sends key codes only: layouts and emoji need
      their own solution.
@@ -119,12 +119,25 @@ On the other machines:
   (.deb, Flatpak or AppImage).
 - **Android client** (MediaCodec, AudioTrack, NSD, Monocypher, UDP with FEC/NACK; Wi-Fi first).
 
-- **Several iPads on one computer** (planned; asked for 2026-12-24). First the limits of NVENC: with two encoders alive in one process
-  libnvcuvid (driver 595.112) crashed, so linux_nvenc.rs allows one at a time. What is known: two test threads, one encoder closed while the other
-  lives, the crash some time later in a thread of the library; not with many encoders of the same kind made and closed in 1–6 threads, nor with
-  one CUDA context shared by all, nor cured by an end-of-stream before closing or by locking open and close. To find: the smallest program that crashes; whether
-  a process per iPad, one encoder thread for all, or GStreamer's NVENC beside it is safe; how many sessions the card and the driver
-  allow, and the time per frame with 2, 3, 4 streams; the same for VA-API and x264. Then the rest: a virtual display, sound and input for each iPad.
+- **Several iPads on one computer** (planned; asked for 2026-12-24). Decided: three iPads at most. The limits, measured 2026-12-24 (RTX 3060 Laptop, driver 595.112, Radeon 680M,
+  Ryzen 7 6800H; streams of 1664×1248):
+  - *The crash of libnvcuvid is a bug of NVIDIA's with an exact rule*: it comes when the first encoder of the process is closed while a later one
+    lives. Make b, make a, close b, encode with a, wait a second: crashed every time; closing in any other order never (each encoder
+    in a thread of its own, one step after another). Not needed for it: long-term references, GStreamer, anything at the same time. One CUDA context for all does not cure it.
+  - *The way around*: a small encoder (160×128) made before the others and closed after the last of them. Six threads that make, use and close encoders at random
+    for 40 s: 4 crashes in 4 runs without it, 0 in 5 with it. Built in
+    (linux_nvenc.rs, FIRST): made with the first encoder, closed 10 s after the last, and its CUDA context serves all. GStreamer's NVENC falls under
+    the same rule, alone and mixed with ours (4 crashes in 4 runs of each order, 0 in 4 with the small one), so its pipeline holds it too.
+    Not to be done: leaving the process with exit() while an encoder lives; the library's exit handler hangs (the host uses _exit).
+  - *NVENC*: 12 encoders at once on the computer (the driver's limit; the small one counts), about 650 frames a second in all: 8 streams at 60 fps
+    keep ~3 ms a frame at 70–75 % of the encoder, 11 do not keep 60. ~165 MB of the card's memory for each; with one CUDA context for all ~60 MB, and
+    made in ~50 instead of ~110–190 ms.
+  - *Before the encoder*: scaling 2560×1920 through OpenGL and downloading: 223, 132 and 76 fps each with 1, 2 and 4 at once, from one source.
+    With NVENC this is the narrower place: about 4 iPads.
+  - *VA-API on the 680M*: 94, 71, 48, 36 fps each with 1, 2, 3, 4 streams: two iPads at 60 fps. *x264*: 409 with 2, 237 with 4,
+    the scaling and the capture not counted.
+  Not measured: capture of several virtual monitors from Mutter, Wi-Fi with several streams (one of 17 Mbit/s was too much already), a real
+  session with two iPads. Then the rest: a virtual display, sound and input for each iPad.
   Ready for it: the Mac's menu and devices.rs (a list of sessions, each ended by its id). To come with it: the sound switch is one for all
   so far, and the menu ticks every device; it needs one per device, with the computer silent while any of them plays.
 - **The Mac's new menu on Linux and Windows:** "Show On…" with Disconnect (DEVICES.shown, end, resting, wake in devices.rs), "Sound…",

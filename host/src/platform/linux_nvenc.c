@@ -42,6 +42,7 @@ int ipd_nv_load(void) {
 
 typedef struct {
     CUcontext cu;
+    int own; // cu goes with it
     void *enc;
     NV_ENC_INPUT_PTR in;
     NV_ENC_OUTPUT_PTR out;
@@ -58,7 +59,7 @@ void ipd_nv_free(void *p) {
         if (s->out) nv.nvEncDestroyBitstreamBuffer(s->enc, s->out);
         nv.nvEncDestroyEncoder(s->enc);
     }
-    if (s->cu) cu_destroy(s->cu);
+    if (s->own) cu_destroy(s->cu);
     free(s);
 }
 
@@ -74,20 +75,32 @@ static int cap(Nv *s, NV_ENC_CAPS what) {
     return nv.nvEncGetEncodeCaps(s->enc, NV_ENC_CODEC_H264_GUID, &c, &v) ? 0 : v;
 }
 
-void *ipd_nv_new(int w, int h, int fps, int kbps) {
+// with: another encoder, which outlives this one, to share the CUDA context of (NULL: one of its own); that takes 50 instead of
+// 110-190 ms, and 60 instead of 165 MB of the card's memory.
+void *ipd_nv_new(void *with, int w, int h, int fps, int kbps) {
     int dev;
     if (ipd_nv_load() || cu_device(&dev, 0)) return NULL;
     Nv *s = calloc(1, sizeof *s);
     s->w = w;
     s->h = h;
-    CUcontext was;
-    if (cu_create(&s->cu, CU_CTX_SCHED_BLOCKING_SYNC, dev)) goto fail;
-    cu_pop(&was); // NVENC makes it current itself
+    if (with) {
+        s->cu = ((Nv *)with)->cu;
+    } else {
+        CUcontext was;
+        if (cu_create(&s->cu, CU_CTX_SCHED_BLOCKING_SYNC, dev)) goto fail;
+        s->own = 1;
+        cu_pop(&was); // NVENC makes it current itself
+    }
     NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS o = {NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER};
     o.device = s->cu;
     o.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
     o.apiVersion = NVENCAPI_VERSION;
-    if (nv.nvEncOpenEncodeSessionEx(&o, &s->enc)) goto fail;
+    NVENCSTATUS st = nv.nvEncOpenEncodeSessionEx(&o, &s->enc);
+    if (st) {
+        // 21 (incompatible client key) is what the driver says over its limit: 12 encoders on the computer (595.112)
+        fprintf(stderr, "NVENC: no encoder, error %d\n", (int)st);
+        goto fail;
+    }
     if (cap(s, NV_ENC_CAPS_NUM_MAX_LTR_FRAMES) < 2) goto fail;
     NV_ENC_PRESET_CONFIG pc = {NV_ENC_PRESET_CONFIG_VER, {NV_ENC_CONFIG_VER}};
     if (nv.nvEncGetEncodePresetConfigEx(s->enc, NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &pc)) goto fail;

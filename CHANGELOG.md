@@ -2,6 +2,11 @@
 
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
+### 2026-12-25
+- **The host's memory (RAM) no longer grows with every connection (Linux host).** The C library kept freed buffers of whole pictures for each thread:
+  213 MB of the host's own after the first connections, 307 after eight more. They go back to the system a second after a session or a
+  capture ends (2-7 ms, nobody is watching then). In a test with 12 new captures and 30 new encoders 31 MB were left instead of 268; not measured with the iPad yet.
+
 ### 2026-12-24
 - **Disconnect from the computer's menu (macOS host, client).** In "Show On…" the device shown on is checked; a click disconnects it after a question,
   "Disconnect All…" does so for all. The computer tells it (ENDED, 0x95), and it does not come back by itself, as after a Disconnect on the iPad.
@@ -36,6 +41,12 @@ What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
   Tested with an encoder that hangs on purpose, not with a real hang.
 - **Fixed: a crash inside NVIDIA's library when two NVENC encoders were alive (Linux host).** Seen in the tests only, in about half of the runs; now
   there is one at a time, and 32 runs passed. A host with one iPad has only one.
+- **Several NVENC encoders at once, for several iPads to come (Linux host).** The crash has an exact cause: NVIDIA's library does not bear that the first encoder
+  of the process is closed while another lives. A small one is now made first and closed last, for GStreamer's NVENC too, and the limit of
+  one at a time is gone. An encoder is also made in ~30 instead of ~160 ms, which a change of quality waits for. 10 runs of the tests and 4 of a
+  stress program without a crash; there is still one session at a time.
+- **The iPad's address on the network comes first (Linux host).** An iPad that was on the cable announces the cable's address too, which is dead once
+  the cable is out; "Show On" and the safety net could pick it. Found in the code and tested there, not seen on the iPad.
 - **A larger icon in the top bar (Linux host).** It fills its space like the system's own icons, with thicker lines, and is dimmed less while no
   iPad is connected.
 - **From the review of the Linux host.** Each found by a test that failed first, but for the last one:

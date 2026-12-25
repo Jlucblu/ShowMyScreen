@@ -475,7 +475,7 @@ mod tests {
             v.push(("OpenH264", Box::new(Encoder::new(w, h, fps, kbps).unwrap())));
         }
         if linux_nvenc::available() {
-            v.push(("NVENC", Box::new(linux_nvenc::Encoder::new(w, h, fps, kbps).unwrap())));
+            v.push(("NVENC", Box::new(linux_nvenc::Encoder::when_there_is_room(w, h, fps, kbps))));
         }
         v
     }

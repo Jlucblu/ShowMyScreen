@@ -2,35 +2,101 @@
 //! (PROTOCOL.md) instead of whole keyframes.
 use super::linux_h264::{avcc, planes, token, Encoded, RefEncoder};
 use std::ffi::c_void;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 extern "C" {
     fn ipd_nv_load() -> i32;
-    fn ipd_nv_new(w: i32, h: i32, fps: i32, kbps: i32) -> *mut c_void;
+    fn ipd_nv_new(with: *mut c_void, w: i32, h: i32, fps: i32, kbps: i32) -> *mut c_void;
     fn ipd_nv_free(h: *mut c_void);
     fn ipd_nv_encode(h: *mut c_void, planes: *const *const u8, stride: *const i32, key: i32, mark: i32, use_: i32, emit: extern "C" fn(*mut c_void, *const u8, usize), ctx: *mut c_void) -> i32;
     fn ipd_nv_bitrate(h: *mut c_void, kbps: i32);
 }
 
-/// Only one at a time in the process: with two of them alive in different threads the driver's library (libnvcuvid 595.112)
-/// crashed in half of the test runs, some time after one was closed.
-static ALIVE: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
-/// How long a new one waits for the last one to go (a test uses its own for seconds).
-const WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 120 } else { 1 });
+/// Something made for the first who needs it and closed a while after the last has gone.
+struct Lasting<T: 'static> {
+    held: Mutex<Held<T>>,
+    make: fn() -> Option<T>,
+    close: fn(T),
+    linger: Duration,
+}
+struct Held<T> {
+    it: Option<T>,
+    users: usize,
+    /// counts the times it was let go by all
+    left: u64,
+}
 
-/// The right to have one.
-struct Slot;
-impl Slot {
-    fn take() -> Option<Slot> {
-        let g = ALIVE.0.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut g, _) = ALIVE.1.wait_timeout_while(g, WAIT, |alive| *alive).unwrap_or_else(|e| e.into_inner());
-        (!std::mem::replace(&mut *g, true)).then(|| Slot)
+impl<T: Copy + Send> Lasting<T> {
+    const fn new(make: fn() -> Option<T>, close: fn(T), linger: Duration) -> Self {
+        Lasting { held: Mutex::new(Held { it: None, users: 0, left: 0 }), make, close, linger }
+    }
+    fn held(&self) -> MutexGuard<'_, Held<T>> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// None: it cannot be made.
+    fn take(&'static self) -> Option<Taken<T>> {
+        let mut h = self.held();
+        if h.it.is_none() {
+            h.it = (self.make)();
+        }
+        let it = h.it?;
+        h.users += 1;
+        Some(Taken { of: self, it })
     }
 }
-impl Drop for Slot {
+
+struct Taken<T: Copy + Send + 'static> {
+    of: &'static Lasting<T>,
+    it: T,
+}
+impl<T: Copy + Send> Drop for Taken<T> {
     fn drop(&mut self) {
-        *ALIVE.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        ALIVE.1.notify_one();
+        let of = self.of;
+        let mut h = of.held();
+        h.users -= 1;
+        if h.users > 0 {
+            return;
+        }
+        if of.linger.is_zero() {
+            h.it.take().into_iter().for_each(of.close);
+            return;
+        }
+        h.left += 1;
+        let mine = h.left;
+        drop(h);
+        // (no thread for it: it stays until the next time)
+        let _ = std::thread::Builder::new().name("ipd-linger".into()).spawn(move || {
+            std::thread::sleep(of.linger);
+            let mut h = of.held();
+            if h.users == 0 && h.left == mine {
+                h.it.take().into_iter().for_each(of.close); // still locked: the next one is made when this one is gone
+            }
+        });
     }
+}
+
+/// A small encoder that is the first of the process and closed after all others. The driver's library (libnvcuvid 595.112)
+/// crashes when the first one is closed while another lives, also with GStreamer's (measured 2026-12-24, BACKLOG.md). It lives on
+/// for a while, so a change of quality does not make it anew, but not for good: it keeps a laptop's card awake.
+#[derive(Clone, Copy)]
+struct First(*mut c_void);
+unsafe impl Send for First {}
+static FIRST: Lasting<First> = Lasting::new(
+    || {
+        let h = available().then(|| unsafe { ipd_nv_new(std::ptr::null_mut(), 160, 128, 60, 500) })?;
+        (!h.is_null()).then(|| First(h))
+    },
+    |f| unsafe { ipd_nv_free(f.0) },
+    // (a test program ends with exit(): the library's exit handler hangs when an encoder is still alive or being closed. The host uses _exit)
+    if cfg!(test) { Duration::ZERO } else { Duration::from_secs(10) },
+);
+
+/// Held for as long as there is an NVENC encoder, whoever makes it.
+pub struct Keep(Taken<First>);
+/// None: this driver has no use for us, and only GStreamer's encoder may work.
+pub fn keep() -> Option<Keep> {
+    FIRST.take().map(Keep)
 }
 
 pub fn available() -> bool {
@@ -80,7 +146,7 @@ impl Kept {
 
 pub struct Encoder {
     h: *mut c_void,
-    _slot: Slot, // given back after drop() has closed it
+    _keep: Keep, // let go after drop() has closed the encoder
     w: usize,
     hh: usize,
     config: Option<(Vec<u8>, Vec<u8>)>,
@@ -99,12 +165,24 @@ extern "C" fn collect(ctx: *mut c_void, p: *const u8, n: usize) {
 
 impl Encoder {
     pub fn new(w: u32, h: u32, fps: u32, kbps: u32) -> Option<Encoder> {
-        if !available() {
-            return None;
+        let keep = keep()?;
+        let p = unsafe { ipd_nv_new(keep.0.it.0, w as i32, h as i32, fps as i32, kbps as i32) };
+        (!p.is_null()).then(|| Encoder { h: p, _keep: keep, w: w as usize, hh: h as usize, config: None, kept: Kept::default(), n: 0, key: true, recover: false })
+    }
+}
+
+#[cfg(test)]
+impl Encoder {
+    /// Waits for room: the tests running side by side and a host with a session reach the driver's limit.
+    pub fn when_there_is_room(w: u32, h: u32, fps: u32, kbps: u32) -> Encoder {
+        let t = std::time::Instant::now();
+        loop {
+            if let Some(e) = Encoder::new(w, h, fps, kbps) {
+                return e;
+            }
+            assert!(t.elapsed() < Duration::from_secs(60), "NVENC makes no encoder");
+            std::thread::sleep(Duration::from_millis(200));
         }
-        let slot = Slot::take()?;
-        let p = unsafe { ipd_nv_new(w as i32, h as i32, fps as i32, kbps as i32) };
-        (!p.is_null()).then(|| Encoder { h: p, _slot: slot, w: w as usize, hh: h as usize, config: None, kept: Kept::default(), n: 0, key: true, recover: false })
     }
 }
 
@@ -167,6 +245,58 @@ impl Drop for Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+    #[test]
+    fn it_is_made_once_and_closed_a_while_after_the_last() {
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        static CLOSED: AtomicU32 = AtomicU32::new(0);
+        static IT: Lasting<u32> = Lasting::new(|| Some(MADE.fetch_add(1, SeqCst) + 1), |n| CLOSED.store(n, SeqCst), Duration::from_millis(300));
+        let now = || (MADE.load(SeqCst), CLOSED.load(SeqCst));
+        let wait = |ms| std::thread::sleep(Duration::from_millis(ms));
+        let (a, b) = (IT.take().unwrap(), IT.take().unwrap());
+        drop(a);
+        wait(500);
+        assert_eq!((b.it, now()), (1, (1, 0)), "one still needs it");
+        drop(b);
+        wait(200);
+        let c = IT.take(); // a change of quality
+        wait(300);
+        assert_eq!(now(), (1, 0), "taken again in time");
+        drop(c);
+        wait(500);
+        assert_eq!(now(), (1, 1));
+        drop(IT.take());
+        assert_eq!(now(), (2, 1), "made anew");
+    }
+
+    #[test]
+    fn what_cannot_be_made_is_not_held() {
+        static IT: Lasting<u32> = Lasting::new(|| None, |_| (), Duration::ZERO);
+        assert!(IT.take().is_none());
+        assert_eq!(IT.held().users, 0);
+    }
+
+    fn in_a_thread<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|s| s.spawn(f).join().unwrap())
+    }
+
+    /// The order that crashed libnvcuvid, with the whole process, every time.
+    #[test]
+    fn the_first_encoder_may_be_closed_while_another_lives() {
+        if !available() {
+            return;
+        }
+        let (w, h) = (640, 480);
+        let grey = vec![128u8; w * h * 3 / 2];
+        let new = || in_a_thread(|| Encoder::when_there_is_room(w as u32, h as u32, 60, 2000));
+        let (first, mut second) = (new(), new());
+        in_a_thread(move || drop(first));
+        for _ in 0..3 {
+            in_a_thread(|| (0..60).for_each(|i| assert!(second.encode(&grey, i * 16).is_some())));
+            std::thread::sleep(Duration::from_millis(500)); // it came some time later, in a thread of the library
+        }
+    }
 
     #[test]
     fn the_picture_the_ipad_has_is_never_written_over() {
