@@ -789,6 +789,15 @@ struct PwSource {
 struct IpdPw {
     _p: [u8; 0],
 }
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default)]
+struct IpdPace {
+    next: u64,
+    came: u64,
+    shifted: u64,
+    waiting: u32,
+}
 type EmitFn = extern "C" fn(ctx: *mut std::ffi::c_void, pw: *mut IpdPw, w: i32, h: i32);
 extern "C" {
     fn ipd_pw_start(node: u32, w: i32, h: i32, fps: i32, screen: i32, emit: EmitFn, ctx: *mut std::ffi::c_void, timeout_ms: i32, err: *mut u8, errlen: usize) -> *mut IpdPw;
@@ -796,6 +805,10 @@ extern "C" {
     fn ipd_pw_failed(p: *mut IpdPw) -> i32;
     fn ipd_pw_kick(p: *mut IpdPw);
     fn ipd_pw_cursor_left(p: *mut IpdPw) -> i32;
+    #[cfg(test)]
+    fn ipd_pace_came(p: *mut IpdPace, now: u64, interval: u64) -> u64;
+    #[cfg(test)]
+    fn ipd_pace_sent(p: *mut IpdPace, now: u64, interval: u64);
     #[cfg(test)]
     fn ipd_pw_fits(offset: u64, stride: i64, h: i64, row: u64, size: u64) -> i32;
     fn ipd_pw_compose(p: *mut IpdPw, dst: *mut u8, stride: i32, w: i32, h: i32);
@@ -2213,6 +2226,63 @@ mod keysym_tests {
             assert_eq!((encoders.now(), made.load(Ordering::SeqCst)), (Enc::X264, 3));
             until(&rx, false);
         });
+    }
+
+    /// Changes on the screen (µs) through linux_pw.c's pace, whose timer fires 0.3 ms late: when each picture was sent and which change it showed.
+    fn paced(changes: impl Iterator<Item = u64>) -> Vec<(u64, u64)> {
+        let (t, mut p, mut out) = (1_000_000_000 / 60, IpdPace::default(), Vec::new());
+        let mut timer: Option<u64> = None;
+        let mut last = 0;
+        for c in changes.map(|c| (c + 1_000_000) * 1000).chain([u64::MAX]) {
+            if let Some(at) = timer.filter(|&at| at < c) {
+                out.push((at / 1000, last / 1000));
+                unsafe { ipd_pace_sent(&mut p, at, t) };
+                timer = None;
+            }
+            if c == u64::MAX {
+                break;
+            }
+            last = c;
+            timer = match unsafe { ipd_pace_came(&mut p, c, t) } {
+                0 => {
+                    out.push((c / 1000, c / 1000));
+                    unsafe { ipd_pace_sent(&mut p, c, t) };
+                    None
+                }
+                wait => Some(c + wait + 300_000),
+            };
+        }
+        out
+    }
+
+    /// Seen on 2026-12-25: a video of 60 fps went out with 56-59, and 3 ms later than needed, also over the cable.
+    #[test]
+    fn a_60_hz_screen_loses_no_frame_and_no_time() {
+        let mut x = 7u32;
+        let mut wobble = move |most: u32| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; (x % most) as u64 };
+        for most in [1, 1500, 4000] {
+            let sent = paced((0..3600u64).map(|i| i * 50_000 / 3 + wobble(most)));
+            let late = sent.iter().map(|(at, c)| at - c).sum::<u64>() / sent.len() as u64;
+            println!("wobble {most} µs: {} of 3600, {late} µs late", sent.len());
+            assert!(sent.len() >= 3598 && late < 300, "wobble {most} µs: {} of 3600, {late} µs late", sent.len());
+        }
+        // one late picture must not hold up all that follow
+        let sent = paced((0..600u64).map(|i| i * 50_000 / 3 + if i == 100 { 9_000 } else { 0 }));
+        assert!(sent.len() == 600 && sent[110..].iter().all(|(at, c)| at - c < 1000), "{:?}", &sent[98..112]);
+    }
+
+    #[test]
+    fn a_faster_screen_is_held_to_60_pictures() {
+        for hz in [75, 120, 144, 165, 1000] {
+            let sent = paced((0..hz * 10).map(|i| i * 1_000_000 / hz));
+            assert!((595..=612).contains(&sent.len()), "{hz} Hz: {}", sent.len());
+            assert!(sent.windows(2).all(|w| w[1].0 - w[0].0 >= 4_000), "{hz} Hz: too close together");
+        }
+        let after_a_pause = paced([0, 2_000_000, 2_004_000].into_iter());
+        assert_eq!(after_a_pause.len(), 3, "the last change is never lost");
+        assert_eq!(after_a_pause[1].0, after_a_pause[1].1, "at once");
+        let newer = paced([0, 2_000_000, 2_004_000, 2_016_700].into_iter());
+        assert_eq!((newer.len(), newer[2]), (3, (3_016_700, 3_016_700)), "the newest picture goes, on time");
     }
 
     #[test]

@@ -17,6 +17,36 @@ typedef void (*ipd_emit_fn)(void *ctx, struct ipd_pw *pw, int w, int h);
 #define CURSOR_META_SIZE(w, h) \
     ((int)(sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + (w) * (h) * 4))
 
+// When pictures go: at most one per interval, none held longer than needed.
+struct ipd_pace {
+    uint64_t next;    // the time of the next one, 0 at first
+    uint64_t came;    // the last change on the screen
+    uint64_t shifted; // when the schedule last moved to the changes
+    uint32_t waiting; // changes since the last one sent
+};
+
+// A change at now: how long it has to wait (0: send it now). Up to a quarter of the interval early counts as on time: the
+// screen's own timing wobbles.
+uint64_t ipd_pace_came(struct ipd_pace *p, uint64_t now, uint64_t interval) {
+    p->came = now;
+    p->waiting++;
+    return now + interval / 4 < p->next ? p->next - now : 0;
+}
+
+// One was sent. The next is due an interval after this one was due, not after it went: timers fire late, and that summed up
+// until a picture was overwritten by the one after it (56-59 of 60 a second went out, 2026-12-25). When the only change since
+// the last one had to wait, the screen is no faster than we are, only the schedule lies badly: it moves to the
+// changes, once a second at most (a 75 Hz screen looks the same).
+void ipd_pace_sent(struct ipd_pace *p, uint64_t now, uint64_t interval) {
+    if (p->waiting == 1 && p->came + interval / 4 < p->next && now - p->shifted >= 1000000000ull) {
+        p->next = p->came + interval;
+        p->shifted = now;
+    } else {
+        p->next = (now > p->next + interval ? now : p->next) + interval;
+    }
+    p->waiting = 0;
+}
+
 struct ipd_pw {
     struct pw_thread_loop *loop;
     struct pw_context *context;
@@ -42,6 +72,7 @@ struct ipd_pw {
     size_t cbits_cap;
 
     int dirty;
+    struct ipd_pace pace;
     uint64_t last_emit;
     _Atomic int failed; // written by the PipeWire thread, read by the one that pulls the video
     int state;
@@ -70,6 +101,7 @@ static void emit_now(struct ipd_pw *p, uint64_t now) {
     if (debug()) fprintf(stderr, "pw: emit have=%d cur=%d %d,%d %dx%d\n", p->have_frame, p->cur_visible, p->cx, p->cy, p->cw, p->ch);
     p->dirty = 0;
     p->last_emit = now;
+    ipd_pace_sent(&p->pace, now, p->interval_ns);
     if (p->have_frame && p->emit) p->emit(p->ctx, p, p->w, p->h);
     arm(p, p->idle_ns); // a still screen is re-sent now and then (a requested keyframe needs a frame)
 }
@@ -77,9 +109,9 @@ static void emit_now(struct ipd_pw *p, uint64_t now) {
 // something changed: send it now, or when the frame time since the last one is up
 static void schedule(struct ipd_pw *p) {
     p->dirty = 1;
-    uint64_t now = now_ns(), since = now - p->last_emit;
-    if (since >= p->interval_ns) emit_now(p, now);
-    else arm(p, p->interval_ns - since);
+    uint64_t now = now_ns(), wait = ipd_pace_came(&p->pace, now, p->interval_ns);
+    if (wait) arm(p, wait);
+    else emit_now(p, now);
 }
 
 static void on_timer(void *data, uint64_t expirations) {

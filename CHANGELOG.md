@@ -8,6 +8,11 @@ What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
   bright while a device is shown on. Compiled for both on the Mac and the common part tested there; not run on either yet.
 - **Check for Updates on Linux and Windows.** The same question to GitHub at start and once a day, asked by the system's `curl` (Linux: or `wget`).
   The answer is a notification on Linux and a dialog on Windows, each with the choice of asking daily. `curl` tried on the Mac; not run on either yet.
+- **Fixed: a few frames a second went missing during a video, also over the cable (Linux host).** The host itself left them out: each frame's
+  turn was counted from when the last one went, the timer's delay added up, and now and then a picture was replaced by the next one before it was sent
+  (56-59 of 60 a second in the log). The turns now keep their own beat and move to the screen's. In the test with a 60 Hz screen 3600 of 3600
+  go out instead of 3537, and none waits (8 ms on average before). With the iPad 4 on the cable, the same video: smooth to the eye, latency
+  9.4 ms instead of 13.1.
 - **The host's memory (RAM) no longer grows with every connection (Linux host).** The C library kept freed buffers of whole pictures for each thread:
   213 MB of the host's own after the first connections, 307 after eight more. They go back to the system a second after a session or a
   capture ends (2-7 ms, nobody is watching then). In a test with 12 new captures and 30 new encoders 31 MB were left instead of 268; not measured with the iPad yet.
