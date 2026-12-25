@@ -2,7 +2,40 @@
 
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
+### 2026-12-26
+- **Windows host: the second display runs at 120 Hz, the stream stays at 60.** Windows shows a change there within 8 ms instead of 17. From drawing
+  to sending with the mouse moving: 15 ms at 60 Hz (five runs), 8 at 120 (fifteen; medians 8-17 and 4-11); the graphics card is as busy as before.
+  The driver reads its sizes as it starts: one installed earlier keeps 60 Hz until `--install-display-driver` is run again. Tried with
+  2048x1536 only; the other sizes at 120 Hz and a fresh installation were not.
+- **Over Wi-Fi old frames no longer pile up when the link stops (Windows host; the count is common code).** The iPad 4's Wi-Fi stops for 0.1-0.6 s at a time,
+  between the router and the iPad (pings to the router: 45 ms at most meanwhile); the frames sent into the stop came all at once and were
+  played at double speed. With five frames sent and not shown yet the next one is not encoded, the newest goes after the stop (unshown.rs).
+- **The automatic bitrate over Wi-Fi counts late seconds too (all hosts):** a p95 above 60 ms, without lost frames, holds the cap or takes it a step back.
+  Both together, the same moving pattern: seconds with a p95 above 60 ms 38 of 154 -> 16 of 157, the worst 709 -> 205 ms; the cap stayed at 8-11
+  Mbit/s instead of 11-17. How much each does was not measured.
+- **The iPad 4 with a 60 fps video, five minutes each, from the Windows host:** over the cable no second with a p95 above 60 ms (the worst 41), nothing lost, sound
+  without a gap, latency 12 ms; over Wi-Fi 41 such seconds of 277, 14 frames lost, 14 gaps in the sound, latency 17 ms. The stops are the radio's.
+- **Rejected: the cursor drawn by the iPad, apart from the video** (as OpenDisplay does). It would run ahead of the window it drags, and with
+  the cursor in the video the Mac and Linux hosts do not feel late.
+
 ### 2026-12-25
+- **Windows host: first run on Windows, with the iPad 4 over Wi-Fi.** Pairing by the code, the second display (2048x1536 at 200 %), sound and
+  the return without a code work (Windows 11, RTX 3060 Laptop). `cargo test` and the bench pass there; recovery frames are exact on NVIDIA and AMD.
+- **Windows host: a finished frame no longer waits for the next one.** Waiting for the screen in Desktop Duplication held the lock of the Direct3D
+  device, which the encoder needs to give a frame out. From the screen's change to the frame, one run each on a computer in use: 30 pictures
+  a second 17.3 -> 6.8 ms (p95 37 -> 14), 60: 18.4 -> 12.9 (p95 31 -> 19). Rare peaks of 60-100 ms are left. To measure:
+  `cargo test --release where_the_time_goes -- --ignored --nocapture`.
+- **Windows host: the pictures of the screen set the beat, not the mouse.** A mouse reports hundreds of times a second, and its moves started frames
+  by the host's own clock: the picture under the pointer was up to a whole frame old. Now a picture goes as it comes and takes the pointer
+  along. On the second display with the mouse moving, from drawing to sending: 22 -> 15 ms (medians of five 4-second runs each, 17-25 before, 4-18
+  after). Two runs of twelve moved unevenly, in the one looked at Windows itself showed the pictures 3-36 ms apart. The log's latency now counts from
+  the picture, not from the pointer's last move, and every 10 s a "capture:" line tells how many pictures went and how old. To measure:
+  `cargo test --release the_picture_keeps_up_with_the_mouse -- --ignored --nocapture`.
+- **Windows host: the choice of the screen to mirror, and turned screens.** The menu lists the screens, the choice is kept, and the main one takes
+  over when the chosen one goes. Turning is tested on the graphics card only; neither was tried with a second or a turned screen.
+- **The log says how loud the captured sound is** ("peak -5 dB", "silent"): packets go out for silence too.
+- **Fixed on Windows:** the host's clock is the one Windows stamps pictures with, so the time in capture counts; `--test-picture` no longer
+  depends on the display driver.
 - **The Mac's new menu on Linux and Windows,** from one description (`platform/menu.rs`): "Devices connected: N", "Show On…" with Disconnect after a
   question and a click that brings back a device resting on the cable, "Sound…", "Display Mode…", "device" where it said "iPad". The icon is
   bright while a device is shown on. Compiled for both on the Mac and the common part tested there; not run on either yet.

@@ -1,6 +1,7 @@
 //! The computer's own screen as NV12 pictures of the stream's size: Desktop Duplication, the mouse pointer drawn in
 //! (windows_cursor.rs), scaled and converted by the graphics card's video processor.
-use super::windows_cursor::{self as cursor, Kind, Shape};
+use super::windows_cursor::{self as cursor, Kind, Shape, Turn};
+use super::windows::{counter_us, now_us};
 use super::windows_display::is_virtual;
 use anyhow::{anyhow, bail, Context, Result};
 use std::mem::ManuallyDrop;
@@ -25,7 +26,7 @@ pub struct Output {
     /// its upper left corner on the desktop
     pub at: (i32, i32),
     pub size: (u32, u32),
-    rotated: bool,
+    pub turn: Turn,
 }
 
 /// The screen of that name (\\.\DISPLAY5); None: the computer's main one (at 0, 0), or the first there is, the
@@ -51,7 +52,12 @@ pub fn output(name: Option<&str>) -> Result<Output> {
                 name: wide(&d.DeviceName),
                 at: (r.left, r.top),
                 size: ((r.right - r.left) as u32, (r.bottom - r.top) as u32),
-                rotated: !matches!(d.Rotation, DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED),
+                turn: match d.Rotation {
+                    DXGI_MODE_ROTATION_ROTATE90 => Turn::Right,
+                    DXGI_MODE_ROTATION_ROTATE180 => Turn::Half,
+                    DXGI_MODE_ROTATION_ROTATE270 => Turn::Left,
+                    _ => Turn::No,
+                },
             };
             match name {
                 Some(n) if n == found.name => return Ok(found),
@@ -117,12 +123,18 @@ pub enum Got {
 pub struct Screen {
     gpu: Gpu,
     dup: IDXGIOutputDuplication,
+    /// as it stands on the desktop; the pictures are the panel's (turn)
     pub size: (u32, u32),
+    pub turn: Turn,
     /// the screen without the pointer; pointer moves need it again
     clean: ID3D11Texture2D,
     /// with the pointer: what goes out
     shown: ID3D11Texture2D,
     has_picture: bool,
+    /// when the screen or the pointer last changed (now_us)
+    changed_us: u64,
+    /// the pictures that came since `new_picture` was asked: how many and when the last one was shown
+    fresh: Option<(u64, u32)>,
     pointer: Option<Shape>,
     at: (i32, i32),
     visible: bool,
@@ -132,18 +144,23 @@ pub struct Screen {
 
 impl Screen {
     pub fn open(gpu: &Gpu, o: &Output) -> Result<Screen> {
-        if o.rotated {
-            bail!("{} is turned (portrait): not supported yet", o.name);
-        }
         let dup = unsafe { o.output.DuplicateOutput(&gpu.device) }.context("Desktop Duplication")?;
-        let mode = unsafe { dup.GetDesc() }.ModeDesc;
-        let size = (mode.Width, mode.Height);
-        let picture = || gpu.texture(size, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_FLAG(0));
-        Ok(Screen { gpu: gpu.clone(), dup, size, clean: picture()?, shown: picture()?, has_picture: false, pointer: None, at: (0, 0), visible: false, under: None })
+        let (size, turn) = (o.size, o.turn);
+        let picture = || gpu.texture(turn.size(size), DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_FLAG(0));
+        Ok(Screen { gpu: gpu.clone(), dup, size, turn, clean: picture()?, shown: picture()?, has_picture: false, changed_us: 0, fresh: None, pointer: None, at: (0, 0), visible: false, under: None })
     }
 
     pub fn has_picture(&self) -> bool {
         self.has_picture
+    }
+
+    pub fn changed_us(&self) -> u64 {
+        self.changed_us
+    }
+
+    /// The screen's new picture since the last call: when it was shown, and how many there were.
+    pub fn new_picture(&mut self) -> Option<(u64, u32)> {
+        self.fresh.take()
     }
 
     /// Waits up to `ms` for the screen or the pointer to change.
@@ -172,6 +189,10 @@ impl Screen {
             unsafe { self.gpu.ctx.CopyResource(&self.clean, &p.cast::<ID3D11Texture2D>()?) };
             self.has_picture = true;
             change = true;
+            let (now, shown) = (now_us(), counter_us(info.LastPresentTime));
+            // a picture shown long ago (the first one) counts from now
+            let at = if info.LastPresentTime > 0 && shown <= now && now - shown < 1_000_000 { shown } else { now };
+            self.fresh = Some((at, info.AccumulatedFrames.max(1)));
         }
         if info.LastMouseUpdateTime != 0 {
             let p = info.PointerPosition;
@@ -192,6 +213,12 @@ impl Screen {
             self.pointer = Some(Shape { kind, width: s.Width as usize, height: height as usize, pitch: s.Pitch as usize, data });
             change |= self.visible;
         }
+        if change {
+            let t = info.LastPresentTime.max(info.LastMouseUpdateTime);
+            let now = now_us();
+            // a picture shown long ago (the first one) counts from now
+            self.changed_us = Some(counter_us(t)).filter(|&c| t > 0 && c <= now && now - c < 1_000_000).unwrap_or(now);
+        }
         Ok(change)
     }
 
@@ -202,7 +229,8 @@ impl Screen {
         let Some(shape) = self.pointer.as_ref().filter(|_| self.visible) else { return Ok(&self.shown) };
         let (x, y) = self.at;
         let Some((l, t, r, b)) = cursor::on_screen(shape, x, y, self.size.0, self.size.1) else { return Ok(&self.shown) };
-        let (w, h) = (r - l, b - t);
+        let (cl, ct, cr, cb) = self.turn.captured((l, t, r, b), self.size);
+        let (w, h) = (cr - cl, cb - ct);
         if self.under.as_ref().is_none_or(|(_, s)| s.0 < w || s.1 < h) {
             let s = (w.next_power_of_two().max(64), h.next_power_of_two().max(64));
             self.under = Some((self.gpu.texture(s, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_STAGING, D3D11_BIND_FLAG(0), D3D11_CPU_ACCESS_READ)?, s));
@@ -210,7 +238,7 @@ impl Screen {
         let Some((under, _)) = &self.under else { return Ok(&self.shown) };
         let line = w as usize * 4;
         let mut px = vec![0u8; line * h as usize];
-        let part = D3D11_BOX { left: l, top: t, front: 0, right: r, bottom: b, back: 1 };
+        let part = D3D11_BOX { left: cl, top: ct, front: 0, right: cr, bottom: cb, back: 1 };
         unsafe {
             ctx.CopySubresourceRegion(under, 0, 0, 0, 0, &self.clean, 0, Some(&part));
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
@@ -221,13 +249,30 @@ impl Screen {
             }
             ctx.Unmap(under, 0);
         }
-        cursor::draw(shape, &mut px, w as usize, (l as i32 - x) as usize, (t as i32 - y) as usize);
+        cursor::draw(shape, &mut px, w as usize, (l as i32 - x) as usize, (t as i32 - y) as usize, self.turn);
         unsafe { ctx.UpdateSubresource(&self.shown, 0, Some(&part), px.as_ptr().cast(), line as u32, 0) };
         Ok(&self.shown)
     }
 
     pub fn shown(&self) -> &ID3D11Texture2D {
         &self.shown
+    }
+}
+
+#[cfg(test)]
+impl Screen {
+    /// The number a test window wrote at (x, y): 16 blocks of 16 pixels, white for 1.
+    pub fn read_tag(&self, x: u32, y: u32) -> Option<u32> {
+        let t = self.gpu.texture((256, 1), DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_STAGING, D3D11_BIND_FLAG(0), D3D11_CPU_ACCESS_READ).ok()?;
+        let part = D3D11_BOX { left: x, top: y + 8, front: 0, right: x + 256, bottom: y + 9, back: 1 };
+        unsafe {
+            self.gpu.ctx.CopySubresourceRegion(&t, 0, 0, 0, 0, &self.clean, 0, Some(&part));
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            self.gpu.ctx.Map(&t, 0, D3D11_MAP_READ, 0, Some(&mut m)).ok()?;
+            let n = (0..16).fold(0, |n, i| n | ((*m.pData.cast::<u8>().add((i * 16 + 8) * 4) > 128) as u32) << i);
+            self.gpu.ctx.Unmap(&t, 0);
+            Some(n)
+        }
     }
 }
 
@@ -247,6 +292,7 @@ fn fitted(from: (u32, u32), to: (u32, u32)) -> RECT {
 const POOL: usize = 6;
 
 pub struct Converter {
+    ctx: ID3D11DeviceContext,
     video: ID3D11VideoContext1,
     processor: ID3D11VideoProcessor,
     input: ID3D11VideoProcessorInputView,
@@ -256,14 +302,19 @@ pub struct Converter {
 
 impl Converter {
     pub fn new(gpu: &Gpu, screen: &Screen, size: (u32, u32), fps: u32) -> Result<Converter> {
+        Self::of(gpu, screen.shown(), screen.size, screen.turn, size, fps)
+    }
+
+    /// From the panel's picture `shown` of a screen that is `from` on the desktop.
+    fn of(gpu: &Gpu, shown: &ID3D11Texture2D, from: (u32, u32), turn: Turn, size: (u32, u32), fps: u32) -> Result<Converter> {
         let device: ID3D11VideoDevice = gpu.device.cast().context("no video processing on this graphics card")?;
         let video: ID3D11VideoContext1 = gpu.ctx.cast()?;
         let rate = DXGI_RATIONAL { Numerator: fps, Denominator: 1 };
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: rate,
-            InputWidth: screen.size.0,
-            InputHeight: screen.size.1,
+            InputWidth: turn.size(from).0,
+            InputHeight: turn.size(from).1,
             OutputFrameRate: rate,
             OutputWidth: size.0,
             OutputHeight: size.1,
@@ -273,8 +324,8 @@ impl Converter {
             let kinds = device.CreateVideoProcessorEnumerator(&desc).context("video processor")?;
             let processor = device.CreateVideoProcessor(&kinds, 0).context("video processor")?;
             let mut input = None;
-            let from = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC { FourCC: 0, ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D, ..Default::default() };
-            device.CreateVideoProcessorInputView(screen.shown(), &kinds, &from, Some(&mut input)).context("the screen as video input")?;
+            let view = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC { FourCC: 0, ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D, ..Default::default() };
+            device.CreateVideoProcessorInputView(shown, &kinds, &view, Some(&mut input)).context("the screen as video input")?;
             let mut pool = Vec::new();
             for _ in 0..POOL {
                 let t = gpu.texture(size, DXGI_FORMAT_NV12, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_FLAG(0))?;
@@ -284,14 +335,27 @@ impl Converter {
                 pool.push((t, view.context("no output view")?));
             }
             let whole = RECT { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 };
-            let place = fitted(screen.size, size);
+            let place = fitted(from, size);
             video.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             video.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false); // no "enhancing" by the driver
+            if turn != Turn::No {
+                let mut can = D3D11_VIDEO_PROCESSOR_CAPS::default();
+                kinds.GetVideoProcessorCaps(&mut can)?;
+                if can.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION.0 as u32 == 0 {
+                    bail!("this graphics card does not turn pictures: a turned screen cannot be shown");
+                }
+                let by = match turn {
+                    Turn::Right => D3D11_VIDEO_PROCESSOR_ROTATION_90,
+                    Turn::Half => D3D11_VIDEO_PROCESSOR_ROTATION_180,
+                    _ => D3D11_VIDEO_PROCESSOR_ROTATION_270,
+                };
+                video.VideoProcessorSetStreamRotation(&processor, 0, true, by);
+            }
             video.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&place));
             video.VideoProcessorSetOutputTargetRect(&processor, true, Some(&whole));
             video.VideoProcessorSetStreamColorSpace1(&processor, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
             video.VideoProcessorSetOutputColorSpace1(&processor, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
-            Ok(Converter { video, processor, input: input.context("no input view")?, pool, next: 0 })
+            Ok(Converter { ctx: gpu.ctx.clone(), video, processor, input: input.context("no input view")?, pool, next: 0 })
         }
     }
 
@@ -303,6 +367,8 @@ impl Converter {
         let done = unsafe { self.video.VideoProcessorBlt(&self.processor, view, 0, std::slice::from_ref(&stream)) };
         unsafe { ManuallyDrop::drop(&mut stream.pInputSurface) };
         done.context("scaling the picture")?;
+        // to the graphics card now, not when Direct3D has gathered enough: the encoder waits for this picture
+        unsafe { self.ctx.Flush() };
         Ok(texture.clone())
     }
 }
@@ -310,6 +376,45 @@ impl Converter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The graphics card turns a picture the way Windows does, without turning the real screen:
+    ///   cargo test a_turned_screen_comes_out_upright -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs a real graphics card"]
+    fn a_turned_screen_comes_out_upright() {
+        let o = output(None).unwrap();
+        let gpu = Gpu::on(&o).unwrap();
+        // the desktop is 320 × 480: its quarters black, dark, light, white
+        let (desk, grey) = ((320u32, 480u32), [0u8, 80, 160, 255]);
+        for turn in [Turn::No, Turn::Right, Turn::Half, Turn::Left] {
+            let (w, h) = turn.size(desk);
+            let shown = gpu.texture((w, h), DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_FLAG(0)).unwrap();
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            for (i, g) in grey.iter().enumerate() {
+                let (x, y) = (i as u32 % 2 * 160, i as u32 / 2 * 240);
+                let (l, t, r, b) = turn.captured((x, y, x + 160, y + 240), desk);
+                for row in t..b {
+                    px[((row * w + l) * 4) as usize..((row * w + r) * 4) as usize].fill(*g);
+                }
+            }
+            unsafe { gpu.ctx.UpdateSubresource(&shown, 0, None, px.as_ptr().cast(), w * 4, 0) };
+            let nv12 = Converter::of(&gpu, &shown, desk, turn, desk, 60).unwrap().convert().unwrap();
+            let copy = gpu.texture(desk, DXGI_FORMAT_NV12, D3D11_USAGE_STAGING, D3D11_BIND_FLAG(0), D3D11_CPU_ACCESS_READ).unwrap();
+            let got: Vec<u8> = unsafe {
+                gpu.ctx.CopyResource(&copy, &nv12);
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                gpu.ctx.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+                let at = |x: usize, y: usize| *m.pData.cast::<u8>().add(y * m.RowPitch as usize + x);
+                let v = vec![at(80, 120), at(240, 120), at(80, 360), at(240, 360)];
+                gpu.ctx.Unmap(&copy, 0);
+                v
+            };
+            println!("{turn:?}: {got:?}");
+            for (g, y) in grey.iter().zip(&got) {
+                assert!((16 + *g as i32 * 219 / 255 - *y as i32).abs() <= 3, "{turn:?}: {got:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_screen_is_fitted_whole_and_centred() {

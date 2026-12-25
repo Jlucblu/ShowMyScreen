@@ -1,4 +1,5 @@
 //! Platform adapters: virtual display, capture + hardware H.264 encoding, input.
+use crate::unshown::Unshown;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
@@ -88,11 +89,24 @@ pub struct Sink {
     tx: Mutex<Option<SyncSender<Event>>>,
     /// set when a frame had to be dropped
     pub overflow: AtomicBool,
+    unshown: Mutex<Arc<Unshown>>,
 }
 
 impl Sink {
     pub fn new() -> Self {
-        Sink { tx: Mutex::new(None), overflow: AtomicBool::new(false) }
+        Sink { tx: Mutex::new(None), overflow: AtomicBool::new(false), unshown: Mutex::default() }
+    }
+    /// A session begins: its count of the frames on their way.
+    pub fn count_unshown(&self, on: bool) -> Arc<Unshown> {
+        let u = Arc::new(Unshown::new(on));
+        *self.unshown.lock().unwrap_or_else(|e| e.into_inner()) = u.clone();
+        u
+    }
+    /// Whether the link takes another frame, or old ones still wait on it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn room(&self, now_us: u64) -> bool {
+        let u = self.unshown.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        u.room(now_us)
     }
     pub fn attach(&self, tx: SyncSender<Event>) {
         self.overflow.store(false, Ordering::SeqCst);
@@ -246,7 +260,7 @@ pub trait Stream: Send + Sync + crate::keys::Keys {
 }
 
 /// A screen of the computer that can be mirrored.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct MirrorScreen {
     pub id: u32,
@@ -256,7 +270,7 @@ pub struct MirrorScreen {
 }
 
 /// The screen to mirror: the chosen one while it is connected, otherwise the main one. 0: none.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub fn pick_screen(screens: &[MirrorScreen], chosen: &str) -> u32 {
     let by = |f: &dyn Fn(&MirrorScreen) -> bool| screens.iter().find(|s| f(s));
     by(&|s| !chosen.is_empty() && s.key == chosen).or_else(|| by(&|s| s.main)).or(screens.first()).map_or(0, |s| s.id)
@@ -374,6 +388,9 @@ pub fn mirror_shape() -> Option<(f64, f64)> {
 
 /// Whether this computer can give the iPad a display of its own; if not, it shows the computer's screen.
 pub fn has_second_display() -> bool {
+    if testing() {
+        return true; // the made-up picture, whatever this computer has
+    }
     #[cfg(windows)]
     return windows::has_second_display();
     #[cfg(not(windows))]

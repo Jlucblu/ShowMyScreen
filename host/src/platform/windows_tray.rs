@@ -102,8 +102,22 @@ mod system {
             second: crate::platform::has_second_display(),
             log: windows_app::has_log(),
             login: windows_app::opens_at_login(),
-            ..menu::view(&lock(&FOUND)) // its one screen: the main one only is mirrored (windows_capture.rs)
+            screens: screens(),
+            ..menu::view(&lock(&FOUND))
         }
+    }
+
+    /// The computer's own screens; the one mirroring shows (or would show) is marked.
+    fn screens() -> Vec<menu::Screen> {
+        let own = crate::platform::windows_display::own_screens();
+        let shown = crate::platform::windows::mirror_target();
+        own.into_iter()
+            .map(|s| {
+                let number = s.device.trim_start_matches(|c: char| !c.is_ascii_digit());
+                let name = if !s.label.is_empty() { s.label } else if russian() { format!("Экран {number}") } else { format!("Screen {number}") };
+                menu::Screen { shown: shown.as_ref() == Some(&s.device), key: s.key, name }
+            })
+            .collect()
     }
 
     /// Looks for iPads, at most every five seconds; the open menu's list takes them when the pointer comes to it.

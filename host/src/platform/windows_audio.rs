@@ -348,6 +348,7 @@ mod system {
     mod tests {
         use super::*;
         use ::windows::core::PCWSTR;
+        use ::windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 
         /// A quiet 440 Hz tone, 0.1 s of it to be repeated, as a WAV file.
         fn tone() -> Vec<u8> {
@@ -369,6 +370,59 @@ mod system {
             f
         }
 
+        /// How loud a process is at the output, by Windows' own account.
+        fn level_of(process: u32, output: &str) -> f32 {
+            unsafe {
+                let m: IAudioSessionManager2 = devices().unwrap().GetDevice(&HSTRING::from(output)).unwrap().Activate(CLSCTX_ALL, None).unwrap();
+                let all = m.GetSessionEnumerator().unwrap();
+                (0..all.GetCount().unwrap())
+                    .filter_map(|i| all.GetSession(i).ok()?.cast::<IAudioSessionControl2>().ok())
+                    .filter(|s| s.GetProcessId().is_ok_and(|p| p == process))
+                    .filter_map(|s| s.cast::<IAudioMeterInformation>().ok()?.GetPeakValue().ok())
+                    .fold(0.0, f32::max)
+            }
+        }
+
+        /// Whether the start of a sound is missed: the capture runs already, the tone starts after silence, twice.
+        /// An antivirus that guards the sound (Kaspersky, 2026-12-25) held the first one back for 2-6 s in every other run.
+        ///   cargo test the_start_of_a_sound_is_taken -- --ignored --nocapture
+        #[test]
+        #[ignore = "plays a tone"]
+        fn the_start_of_a_sound_is_taken() {
+            let output = default_output().expect("an output");
+            assert!(!is_muted(&output).unwrap(), "turn the sound on first");
+            // this very process plays the tone (a program it started would be left out with it): leave out another one
+            let mut other = std::process::Command::new("ping").args(["-n", "40", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+            let (tx, rx) = std::sync::mpsc::sync_channel::<AudioPacket>(4096);
+            let a = start_except(other.id(), false, tx).unwrap();
+            let wav = tone();
+            let mut late = Vec::new();
+            for round in 1..=2 {
+                std::thread::sleep(Duration::from_secs(2));
+                while rx.try_recv().is_ok() {}
+                let asked = Instant::now();
+                assert!(unsafe { PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_LOOP) }.as_bool());
+                let (mut played, mut taken) = (None, None);
+                while (played.is_none() || taken.is_none()) && asked.elapsed() < Duration::from_secs(10) {
+                    if level_of(std::process::id(), &output) > 0.005 {
+                        played.get_or_insert(asked.elapsed().as_millis());
+                    }
+                    while let Ok(p) = rx.try_recv() {
+                        if p.pcm.as_chunks::<2>().0.iter().any(|s| i16::from_le_bytes(*s).unsigned_abs() > 100) {
+                            taken.get_or_insert(asked.elapsed().as_millis());
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let _ = unsafe { PlaySoundW(PCWSTR::null(), None, SND_ASYNC) };
+                println!("round {round}: at the output after {played:?} ms, taken after {taken:?} ms");
+                late.push(played.zip(taken).map(|(p, t)| t.saturating_sub(p)));
+            }
+            drop(a);
+            let _ = other.kill();
+            assert!(late.iter().all(|l| l.is_some_and(|ms| ms < 300)), "late by {late:?} ms");
+        }
+
         /// The real sound, without an iPad (on the Windows machine, the sound on, no host running). A quiet tone is heard for a
         /// second, then it must go on for us while the speakers are silent:
         ///   cargo test the_sound_is_taken_while_the_speakers_are_silent -- --ignored --nocapture
@@ -383,16 +437,33 @@ mod system {
             assert!(unsafe { PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_LOOP) }.as_bool());
             let (tx, rx) = std::sync::mpsc::sync_channel::<AudioPacket>(64);
             let a = start_except(other.id(), false, tx).unwrap();
+            // the usual peak of a packet: the tone's, whatever else the computer plays for a moment
             let peak = |what: &str| {
-                let (mut top, mut n, end) = (0, 0, Instant::now() + Duration::from_secs(1));
+                let (mut tops, end) = (Vec::new(), Instant::now() + Duration::from_secs(1));
                 while let Ok(p) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                    n += 1;
-                    top = p.pcm.as_chunks::<2>().0.iter().map(|s| i16::from_le_bytes(*s).unsigned_abs()).max().unwrap_or(0).max(top);
+                    tops.push(p.pcm.as_chunks::<2>().0.iter().map(|s| i16::from_le_bytes(*s).unsigned_abs()).max().unwrap_or(0));
                 }
-                println!("{what}: {n} packets in a second (200 expected), peak {top}");
+                tops.sort_unstable();
+                let top = tops.get(tops.len() / 2).copied().unwrap_or(0);
+                println!("{what}: {} packets in a second (200 expected), peak {top}", tops.len());
                 top
             };
-            peak("starting");
+            // an output that slept (Bluetooth, power saving) takes seconds to start playing
+            let meter: IAudioMeterInformation = unsafe { devices().unwrap().GetDevice(&HSTRING::from(&output)).unwrap().Activate(CLSCTX_ALL, None) }.unwrap();
+            let (asked, mut played, mut taken) = (Instant::now(), None, None);
+            while played.is_none() || taken.is_none() {
+                assert!(asked.elapsed() < Duration::from_secs(12), "after 12 s: at the output {played:?}, taken {taken:?}");
+                if unsafe { meter.GetPeakValue() }.unwrap() > 0.005 {
+                    played.get_or_insert(asked.elapsed());
+                }
+                while let Ok(p) = rx.try_recv() {
+                    if p.pcm.as_chunks::<2>().0.iter().any(|s| i16::from_le_bytes(*s).unsigned_abs() > 100) {
+                        taken.get_or_insert(asked.elapsed());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            println!("the tone at the output after {played:?}, taken after {taken:?}");
             let heard = peak("speakers on");
             a.set_local_muted(true);
             std::thread::sleep(Duration::from_millis(300));

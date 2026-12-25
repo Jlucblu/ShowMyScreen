@@ -23,6 +23,7 @@ mod secure;
 mod session;
 mod test_loss;
 mod udp;
+mod unshown;
 mod updates;
 mod usbmux;
 

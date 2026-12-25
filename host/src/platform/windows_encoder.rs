@@ -24,6 +24,8 @@ struct Shared {
     more: Condvar,
     failed: Mutex<Option<String>>,
     last_bytes: AtomicUsize,
+    /// pictures handed over whose frames have not come out yet
+    inside: AtomicUsize,
     /// the frames kept for after a loss
     refs: Mutex<Refs>,
     /// a recovery frame came out as an ordinary one: only a keyframe helps now
@@ -240,8 +242,14 @@ impl Encoder {
                 let mut n = self.shared.wanted();
                 *n = n.saturating_sub(1);
             }
+            self.shared.inside.fetch_add(1, Ordering::SeqCst); // before: its frame may come at once
             self.transform.ProcessInput(0, &sample, 0).context("encoding")
         }
+    }
+
+    /// Whether a frame is still being made.
+    pub fn working(&self) -> bool {
+        self.shared.inside.load(Ordering::SeqCst) > 0
     }
 
     pub fn set_bitrate(&self, kbps: u32) {
@@ -284,6 +292,7 @@ fn take_events(events: &IMFMediaEventGenerator, transform: &IMFTransform, shared
             shared.more.notify_all();
         } else if kind == METransformHaveOutput.0 {
             if let Some(f) = take_frame(transform)? {
+                let _ = shared.inside.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
                 forward(transform, shared, sink, &mut config, &f);
             }
         } else if kind == MEError.0 {

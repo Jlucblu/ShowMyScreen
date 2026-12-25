@@ -11,11 +11,15 @@ pub const MODES: [(u32, u32); 21] = [
     (2266, 1488), (1600, 1200), (1280, 960), (1920, 1080), (2560, 1600),
 ];
 
+/// How often Windows shows a new picture there, the first the driver offers. The stream stays at 60 a second: twice
+/// as often only means that a change waits half as long to be shown, and so to be captured.
+const RATES: [u32; 2] = [120, 60];
+
 /// The driver's own settings file with our sizes in place of its.
 pub fn with_modes(xml: &str) -> Option<String> {
     let modes: String = MODES
         .iter()
-        .map(|(w, h)| format!("\r\n        <resolution><width>{w}</width><height>{h}</height><refresh_rate>60</refresh_rate></resolution>"))
+        .flat_map(|(w, h)| RATES.map(|r| format!("\r\n        <resolution><width>{w}</width><height>{h}</height><refresh_rate>{r}</refresh_rate></resolution>")))
         .collect();
     let xml = replace_inside(xml, "resolutions", &format!("{modes}\r\n    "))?;
     replace_inside(&xml, "global", "") // more refresh rates for each size
@@ -159,9 +163,15 @@ mod system {
         m.Anonymous1.Anonymous2.dmPosition = POINTL { x, y };
         if w > 0 {
             m.dmFields |= DM_DISPLAYFREQUENCY;
-            m.dmDisplayFrequency = 60;
         }
-        let asked = unsafe { ChangeDisplaySettingsExW(&HSTRING::from(name), Some(&m), None, CDS_UPDATEREGISTRY | CDS_NORESET, None) };
+        let mut asked = DISP_CHANGE_SUCCESSFUL;
+        for rate in RATES {
+            m.dmDisplayFrequency = rate; // not looked at when it goes off the desktop
+            asked = unsafe { ChangeDisplaySettingsExW(&HSTRING::from(name), Some(&m), None, CDS_UPDATEREGISTRY | CDS_NORESET, None) };
+            if asked == DISP_CHANGE_SUCCESSFUL {
+                break; // a driver installed before 2026-12-26 offers 60 only
+            }
+        }
         if asked != DISP_CHANGE_SUCCESSFUL {
             bail!("Windows refused {w}x{h} for {name} ({})", asked.0);
         }
@@ -211,7 +221,8 @@ mod system {
         let percent = kept.map_or(if hidpi { 200 } else { 100 }, |k| k.1);
         set_scale(&name, percent);
         let (x, y, w, h) = mode_of(&name, ENUM_CURRENT_SETTINGS).map_or((at.0, at.1, size.0 as i32, size.1 as i32), |m| rect(&m));
-        let got = format!("{name} {w}x{h} at {x},{y}, scale {}", scale_of(&name).map_or("unknown".into(), |p| format!("{p} %")));
+        let rate = mode_of(&name, ENUM_CURRENT_SETTINGS).map_or(0, |m| m.dmDisplayFrequency);
+        let got = format!("{name} {w}x{h} {rate} Hz at {x},{y}, scale {}", scale_of(&name).map_or("unknown".into(), |p| format!("{p} %")));
         Ok((name, got))
     }
 
@@ -249,6 +260,37 @@ mod system {
         }
     }
 
+    /// One of the computer's own screens.
+    pub struct Own {
+        /// \\.\DISPLAY1; it may change with the layout
+        pub device: String,
+        /// the monitor and its port, the same after a restart
+        pub key: String,
+        /// as Windows' settings call it; empty: a built-in panel that has no name
+        pub label: String,
+        pub main: bool,
+    }
+
+    /// The screens on the desktop without the driver's; of screens that show the same only the first.
+    pub fn own_screens() -> Vec<Own> {
+        let mut out: Vec<Own> = Vec::new();
+        for p in active_paths() {
+            let Some(device) = source_name(p.sourceInfo.adapterId, p.sourceInfo.id) else { continue };
+            if out.iter().any(|o| o.device == device) || is_virtual(&device) {
+                continue;
+            }
+            let mut t = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            t.header = header(DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME.0, size_of_val(&t), p.targetInfo.adapterId, p.targetInfo.id);
+            let (key, label) = match unsafe { DisplayConfigGetDeviceInfo(&mut t.header) } {
+                0 => (wide(&t.monitorDevicePath), wide(&t.monitorFriendlyDeviceName)),
+                _ => Default::default(),
+            };
+            let main = mode_of(&device, ENUM_CURRENT_SETTINGS).is_some_and(|m| matches!(rect(&m), (0, 0, ..)));
+            out.push(Own { key: if key.is_empty() { device.clone() } else { key }, device, label, main });
+        }
+        out
+    }
+
     // ---------- the scale: what Windows' own settings use; not documented, known since Windows 10 ----------
 
     #[repr(C)]
@@ -265,22 +307,29 @@ mod system {
         step: i32,
     }
 
-    /// The display as the display configuration names it.
-    fn source_of(name: &str) -> Option<(LUID, u32)> {
+    fn active_paths() -> Vec<DISPLAYCONFIG_PATH_INFO> {
         let (mut np, mut nm) = (0, 0);
         if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) } != ERROR_SUCCESS {
-            return None;
+            return Vec::new();
         }
         let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
         let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
         if unsafe { QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None) } != ERROR_SUCCESS {
-            return None;
+            return Vec::new();
         }
-        paths.iter().take(np as usize).map(|p| (p.sourceInfo.adapterId, p.sourceInfo.id)).find(|&(adapter, id)| {
-            let mut s = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-            s.header = header(DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME.0, size_of_val(&s), adapter, id);
-            unsafe { DisplayConfigGetDeviceInfo(&mut s.header) == 0 && wide(&s.viewGdiDeviceName) == name }
-        })
+        paths.truncate(np as usize);
+        paths
+    }
+
+    fn source_name(adapter: LUID, id: u32) -> Option<String> {
+        let mut s = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+        s.header = header(DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME.0, size_of_val(&s), adapter, id);
+        (unsafe { DisplayConfigGetDeviceInfo(&mut s.header) } == 0).then(|| wide(&s.viewGdiDeviceName))
+    }
+
+    /// The display as the display configuration names it.
+    fn source_of(name: &str) -> Option<(LUID, u32)> {
+        active_paths().iter().map(|p| (p.sourceInfo.adapterId, p.sourceInfo.id)).find(|&(adapter, id)| source_name(adapter, id).as_deref() == Some(name))
     }
 
     fn header(kind: i32, size: usize, adapter: LUID, id: u32) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -484,8 +533,9 @@ mod tests {
     #[test]
     fn the_drivers_settings_get_our_sizes_and_keep_the_rest() {
         let x = with_modes(XML).unwrap();
-        assert_eq!(x.matches("<resolution>").count(), MODES.len());
+        assert_eq!(x.matches("<resolution>").count(), MODES.len() * RATES.len());
         assert!(x.contains("<width>2048</width><height>1536</height><refresh_rate>60</refresh_rate>"));
+        assert!(x.contains("<width>2048</width><height>1536</height><refresh_rate>120</refresh_rate>"));
         assert!(x.contains("<global></global>") && !x.contains("240") && !x.contains(">1920</width></resolution></resolutions>"));
         assert!(x.contains("<count>1</count>") && x.contains("<auto_resolutions><enabled>false</enabled></auto_resolutions>"));
         assert_eq!(with_modes(&x).as_deref(), Some(&*x), "a second time changes nothing");

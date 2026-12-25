@@ -173,6 +173,9 @@ impl RateControl {
     /// median RTT this far above the baseline is a queue; with a p95 above `congested_ms` a smaller rise is
     const QUEUE_MS: f64 = 40.0;
     const SLOW_QUEUE_MS: f64 = 15.0;
+    /// a p95 above this counts against the automatic cap, not against the rate: the iPad 4 at 17-20 Mbit/s had it in
+    /// every fourth second, at 8-14 in every tenth (2026-12-25), with the pings between the stops as fast as ever
+    const SPIKE_MS: f64 = 60.0;
     /// lost frames in at least LOSS_SECS of the last LOSS_WINDOW seconds cost a mild cut
     const LOSS_WINDOW: usize = 8;
     const LOSS_SECS: usize = 4;
@@ -235,7 +238,8 @@ impl RateControl {
         let judged = self.judge(w);
         if let Some(auto) = self.auto.as_mut() {
             match judged {
-                Some(bad) => auto.second(w.kbps, bad),
+                // single late seconds are ordinary; several mean that the link stops more often under this stream
+                Some(bad) => auto.second(w.kbps, bad || (self.wifi && w.p95_ms > Self::SPIKE_MS)),
                 None => auto.idle(),
             }
             self.max = auto.cap();
@@ -394,6 +398,8 @@ fn median_ms(v: &mut Vec<u64>) -> f64 {
 #[derive(Default)]
 struct Stats {
     inflight: HashMap<u32, u64>,
+    /// tells the capture when the link has stopped
+    on_the_way: std::sync::Arc<crate::unshown::Unshown>,
     rtt_us: u64,
     /// every RTT measured in this window, µs
     rtts: Vec<u64>,
@@ -429,6 +435,8 @@ struct Stats {
     test_loss: crate::test_loss::TestLoss,
     /// audio bytes sent in this window (the host log shows the real audio bitrate)
     audio_bytes: u64,
+    /// the loudest captured sample in this window: packets go out for silence as well
+    audio_peak: u16,
     /// when a frame or an audio packet last went to the client (pings fill only the gaps)
     last_media_us: u64,
 }
@@ -481,8 +489,9 @@ impl Stats {
             "{link} · {transport} · {w}×{h} · {fps} fps  {mbps:.1}/{tgt:.0} Mbit/s  latency {lat:.1} ms (p95 {p95:.1})  capture+encode {enc:.1} ms  rtt {rtt:.1} ms  dropped {dropped}"
         );
         // the touch-path and audio measurements go to the host log only: the overlay stays short
-        let en_audio = if self.audio_bytes > 0 { format!("{en}  audio {} kbit/s", self.audio_bytes * 8 / 1000) } else { en.clone() };
+        let en_audio = if self.audio_bytes > 0 { format!("{en}  audio {} kbit/s, {}", self.audio_bytes * 8 / 1000, loudness(self.audio_peak)) } else { en.clone() };
         self.audio_bytes = 0;
+        self.audio_peak = 0;
         let log = match self.input.take() {
             Some(i) => format!(
                 "{en_audio}  touch {} moves, gap max {:.0} ms, uplink p95 +{:.0} ms, to capture {:.1} ms, to shown {:.0} ms",
@@ -565,7 +574,6 @@ impl DisplaySwitch {
         self.save();
     }
     /// Mirror this screen from now on.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn set_screen(&self, screen: &str) {
         *self.screen.lock().unwrap() = screen.to_string();
         self.set(true);
@@ -975,6 +983,7 @@ pub fn run(
     }
     let (tx, rx) = sync_channel(queue_depth(link));
     pipe.sink.attach(tx);
+    let on_the_way = pipe.sink.count_unshown(link == crate::hub::Link::Net);
     pipe.stream.set_view(hello.width as u32, hello.height as u32);
     pipe.stream.request_keyframe(); // a reused pipeline re-sends its last image as a keyframe
     let (sink, stream): (&Sink, &dyn Stream) = (&pipe.sink, &*pipe.stream);
@@ -1016,6 +1025,7 @@ pub fn run(
         test_loss: crate::test_loss::TestLoss::new(),
         link: link.label(),
         size: (params.width, params.height),
+        on_the_way,
         ..Default::default()
     });
     let lock_session = INPUT_LOCK.begin_session(); // before the writer's first report
@@ -1186,6 +1196,7 @@ fn frame_shown(stats: &Mutex<Stats>, id: u32, client_ms: Option<u32>) {
     if let Some(ms) = client_ms {
         s.input.on_shown(id, ms);
     }
+    s.on_the_way.shown(id, now);
     if let Some(cap) = s.inflight.remove(&id) {
         s.acked += 1;
         let one_way = s.rtt_us / 2;
@@ -1216,6 +1227,14 @@ fn nack_list(p: &[u8]) -> Option<(u32, Vec<u16>)> {
     Some((frame, list.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect()))
 }
 
+/// A peak of 16-bit samples for the log.
+fn loudness(peak: u16) -> String {
+    match peak {
+        0 => "silent".into(),
+        p => format!("peak {:.0} dB", 20.0 * (p as f64 / 32768.0).log10()),
+    }
+}
+
 /// Sends captured audio as it arrives; the format goes out first and whenever it changes.
 fn audio_loop(rx: Receiver<AudioPacket>, w: &Mutex<Tx>, alive: &AtomicBool, udp: &Mutex<Option<UdpTx>>, opus: bool, stats: &Mutex<Stats>) -> Result<()> {
     let mut format = (0u32, 0u8);
@@ -1232,12 +1251,14 @@ fn audio_loop(rx: Receiver<AudioPacket>, w: &Mutex<Tx>, alive: &AtomicBool, udp:
             eprintln!("audio out: {} Hz, {} ch, {}", pkt.rate, pkt.channels, if enc.is_some() { "Opus" } else { "PCM" });
             send(w, h2c::AUDIO_CONFIG, &[&pkt.rate.to_be_bytes(), &[pkt.channels, codec]])?;
         }
+        let peak = pkt.pcm.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b).unsigned_abs()).max().unwrap_or(0);
         let packets = match enc.as_mut() {
             Some(e) => e.push(&pkt.pcm),
             None => vec![pkt.pcm],
         };
         {
             let mut s = stats.lock().unwrap();
+            s.audio_peak = s.audio_peak.max(peak);
             s.audio_bytes += packets.iter().map(|p| p.len() as u64).sum::<u64>();
             if !packets.is_empty() {
                 s.last_media_us = now_us();
@@ -1522,6 +1543,7 @@ fn writer_loop(
                         s.inflight.clear();
                     }
                     s.inflight.insert(frame_id, capture_us);
+                    s.on_the_way.sent(frame_id, now_us());
                     if let Some(token) = ltr {
                         if s.ltr.len() > 64 {
                             s.ltr.clear(); // never confirmed (lost): the encoder makes new ones
@@ -2167,6 +2189,13 @@ mod tests {
         wifi.update(Window { rtt_ms: 5.0, ..congested }); // a baseline
         wifi.update(queued);
         assert!(wifi.cur <= 1500, "{}", wifi.cur);
+    }
+
+    #[test]
+    fn the_log_tells_silence_from_sound() {
+        assert_eq!(loudness(0), "silent");
+        assert_eq!(loudness(32768), "peak 0 dB");
+        assert_eq!(loudness(3277), "peak -20 dB");
     }
 
     #[test]

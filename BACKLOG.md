@@ -29,14 +29,18 @@ On the Mac, in this order (decided 2026-12-22); the Windows and Linux hosts are 
 
 On the other machines:
 
-- **Windows host** (required; branch `mac/windows-host`). Written and compiled on the Mac (`host/windows/build.sh`), tried on a Windows
-  machine after each step:
+- **Windows host** (required; branch `mac/windows-host`). Written and compiled on the Mac (`host/windows/build.sh`). First run on Windows
+  2026-12-25: the tests, the bench and the tests on the real screen, pointer, sound and second display pass; with the iPad 4 over Wi-Fi pairing,
+  the second display and sound work, over the cable too (2026-12-26). To check: a fresh installation of the driver with the 120 Hz sizes; the stops
+  of the iPad 4's Wi-Fi with its AirDrop off, the computer on Ethernet, another channel. "Not run on Windows yet" below means the checks with the iPad that are left. Also left: rare peaks
+  of 60-100 ms in capture (partly the pointer); the first frames after a pause take 20-40 ms; Kaspersky reports the sound capture as
+  the microphone, and with it on the first sound came 2-6 s late in 2 of 4 test runs (none of 13 with it off):
   1. *The common code on Windows*: compiles; its tests and the bench (`cargo test` in host/) are still to be run there.
   2. *Mirroring, no driver needed*: DXGI Desktop Duplication → D3D11 video processor (scaling, NV12) → the
      Media Foundation H.264 encoder of the graphics card. The cursor is drawn into the picture by us (Desktop
      Duplication leaves it out). Written, not run on Windows yet: first `cargo test the_screen_goes_through_the_encoder
      -- --ignored --nocapture`, then with the iPad (a still screen, video, the lock screen, a resolution change, a
-     full-screen game). Left: Microsoft's encoder on the CPU where the card has none, a turned (portrait) screen, the
+     full-screen game). Left: Microsoft's encoder on the CPU where the card has none; to try: a turned (portrait) screen and the
      choice of the screen.
   3. *Input*: SendInput for touches, the wheel, shortcuts (keys.rs) and text. Written, not run on Windows yet: first
      `cargo test the_cursor_goes_where_it_is_told -- --ignored --nocapture`, then with the iPad (a tap, a double tap, a drag, the
@@ -58,7 +62,7 @@ On the other machines:
      the clock with the menu shared with the Linux host, the pairing question as a dialog, no console window without a terminal, the display driver
      installed from the menu: written as well. To check: the icon on a light and a dark taskbar and at 150 %, the list of iPads
      filling in, the question closing when the iPad gives up, Forget, Open at Login after a restart, the taskbar restarted, shutting
-     down with an iPad connected. Mirroring shows the main screen only: no list of screens in the menu yet.
+     down with an iPad connected. The list of screens to mirror: with two screens.
   7. *Long-term references*: written (`host/src/ltr.rs`), used where the encoder takes them and says with each frame what it did;
      otherwise keyframes as before. To measure on each card: `cargo test a_decoder_that_missed_frames -- --ignored --nocapture`,
      then the delay on the iPad (more reference frames must not make its decoder wait). Then the installer.
