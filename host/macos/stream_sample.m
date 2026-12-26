@@ -2,8 +2,8 @@
 // desktop (scrolling text, a moving window, a full-screen change every 2.5 s) encoded the way the host
 // encodes (VideoToolbox, low-latency rate control, Constrained High, no reordering, LTR).
 // Run: host/macos/stream-sample.sh [kbit/s] [out] [WxH] [window s]
-// window: the rate limit's window in seconds instead of the host's (R4 028: it turned out to change nothing)
-// A fifth argument: the keyframes' lowest QP instead of the host's IPD_KEY_MIN_QP (0: none, as before R4 028)
+// window: the rate limit's window in seconds instead of the host's (it turned out to change nothing)
+// A fifth argument: the keyframes' lowest QP instead of the host's IPD_KEY_MIN_QP (0: none)
 // BUSY=n in the environment adds moving noise of ±n to every pixel, so that the stream really fills its
 // bitrate (the desktop alone stays far below 20 Mbit/s at any setting).
 // File: "IPDS" · u16 width · u16 height · u16 len · SPS · u16 len · PPS · then per frame u32 len · u8 key · AVCC

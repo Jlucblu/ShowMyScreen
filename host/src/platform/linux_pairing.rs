@@ -105,7 +105,7 @@ impl Note {
         let buttons: Vec<&str> = t.buttons.iter().map(String::as_str).collect();
         // critical: stays on the screen until answered, also with "Do Not Disturb" on
         let hints: HashMap<&str, Value> = HashMap::from([("urgency", Value::U8(2)), ("category", Value::from("device"))]);
-        let args = ("ShowMyScreen", 0u32, "video-display", t.title.as_str(), t.body.as_str(), buttons, hints, 0i32);
+        let args = ("altdisplay", 0u32, "video-display", t.title.as_str(), t.body.as_str(), buttons, hints, 0i32);
         let id = conn.call_method(Some(SERVICE), PATH, Some(SERVICE), "Notify", &args)?.body().deserialize::<u32>()?;
         Ok(Note { conn, id, signals })
     }

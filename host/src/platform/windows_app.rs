@@ -149,6 +149,7 @@ mod system {
 
     const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     const NOTES: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+    /// The project's name before 0.3.3, kept: under another one a computer that opens the host at login would start two.
     const ENTRY: PCWSTR = w!("ShowMyScreen");
 
     fn read(key: PCWSTR, kind: REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
@@ -261,7 +262,7 @@ mod tests {
     #[test]
     fn at_login_it_starts_with_the_same_options_but_asks_about_new_ipads() {
         let args = ["--pair", "--name", "my computer", "--log-to-file"].map(String::from);
-        assert_eq!(command(r"C:\Program Files\ShowMyScreen\ipd-host.exe", &args), r#""C:\Program Files\ShowMyScreen\ipd-host.exe" "--name" "my computer" "--log-to-file""#);
+        assert_eq!(command(r"C:\Program Files\altdisplay\ipd-host.exe", &args), r#""C:\Program Files\altdisplay\ipd-host.exe" "--name" "my computer" "--log-to-file""#);
     }
 
     #[test]

@@ -9,8 +9,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 /// The latest release that is neither a draft nor a pre-release.
-const LATEST: &str = "https://api.github.com/repos/Jlucblu/ShowMyScreen/releases/latest";
-const PAGE: &str = "https://github.com/Jlucblu/ShowMyScreen/releases/tag/v";
+const LATEST: &str = "https://api.github.com/repos/Jlucblu/altdisplay/releases/latest";
+const PAGE: &str = "https://github.com/Jlucblu/altdisplay/releases/tag/v";
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
 /// After no answer (a computer that has just started may not be on the network yet).
@@ -164,7 +164,7 @@ mod tests {
         assert!(v("1.0.0") > v("0.99.99"));
         assert!(v("0.3.1") > v("0.3.0"));
         assert_eq!(v("v0.3.0"), v("0.3.0"));
-        assert_eq!(v("0.3.1").page(), "https://github.com/Jlucblu/ShowMyScreen/releases/tag/v0.3.1");
+        assert_eq!(v("0.3.1").page(), "https://github.com/Jlucblu/altdisplay/releases/tag/v0.3.1");
     }
 
     #[test]

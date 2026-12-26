@@ -489,7 +489,7 @@ static void r6_far_ids(void) {
     freeClient(c);
 }
 
-// ======================= new behaviour (backlog 11, client items 1–2) =======================
+// ======================= after a loss =======================
 
 // N1: after a lost frame nothing but a keyframe reaches the decoder — the reassembly itself must not
 // hand over P-frames that follow a gap.

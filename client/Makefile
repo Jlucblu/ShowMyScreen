@@ -79,7 +79,7 @@ install-ssh: $(BUILD)/IPadDisplay.ipa
 	scp -O $(SSH_OPTS) -P $(IPAD_PORT) $< $(IPAD_SSH):/var/mobile/Downloads/IPadDisplay.ipa
 	ssh $(SSH_OPTS) -p $(IPAD_PORT) $(IPAD_SSH) appinst /var/mobile/Downloads/IPadDisplay.ipa
 
-# --- decode time of the iPad (backlog 10.1): a command-line tool to run over SSH, see tools/decode_bench.m ---
+# --- decode time of the iPad: a command-line tool to run over SSH, see tools/decode_bench.m ---
 decode-bench: $(BUILD)/decode-bench
 $(BUILD)/decode-bench: Makefile tools/decode_bench.m tools/decode_stats.c tools/decode_stats.h
 	@mkdir -p $(BUILD)

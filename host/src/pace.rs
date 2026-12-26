@@ -91,7 +91,7 @@ impl Beat {
 
 /// A still screen (capture sends nothing) gets its last picture encoded again, 120 ms apart: the low-latency
 /// rate control left it soft while it moved and sharpens it a step per frame. Twice always; then on while the
-/// last one was still large (the encoder had much to add), up to REST_REFRESHES_MAX (R4 029, rest_check.m:
+/// last one was still large (the encoder had much to add), up to REST_REFRESHES_MAX (rest_check.m:
 /// a busy picture at 8 Mbit/s went 27.7 -> 32.3 dB in two steps and on to 40.2 dB in six, each frame no larger
 /// than a moving one; one frame made sharp at once was 150-220 KB, a keyframe's size, and the next was dropped).
 pub const REST_REFRESHES_MAX: u32 = 10;

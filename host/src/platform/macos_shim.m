@@ -144,7 +144,7 @@ uint32_t ipd_mac_display_create(uint32_t w, uint32_t h, int hidpi, uint32_t refr
         CGVirtualDisplayDescriptor *desc = [[DescC alloc] init];
         if ([desc respondsToSelector:@selector(setDispatchQueue:)]) [desc setDispatchQueue:dispatch_get_main_queue()];
         else [desc setQueue:dispatch_get_main_queue()];
-        desc.name = @"ShowMyScreen";
+        desc.name = @"altdisplay";
         desc.maxPixelsWide = w * 2;
         desc.maxPixelsHigh = h * 2;
         desc.sizeInMillimeters = CGSizeMake(197, 148); // 9.7" 4:3
@@ -380,7 +380,7 @@ static void encoderOutput(void *refcon, void *srcRefcon, OSStatus st, VTEncodeIn
     uint64_t ref = cap;
     BOOL key = atomic_exchange(&_forceKey, false);
     if (key != _keyFloor) {
-        // R4 028: a coarser keyframe, decoded ~11 ms faster on the iPad 4; the next frame without the floor. The
+        // A coarser keyframe, decoded ~11 ms faster on the iPad 4; the next frame without the floor. The
         // frames in flight finish first, so the floor lands on the keyframe alone (keyframes are rare)
         VTCompressionSessionCompleteFrames(_enc, kCMTimeInvalid);
         ipdKeyFloor(_enc, key);
@@ -1031,7 +1031,7 @@ void *ipd_mac_audio_start(int muted, ipd_audio_cb cb, void *ctx, char *err, size
             atomic_store(&a->_stopped, false);
 
             CATapDescription *d = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:@[]];
-            d.name = @"ShowMyScreen";
+            d.name = @"altdisplay";
             d.privateTap = YES;
             d.muteBehavior = muted ? CATapMuted : CATapUnmuted;
             a->_desc = d;
@@ -1052,7 +1052,7 @@ void *ipd_mac_audio_start(int muted, ipd_audio_cb cb, void *ctx, char *err, size
 
             NSMutableDictionary *agg = [@{
                 @kAudioAggregateDeviceUIDKey: NSUUID.UUID.UUIDString,
-                @kAudioAggregateDeviceNameKey: @"ShowMyScreen Tap",
+                @kAudioAggregateDeviceNameKey: @"altdisplay Tap",
                 @kAudioAggregateDeviceIsPrivateKey: @YES,
                 @kAudioAggregateDeviceTapAutoStartKey: @YES,
                 @kAudioAggregateDeviceTapListKey: @[ @{ @kAudioSubTapUIDKey: d.UUID.UUIDString, @kAudioSubTapDriftCompensationKey: @YES } ],

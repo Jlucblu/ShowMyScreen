@@ -1,4 +1,4 @@
-// Tests for the pause watch (R4 033): make -C client test
+// Tests for the pause watch: make -C client test
 #include "IPDStallWatch.h"
 #include <stdio.h>
 #include <string.h>

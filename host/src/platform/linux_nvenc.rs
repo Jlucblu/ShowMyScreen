@@ -77,7 +77,7 @@ impl<T: Copy + Send> Drop for Taken<T> {
 }
 
 /// A small encoder that is the first of the process and closed after all others. The driver's library (libnvcuvid 595.112)
-/// crashes when the first one is closed while another lives, also with GStreamer's (measured 2026-12-24, BACKLOG.md). It lives on
+/// crashes when the first one is closed while another lives, also with GStreamer's (measured 2026-12-24). It lives on
 /// for a while, so a change of quality does not make it anew, but not for good: it keeps a laptop's card awake.
 #[derive(Clone, Copy)]
 struct First(*mut c_void);

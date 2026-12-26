@@ -110,6 +110,7 @@ fn open(what: &std::ffi::OsStr) {
 
 // ---------- at login ----------
 
+/// Named as the project was before 0.3.3: under another name a computer that opens the host at login would start two.
 fn login_file() -> PathBuf {
     dir("XDG_CONFIG_HOME", ".config").join("autostart/showmyscreen.desktop")
 }
@@ -134,7 +135,7 @@ fn quoted(arg: &str) -> String {
 fn entry(exe: &str, args: &[String]) -> String {
     let kept = args.iter().map(String::as_str).filter(|a| !["--pair", LOG_OPTION].contains(a));
     let exec: Vec<String> = std::iter::once(exe).chain(kept).chain([LOG_OPTION]).map(quoted).collect();
-    format!("[Desktop Entry]\nType=Application\nName=ShowMyScreen\nComment=This computer's screen on an iPad\nIcon=video-display\nExec={}\nTerminal=false\n", exec.join(" "))
+    format!("[Desktop Entry]\nType=Application\nName=altdisplay\nComment=This computer's screen on an iPad\nIcon=video-display\nExec={}\nTerminal=false\n", exec.join(" "))
 }
 
 /// Whether an autostart entry is on: desktops turn one off by a line in it rather than by removing it.

@@ -1,4 +1,4 @@
-// Is the iPad's display layer keeping up? (R4 033: observe first.) AVSampleBufferDisplayLayer decodes the
+// Is the iPad's display layer keeping up? AVSampleBufferDisplayLayer decodes the
 // frames itself, so the client does not see decode times; readyForMoreMediaData goes NO when frames pile
 // up inside it. Counted per frame handed over; the host log gets a line. Pure C, tested on the Mac
 // (client/tests/test_layerwatch.c).

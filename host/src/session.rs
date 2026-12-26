@@ -72,7 +72,7 @@ pub struct NotAllowed;
 
 impl std::fmt::Display for NotAllowed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Screen Recording is not allowed: turn on ShowMyScreen Host in System Settings → Privacy & Security → Screen Recording, then reopen it")
+        f.write_str("Screen Recording is not allowed: turn on altdisplay host in System Settings → Privacy & Security → Screen Recording, then reopen it")
     }
 }
 
@@ -104,7 +104,7 @@ const AUDIO_QUEUE_DEPTH: usize = 64;
 /// delays the next frame by up to its wake interval), but only when nothing else went out: frames and
 /// audio keep it awake as well, so while they flow a ping only refreshes the RTT and proves the link (the
 /// silence gate wants a PONG within 1 s). Over USB there is no radio: a ping now and then is enough.
-/// Every ping costs the iPad a wake-up and a PONG (backlog 9, 10.3).
+/// Every ping costs the iPad a wake-up and a PONG.
 #[derive(Clone, Copy, Debug)]
 struct PingPlan {
     /// ping when nothing went out for this long (Wi-Fi), 0 = never just for that (USB)
@@ -711,7 +711,7 @@ impl Audio<'_> {
 
 /// The stream size for a client that prefers low latency: at most 1280×960 worth of pixels, the same
 /// aspect ratio, multiples of 16 (whole macroblocks). The iPad 4 decodes a 1664×1248 frame in ~14 ms and
-/// a 1280×960 one in ~10.5 ms (keyframes 33 → 16 ms; BACKLOG 10.1), at the cost of a softer picture.
+/// a 1280×960 one in ~10.5 ms (keyframes 33 → 16 ms), at the cost of a softer picture.
 /// The balanced stream: the largest size with the screen's exact aspect ratio, whole macroblocks on both
 /// sides, of at most 1440×1080 pixels (the iPad 4: 1408×1056, decoded steadily at 60 fps — 2026-12-21,
 /// 1440×1080 p95 13.2 ms against 1664×1248's 15.3). No exact size: as low_latency_size, at that limit.

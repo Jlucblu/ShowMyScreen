@@ -34,7 +34,7 @@ use devices::DEVICES;
 use std::time::Duration;
 
 #[derive(Parser, Debug, Clone)]
-#[command(about = "ShowMyScreen host: a virtual monitor streamed to an iPad")]
+#[command(about = "altdisplay host: a virtual monitor streamed to an iPad")]
 struct Args {
     /// auto (USB when the cable is in, plus Wi-Fi connections from the iPad) | usb | tcp:HOST:PORT
     #[arg(long, default_value = "auto")]
@@ -109,9 +109,9 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
 }
 
 fn main() -> Result<()> {
-    // Started from "ShowMyScreen Host.app": a menu-bar app with default settings, logging to a file.
+    // Started from "altdisplay host.app": a menu-bar app with default settings, logging to a file.
     let app = platform::is_app_bundle();
-    // the app takes options too (`open -a "ShowMyScreen Host" --args --encode 2048x1536`, for tests); ones it
+    // the app takes options too (`open -a "altdisplay host" --args --encode 2048x1536`, for tests); ones it
     // cannot read give the defaults rather than an app that quits without a word
     let args = if app {
         let argv = std::env::args().filter(|a| !a.starts_with("-psn_")); // older macOS adds a process serial number
@@ -141,11 +141,11 @@ fn main() -> Result<()> {
     }
     #[cfg(any(target_os = "linux", windows))]
     if log_to_file {
-        eprintln!("--- ShowMyScreen Host {} started at {}", env!("CARGO_PKG_VERSION"), session::wall_clock());
+        eprintln!("--- altdisplay host {} started at {}", env!("CARGO_PKG_VERSION"), session::wall_clock());
     }
     if app {
         platform::start_app_mode()?;
-        eprintln!("--- ShowMyScreen Host {} started at {}", env!("CARGO_PKG_VERSION"), session::wall_clock());
+        eprintln!("--- altdisplay host {} started at {}", env!("CARGO_PKG_VERSION"), session::wall_clock());
     }
     // The main thread runs the platform run loop (macOS needs it for CGVirtualDisplay; the app's menu
     // lives there too); all work happens on a separate thread.

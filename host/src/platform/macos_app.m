@@ -1,5 +1,5 @@
 // Menu-bar app mode of the macOS host: status item, pairing dialog, log file, launch at login.
-// The CLI host uses none of this; it is used when the binary runs from "ShowMyScreen Host.app".
+// The CLI host uses none of this; it is used when the binary runs from "altdisplay host.app".
 #import <AppKit/AppKit.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
@@ -105,10 +105,10 @@ static IPDMenu *gMenu;
 
 - (void)setup {
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-    NSImage *img = [NSImage imageWithSystemSymbolName:@"ipad.landscape" accessibilityDescription:@"ShowMyScreen"];
+    NSImage *img = [NSImage imageWithSystemSymbolName:@"ipad.landscape" accessibilityDescription:@"altdisplay"];
     img.template = YES;
     self.item.button.image = img;
-    self.item.button.toolTip = @"ShowMyScreen";
+    self.item.button.toolTip = @"altdisplay";
 
     NSMenu *m = [NSMenu new];
     m.delegate = self;
@@ -139,7 +139,7 @@ static IPDMenu *gMenu;
     self.update = [m addItemWithTitle:@"" action:@selector(checkUpdate) keyEquivalent:@""];
     self.update.target = self;
     [m addItem:NSMenuItem.separatorItem];
-    NSMenuItem *quit = [m addItemWithTitle:T(@"Quit ShowMyScreen", @"Завершить ShowMyScreen") action:@selector(terminate:) keyEquivalent:@"q"];
+    NSMenuItem *quit = [m addItemWithTitle:T(@"Quit altdisplay", @"Завершить altdisplay") action:@selector(terminate:) keyEquivalent:@"q"];
     quit.target = NSApp;
     self.item.menu = m;
     [self setCount];
@@ -403,7 +403,7 @@ static NSString *newVersion(NSString **page) {
     a.messageText = v ? [NSString stringWithFormat:T(@"Version %@ is out", @"Вышла версия %@"), v]
                   : answered ? T(@"You have the latest version", @"У вас последняя версия")
                              : T(@"Could not check for updates", @"Не удалось проверить обновления");
-    a.informativeText = v || answered ? [NSString stringWithFormat:T(@"This is ShowMyScreen %@.", @"Сейчас стоит ShowMyScreen %@."), ours]
+    a.informativeText = v || answered ? [NSString stringWithFormat:T(@"This is altdisplay %@.", @"Сейчас стоит altdisplay %@."), ours]
                                       : T(@"GitHub did not answer. Try again later.", @"GitHub не ответил. Попробуйте позже.");
     if (v) {
         NSButton *open = [a addButtonWithTitle:T(@"Open Page", @"Открыть страницу")];
@@ -610,7 +610,7 @@ int ipd_mac_screens_asleep(void) {
 // Declaring user activity wakes sleeping screens, as a key press would (the lock screen may follow).
 void ipd_mac_wake_screens(void) {
     IOPMAssertionID a;
-    if (IOPMAssertionDeclareUserActivity(CFSTR("ShowMyScreen: touch on the iPad"), kIOPMUserActiveLocal, &a) == kIOReturnSuccess)
+    if (IOPMAssertionDeclareUserActivity(CFSTR("altdisplay: touch on the iPad"), kIOPMUserActiveLocal, &a) == kIOReturnSuccess)
         IOPMAssertionRelease(a);
 }
 

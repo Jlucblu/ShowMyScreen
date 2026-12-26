@@ -76,7 +76,7 @@ fn open(q: &Question, within: Duration, over: &AtomicBool, tick: Option<(&str, b
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
         dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER | TDF_SIZE_TO_CONTENT | if ticked { TDF_VERIFICATION_FLAG_CHECKED } else { Default::default() },
         pszVerificationText: if tick.is_some() { PCWSTR(box_text.as_ptr()) } else { PCWSTR::null() },
-        pszWindowTitle: w!("ShowMyScreen"),
+        pszWindowTitle: w!("altdisplay"),
         pszMainInstruction: PCWSTR(title.as_ptr()),
         pszContent: PCWSTR(body.as_ptr()),
         cButtons: buttons.len() as u32,

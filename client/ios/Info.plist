@@ -4,7 +4,7 @@
 <dict>
 	<key>CFBundleDevelopmentRegion</key><string>en</string>
 	<key>CFBundleLocalizations</key><array><string>en</string><string>ru</string></array>
-	<key>CFBundleDisplayName</key><string>ShowMyScreen</string>
+	<key>CFBundleDisplayName</key><string>altdisplay</string>
 	<key>CFBundleExecutable</key><string>IPadDisplay</string>
 	<key>CFBundleIdentifier</key><string>local.ipad-display.client</string>
 	<key>CFBundleIcons~ipad</key>
@@ -22,8 +22,8 @@
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 	<key>CFBundleName</key><string>IPadDisplay</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>0.3.2</string>
-	<key>CFBundleVersion</key><string>0.3.2</string>
+	<key>CFBundleShortVersionString</key><string>0.3.3</string>
+	<key>CFBundleVersion</key><string>0.3.3</string>
 	<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
 	<key>MinimumOSVersion</key><string>9.3</string>
 	<key>UIDeviceFamily</key><array><integer>2</integer></array>

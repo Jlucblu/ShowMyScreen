@@ -1,8 +1,8 @@
-// How long the iPad's hardware decoder takes per frame (backlog 10.1): decodes a sample written by
+// How long the iPad's hardware decoder takes per frame: decodes a sample written by
 // host/macos/stream-sample.sh with VideoToolbox, as fast as it can and then paced at 60 fps (the decoder
 // may clock down between frames), and prints the times for keyframes and P-frames.
 // Build: make -C client decode-bench; run on the iPad over SSH: decode-bench sample.ipds [minutes]
-// With minutes it then decodes the sample over and over, paced at 60 fps, for that long (R4 026: is the
+// With minutes it then decodes the sample over and over, paced at 60 fps, for that long (is the
 // decoder steady, cold and warm?), one line a minute and a verdict (decode_stats.c).
 // Run it while the app is not streaming: they share the decoder.
 #import <Foundation/Foundation.h>

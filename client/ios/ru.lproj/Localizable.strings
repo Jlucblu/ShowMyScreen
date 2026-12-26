@@ -3,7 +3,7 @@
 "Sound: computer" = "Звук: компьютер";
 "Sound: iPad" = "Звук: iPad";
 "New computer" = "Новый компьютер";
-"Type in the code “%@” shows.\n\nNo code there? Update ShowMyScreen on the computer." = "Введите код, который показывает «%@».\n\nКода там нет? Обновите ShowMyScreen на компьютере.";
+"Type in the code “%@” shows.\n\nNo code there? Update altdisplay on the computer." = "Введите код, который показывает «%@».\n\nКода там нет? Обновите altdisplay на компьютере.";
 "Incorrect code. Attempts left: %d." = "Неверный код. Осталось попыток: %d.";
 "Cancel" = "Отмена";
 "Connect a cable for the lowest latency." = "Подключите кабель — так задержка минимальна.";
@@ -51,7 +51,7 @@
 "Input on" = "Ввод включён";
 "Locked on the computer" = "Заблокировано на компьютере";
 "Unlocked on the computer" = "Разблокировано на компьютере";
-"The computer does not allow screen recording. On the computer: System Settings → Privacy & Security → Screen Recording → turn on ShowMyScreen Host, then reopen it." = "Компьютер не разрешает запись экрана. На компьютере: Системные настройки → Конфиденциальность и безопасность → Запись экрана → включите ShowMyScreen Host и откройте его заново.";
+"The computer does not allow screen recording. On the computer: System Settings → Privacy & Security → Screen Recording → turn on altdisplay host, then reopen it." = "Компьютер не разрешает запись экрана. На компьютере: Системные настройки → Конфиденциальность и безопасность → Запись экрана → включите altdisplay host и откройте его заново.";
 "‹ Back" = "‹ Назад";
 "Close" = "Закрыть";
 "Done" = "Готово";

@@ -15,7 +15,7 @@ static inline void ipdSetBitrate(VTCompressionSessionRef e, uint32_t kbps) {
     ipdSetProp(e, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFTypeRef)@[@(kbps * 1000 / 8 * 3 / 2), @1]);
 }
 
-// R4 028: a keyframe the host asks for is made coarser (its lowest QP raised), the frames after it refine
+// A keyframe the host asks for is made coarser (its lowest QP raised), the frames after it refine
 // the picture as usual. Measured on the iPad 4 (decode-bench, 1664x1248, 2026-12-22): keyframes 276 -> 156 KB,
 // decoded in 19.5 ms instead of 30.5 (P-frames 14.5 ms, unchanged); 26 gave 22 ms, 34 gave 17 ms. A shorter
 // rate window (DataRateLimits) changed nothing: the low-latency rate control does not apply it to keyframes.

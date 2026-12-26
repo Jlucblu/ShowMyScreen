@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds "ShowMyScreen Host.app" — the macOS host as a menu-bar app, so Screen Recording,
+# Builds "altdisplay host.app" — the macOS host as a menu-bar app, so Screen Recording,
 # System Audio Recording and Accessibility belong to the app instead of a terminal.
 #
 #   host/macos/make-app.sh             build into host/target/
@@ -10,8 +10,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-NAME="ShowMyScreen Host"
-OLD_NAME="iPad Display Host" # the app's name before 2026-12-20: removed on install (same bundle id)
+NAME="altdisplay host"
+OLD_NAMES=("iPad Display Host" "ShowMyScreen Host") # the app's names before 2026-12-20 and 0.3.3: removed on install (same bundle id)
 BUNDLE_ID="io.github.jlucblu.ipad-display.host"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 APP="target/$NAME.app"
@@ -77,12 +77,14 @@ if [ "${1:-}" = "--install" ]; then
     [ -w "$DEST" ] || DEST="$HOME/Applications"
     mkdir -p "$DEST"
     pkill -x ipd-host 2>/dev/null && sleep 1 || true
-    rm -rf "$DEST/$NAME.app" "$DEST/$OLD_NAME.app"
+    rm -rf "$DEST/$NAME.app"
+    for old in "${OLD_NAMES[@]}"; do rm -rf "$DEST/$old.app"; done
     cp -R "$APP" "$DEST/"
-    # one copy only: a second app with the same bundle id (the build here, the old name) makes macOS
+    # one copy only: a second app with the same bundle id (the build here, an old name) makes macOS
     # ask for permissions for one copy while System Settings lists another
     LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
-    for stale in "$APP" "target/$OLD_NAME.app"; do
+    for stale in "$APP" "${OLD_NAMES[@]/#/target/}"; do
+        [ "$stale" = "$APP" ] || stale="$stale.app"
         [ -e "$stale" ] || continue
         "$LSREGISTER" -u "$stale" 2>/dev/null || true
         rm -rf "$stale"

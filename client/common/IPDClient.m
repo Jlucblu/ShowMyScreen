@@ -1215,7 +1215,7 @@ static BOOL isLoopbackPeer(int fd) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if ([self.delegate respondsToSelector:@selector(ipdClientHostNotAllowed)]) [self.delegate ipdClientHostNotAllowed];
             });
-            [self failed:NSLocalizedString(@"The computer does not allow screen recording. On the computer: System Settings → Privacy & Security → Screen Recording → turn on ShowMyScreen Host, then reopen it.", nil)];
+            [self failed:NSLocalizedString(@"The computer does not allow screen recording. On the computer: System Settings → Privacy & Security → Screen Recording → turn on altdisplay host, then reopen it.", nil)];
             break;
         }
         @autoreleasepool {
@@ -1638,7 +1638,7 @@ static void udpLog(void *ctx, const char *message) {
     CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, true);
     CFMutableDictionaryRef d = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(atts, 0);
     CFDictionarySetValue(d, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
-    // R4 033, observing first: frames piling up in the layer (its decoder falling behind) show here
+    // Frames piling up in the layer (its decoder falling behind) show here
     char watchLine[160];
     if (ipd_layer_note(&_layerWatch, nowSec(), _layer.readyForMoreMediaData, watchLine, sizeof watchLine)) [self remoteLog:@"%s", watchLine];
     double layerFrom = nowSec();

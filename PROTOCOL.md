@@ -1,7 +1,7 @@
-# ShowMyScreen protocol (v2)
+# altdisplay protocol (v2)
 
-The project was called ipad-display: the handshake label `ipad-display/1`, the Bonjour type
-`_ipad-display._tcp` and the apps' bundle ids keep that name, so older hosts and iPads still meet.
+The project was called ipad-display, then ShowMyScreen until 0.3.2: the handshake label `ipad-display/1`, the Bonjour type
+`_ipad-display._tcp` and the apps' bundle ids keep the first name, so older hosts and iPads still meet.
 
 Transport is TCP. The client (iPad / test viewer) **listens** on port 47800 and the host **connects**:
 over USB via usbmuxd (`Connect` to the device port) or directly over TCP.
@@ -45,7 +45,7 @@ Every message is `u32 BE length (type + payload)` · `u8 type` · payload. All i
 | 0x8C | STREAM_MODE | u8 mode · u8 applied — 1: the stream changed size in place (the next frame is a keyframe of the new size with its SPS/PPS; the session, its sound and input go on), 0: not on this host — the client starts a new session |
 | 0x8D | DISPLAY_MODE | u8 what the iPad shows now (0 second display, 1 mirroring) — after HELLO, only from a host that can mirror (the client offers the switch only then), and on every change. Mirroring: the virtual display is removed and the computer's screen (the main one, or the one picked in the computer's menu) is captured into the same stream: in the screen's own shape, the client fits it whole and draws the bars. POINTER coordinates stay fractions of the client's whole screen, bars included, and the host maps them past the bars |
 | 0x8E | NOT_ALLOWED | u8 reason (1 = the computer has no Screen Recording permission) — sent instead of a session: the host makes no virtual display and closes the link; the client says what to do on the computer and does not return there on its own for 30 s (over the cable the host dials again once it is allowed) |
-| 0x8F | INPUT_LOCK | u8 flags: bit 0 = locked on the iPad, bit 1 = locked on the computer (its menu's "Block Input from Devices", on Linux "Block Input from iPad") — after HELLO and on every change. While either is set the host drops pointer moves and presses (from TCP and UDP), scrolls and keys, and releases any button held when the lock began; a release still passes. Lifting the computer's lock lifts the iPad's too; the iPad cannot lift the computer's |
+| 0x8F | INPUT_LOCK | u8 flags: bit 0 = locked on the iPad, bit 1 = locked on the computer (its menu's "Block Input from Devices") — after HELLO and on every change. While either is set the host drops pointer moves and presses (from TCP and UDP), scrolls and keys, and releases any button held when the lock began; a release still passes. Lifting the computer's lock lifts the iPad's too; the iPad cannot lift the computer's |
 | 0x94 | STREAM_RATE | u8 the bitrate cap in effect, Mbit/s · u8 the highest step · u8[3] the steps of this link, lowest first (cable 8, 20, 40; Wi-Fi 8, 14, 20; missing from the first hosts with this message: 8, 20, 40 up to the highest) · *optional: u8 1 = the cap is automatic, 0 = fixed; sent by hosts that can* — after HELLO and on every change; a client offers the setting only when it came. It is a cap: rate control still goes below it on congestion |
 | 0x95 | ENDED | — the computer's user disconnected this client from the computer's menu. The client closes the connection and stays disconnected, as after a Disconnect of its own (no `auto=1`), until its user picks a computer, the cable is plugged in again or a computer knocks; the host closes it after 1 s. Over the cable the host leaves the client alone until it is plugged in again or picked in the menu. An older client skips this and returns by itself |
 | 0x93 | IDENTITY | USB only: 32 B the computer's public key · UTF-8 computer name — answer to IDENTITY |
@@ -131,7 +131,7 @@ across UDP setups (C2H_UDP again after C2H_UDP_OFF), in both directions. Bodies:
 
 A frame is its bytes split into chunks of 1200; each group of 10 chunks gets one parity datagram, so one
 loss per group is repaired locally. A group of one chunk gets one too (a copy of it): on a still screen
-most frames are a single chunk, and before 2026-12-17 losing it lost the frame. A keyframe with flag bit 1 starts with `u16 len · SPS · u16 len · PPS`.
+most frames are a single chunk. A keyframe with flag bit 1 starts with `u16 len · SPS · u16 len · PPS`.
 Missing chunks are requested with **0x17 NACK** (u32 frame_id · u16 count · count × u16 index) over TCP;
 count 0 asks for the whole frame: no datagram of it arrived, but one of a newer frame did (an older host
 resends nothing). The host keeps recent frames to resend (up to 3 NACKs per frame, 6 for a keyframe). Frames are shown in
@@ -142,15 +142,14 @@ it. It asks at most every 300 ms, and again only while video arrives with no key
 
 ## Recovery frames (long-term references)
 
-A lost frame used to cost a keyframe — the largest frame, the most likely to be hit by the next burst of
-loss. An encoder with long-term references (VideoToolbox on macOS, on Linux NVENC, or OpenH264 when chosen) marks one now and then; the host
+A keyframe after every loss is expensive: it is the largest frame, the most likely to be hit by the next burst of
+loss. An encoder with long-term references (VideoToolbox on macOS, NVENC on Linux, the graphics card's on Windows where it can) marks one now and then; the host
 tells it which of them the client has shown (FRAME_SHOWN). For a client that set HELLO flags bit 2,
 KEYFRAME_REQ then makes the next frame a **recovery frame** (flags bit 2): a P-frame that refers only to
 such a shown reference. It ends the client's wait like a keyframe and, complete, may jump older gaps. A
 client whose decoder was reset (display layer failed or flushed, back from the background, new session)
-sends KEYFRAME_REQ with payload 1 and waits for a real keyframe. host/macos/ltr-check.sh checks the
-encoder: a decoder that missed five frames reproduces the recovery frame and the frames after it. On Linux the tests of
-linux_h264.rs do the same, with frames lost anywhere.
+sends KEYFRAME_REQ with payload 1 and waits for a real keyframe. The hosts' tests check that a decoder that missed
+frames shows the right picture from the recovery frame on.
 
 ## UDP input (network sessions)
 
@@ -178,9 +177,7 @@ Gestures (tap, long press, two fingers) are recognized by the client; the host o
 so an OS adapter just needs to move the cursor, press buttons and scroll.
 
 Audio is sent only to clients that set the audio flag in HELLO; the mode is kept by the host across
-reconnects. In mode 1 the computer's own output is muted while the client is connected. Playing on both at
-once was dropped: the iPad lags the computer by tens of milliseconds, which sounds like a strong echo.
-
+reconnects. In mode 1 the computer's own output is muted while the client is connected.
 Latency is measured on the host: `FRAME_SHOWN arrival − frame capture time − RTT/2`. The touch path is
 measured on the client's own clock, so no clock sync is needed: a move's send time (POINTER / input
 datagram) against the time the client handed the first frame captured after that move to its display

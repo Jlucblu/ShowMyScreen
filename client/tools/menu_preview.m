@@ -280,7 +280,7 @@ static void drawAlerts(void) {
         return a;
     };
     show(@"timer", NSLocalizedString(@"Disconnect timer", nil), [NSString stringWithFormat:NSLocalizedString(@"The broadcast will be disconnected in %d s.", nil), 42]);
-    NSString *code = [NSString stringWithFormat:NSLocalizedString(@"Type in the code “%@” shows.\n\nNo code there? Update ShowMyScreen on the computer.", nil), @"MacBook Pro"];
+    NSString *code = [NSString stringWithFormat:NSLocalizedString(@"Type in the code “%@” shows.\n\nNo code there? Update altdisplay on the computer.", nil), @"MacBook Pro"];
     show(@"code", NSLocalizedString(@"New computer", nil), code);
     show(@"code-wrong", NSLocalizedString(@"New computer", nil), code);
     show(@"code-forgotten", NSLocalizedString(@"The computer has forgotten this iPad", nil), code);

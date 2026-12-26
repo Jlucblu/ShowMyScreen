@@ -1,4 +1,4 @@
-// R4 029: how sharp is the picture once the screen stops moving, and what would one sharp frame cost?
+// How sharp is the picture once the screen stops moving, and what would one sharp frame cost?
 // Encodes 1 s of scrolling text the way the host does, then stops: like the host it re-encodes the last
 // picture twice, 120 ms apart (capture sends nothing for a still screen). The first of them can be made
 // sharp by capping its QP (MaxAllowedFrameQP). Prints each frame's size and, decoded here, its PSNR.

@@ -163,7 +163,7 @@ static const int kHostPort = 47801; // the host's, offered on the "By address" p
         case IPDMenuLog: return T(@"Connection log");
         case IPDMenuAbout: return T(@"About");
         case IPDMenuLicenses: return T(@"Licenses");
-        default: return @"ShowMyScreen";
+        default: return @"altdisplay";
     }
 }
 
@@ -611,7 +611,7 @@ static NSString *address(NSNetService *s) {
         case IPDMenuAbout: [self buildAbout]; break;
         case IPDMenuLicenses:
             [self section:T(@"Components")];
-            [self info:@"ShowMyScreen" value:^{ return @"GPL 3.0"; }];
+            [self info:@"altdisplay" value:^{ return @"GPL 3.0"; }];
             [self info:@"Opus" value:^{ return @"BSD 3-Clause"; }];
             [self info:@"Monocypher" value:^{ return @"BSD 2-Clause / CC0"; }];
             break;
@@ -962,7 +962,7 @@ static NSString *signedUntil(void) {
     if (sysctlbyname("hw.machine", machine, &len, NULL, 0) != 0) machine[0] = 0;
     machine[sizeof machine - 1] = 0;
     NSString *model = @(machine), *until = signedUntil();
-    [self section:@"ShowMyScreen"];
+    [self section:@"altdisplay"];
     [self info:T(@"App version") value:^{ 
         NSString *v = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"—";
 #ifdef IPD_DEV
@@ -978,7 +978,7 @@ static NSString *signedUntil(void) {
     [self section:T(@"Project")];
     [self link:IPDMenuLicenses value:nil];
     [self row:@"GitHub ↗" value:nil action:^{
-        [UIApplication.sharedApplication openURL:[NSURL URLWithString:@"https://github.com/Jlucblu/ShowMyScreen"]];
+        [UIApplication.sharedApplication openURL:[NSURL URLWithString:@"https://github.com/Jlucblu/altdisplay"]];
     }].title.textColor = ipdRGB(IPD_BLUE);
 }
 
@@ -1070,7 +1070,7 @@ static NSString *signedUntil(void) {
 #pragma mark - Bonjour
 
 // Bonjour browsing only while the panel is on screen: during a session nothing reads the list, and the
-// search keeps the iPad's radio busy (backlog 9). Opening the panel lists the computers again in ~1 s.
+// search keeps the iPad's radio busy. Opening the panel lists the computers again in ~1 s.
 - (void)setHidden:(BOOL)hidden {
     if (hidden == self.hidden) return;
     [super setHidden:hidden];

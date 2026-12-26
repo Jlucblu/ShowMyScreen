@@ -295,7 +295,7 @@ pub fn build(v: &View, ru: bool) -> Vec<Item> {
     };
     items.push(Item::new("update", update).act(Act::Update).enabled(v.update != Update::Asking));
     items.push(line(3));
-    items.push(Item::new("quit", t("Quit ShowMyScreen", "Завершить ShowMyScreen")).act(Act::Quit));
+    items.push(Item::new("quit", t("Quit altdisplay", "Завершить altdisplay")).act(Act::Quit));
     items
 }
 
@@ -474,11 +474,11 @@ pub mod tests {
         let labels = |ru| build(&view(), ru).iter().map(|i| i.label.clone()).collect::<Vec<_>>();
         assert_eq!(
             labels(false),
-            ["Devices connected: 0", "", "Show On…", "Sound…", "Display Mode…", "Block Input from Devices", "", "Open at Login", "Check for Updates…", "", "Quit ShowMyScreen"]
+            ["Devices connected: 0", "", "Show On…", "Sound…", "Display Mode…", "Block Input from Devices", "", "Open at Login", "Check for Updates…", "", "Quit altdisplay"]
         );
         assert_eq!(
             labels(true),
-            ["Подключено устройств: 0", "", "Трансляция на…", "Звук…", "Режим трансляции…", "Блокировать ввод с устройств", "", "Открывать при входе", "Проверить обновления…", "", "Завершить ShowMyScreen"]
+            ["Подключено устройств: 0", "", "Трансляция на…", "Звук…", "Режим трансляции…", "Блокировать ввод с устройств", "", "Открывать при входе", "Проверить обновления…", "", "Завершить altdisplay"]
         );
     }
 

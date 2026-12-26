@@ -274,7 +274,7 @@ impl ItemBus {
     }
     #[zbus(property)]
     fn title(&self) -> &str {
-        "ShowMyScreen"
+        "altdisplay"
     }
     #[zbus(property)]
     fn status(&self) -> &str {

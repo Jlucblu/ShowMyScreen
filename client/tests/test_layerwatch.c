@@ -1,4 +1,4 @@
-// Tests for the display layer watch (R4 033, observing first): make -C client test
+// Tests for the display layer watch: make -C client test
 #include "IPDLayerWatch.h"
 #include <stdio.h>
 #include <string.h>

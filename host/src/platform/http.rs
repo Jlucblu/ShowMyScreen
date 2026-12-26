@@ -101,11 +101,11 @@ mod tests {
     #[test]
     #[ignore]
     fn the_systems_program_asks_github() {
-        let (status, body) = fetch("https://api.github.com/repos/BurntSushi/ripgrep/releases/latest", "ShowMyScreen").unwrap();
+        let (status, body) = fetch("https://api.github.com/repos/BurntSushi/ripgrep/releases/latest", "altdisplay").unwrap();
         assert!(status == 200 && body.contains("\"tag_name\""), "{status} {body:.200}");
-        assert_eq!(fetch("https://api.github.com/repos/Jlucblu/no-such-project/releases/latest", "ShowMyScreen").unwrap().0, 404);
+        assert_eq!(fetch("https://api.github.com/repos/Jlucblu/no-such-project/releases/latest", "altdisplay").unwrap().0, 404);
         for bad in ["https://no-such-host.invalid/", "http://github.com/"] {
-            println!("{bad}: {:#}", fetch(bad, "ShowMyScreen").unwrap_err());
+            println!("{bad}: {:#}", fetch(bad, "altdisplay").unwrap_err());
         }
     }
 }

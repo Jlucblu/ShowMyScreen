@@ -1,4 +1,4 @@
-// Where does the stream stop? (R4 033.) Over the cable one thread reads the socket and hands the frames to
+// Where does the stream stop? Over the cable one thread reads the socket and hands the frames to
 // the display layer: a pause there holds video and sound alike, and the host drops frames meanwhile
 // (2026-12-22: 70-110 ms, about once in 10 s). Timed here: waiting for data (the pause is before the iPad),
 // the layer taking a frame (the pause is the layer's), the whole handling of a message. Pure C, tested on

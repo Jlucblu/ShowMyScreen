@@ -91,6 +91,7 @@ pub fn capture_allowed() -> bool {
 
 pub fn start_app_mode() -> Result<()> {
     let home = std::env::var("HOME").unwrap_or_default();
+    // (the name before 0.3.3, kept for the logs there are)
     let dir = format!("{home}/Library/Logs/ShowMyScreen");
     // the project was called ipad-display: its log folder moves along once, with the logs in it
     let old = format!("{home}/Library/Logs/ipad-display");
@@ -674,7 +675,7 @@ fn mac_keycode(hid: u16) -> Option<u16> {
 /// GET over HTTPS: the status and the text, which is cut at 1 MB.
 pub fn fetch(url: &str) -> Result<(u16, String)> {
     let mut buf = vec![0u8; 1 << 20];
-    let status = unsafe { ipd_mac_fetch(c(url).as_ptr(), c("ShowMyScreen").as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    let status = unsafe { ipd_mac_fetch(c(url).as_ptr(), c("altdisplay").as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len()) };
     let text = from_c(buf.as_ptr() as *const c_char);
     match u16::try_from(status) {
         Ok(s) if s > 0 => Ok((s, text)),

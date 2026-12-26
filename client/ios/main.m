@@ -897,7 +897,7 @@ static const NSTimeInterval kBackgroundGrace = 30;
 // computer that calls itself by a known name.
 - (id)ipdClientPairingRequestFrom:(NSString *)host code:(NSString *)code forgotten:(BOOL)forgotten reply:(void (^)(BOOL))reply {
     IPDAlert *a = [IPDAlert alertWithTitle:forgotten ? NSLocalizedString(@"The computer has forgotten this iPad", nil) : NSLocalizedString(@"New computer", nil)
-                                   message:[NSString stringWithFormat:NSLocalizedString(@"Type in the code “%@” shows.\n\nNo code there? Update ShowMyScreen on the computer.", nil), host]];
+                                   message:[NSString stringWithFormat:NSLocalizedString(@"Type in the code “%@” shows.\n\nNo code there? Update altdisplay on the computer.", nil), host]];
     [a askCode];
     __weak IPDAlert *asked = a;
     __block int tries = 3;

@@ -74,7 +74,7 @@ pub fn update(new: Option<&str>, answered: bool, ru: bool) -> Question {
         None => t("Could not check for updates", "Не удалось проверить обновления"),
     };
     let body = if new.is_some() || answered {
-        t(&format!("This is ShowMyScreen {ours}."), &format!("Сейчас стоит ShowMyScreen {ours}."))
+        t(&format!("This is altdisplay {ours}."), &format!("Сейчас стоит altdisplay {ours}."))
     } else {
         t("GitHub did not answer. Try again later.", "GitHub не ответил. Попробуйте позже.")
     };

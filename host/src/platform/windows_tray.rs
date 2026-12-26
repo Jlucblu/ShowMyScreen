@@ -42,7 +42,7 @@ fn label(s: &str) -> String {
 /// The text under the pointer; there is room for 127 UTF-16 units.
 fn tip(status: &str) -> Vec<u16> {
     let mut v: Vec<u16> = Vec::new();
-    for c in format!("ShowMyScreen\n{status}").chars() {
+    for c in format!("altdisplay\n{status}").chars() {
         if v.len() + c.len_utf16() > 127 {
             break;
         }
@@ -370,7 +370,7 @@ mod system {
             anyhow::ensure!(RegisterClassW(&class) != 0, "no window class: {}", ::windows::core::Error::from_thread());
             TASKBAR.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::SeqCst);
             // never shown, but not a message-only one: those are not told of a new taskbar or the end of the session
-            let w = CreateWindowExW(WINDOW_EX_STYLE(0), w!("ShowMyScreenHost"), w!("ShowMyScreen"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(program.into()), None)?;
+            let w = CreateWindowExW(WINDOW_EX_STYLE(0), w!("ShowMyScreenHost"), w!("altdisplay"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(program.into()), None)?;
             WINDOW.store(w.0 as isize, Ordering::SeqCst);
             refresh(w);
             look();
@@ -432,7 +432,7 @@ mod tests {
 
     #[test]
     fn a_long_text_under_the_pointer_is_cut_between_letters() {
-        assert_eq!(String::from_utf16(&tip("iPad")).unwrap(), "ShowMyScreen\niPad");
+        assert_eq!(String::from_utf16(&tip("iPad")).unwrap(), "altdisplay\niPad");
         let t = tip(&"😀".repeat(100));
         assert_eq!((t.len(), String::from_utf16(&t).is_ok()), (127, true));
         assert_eq!(tip(&format!("a{}", "😀".repeat(100))).len(), 126);

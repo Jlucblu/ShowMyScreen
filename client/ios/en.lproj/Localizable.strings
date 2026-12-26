@@ -4,7 +4,7 @@
 "Sound: computer" = "Sound: computer";
 "Sound: iPad" = "Sound: iPad";
 "New computer" = "New computer";
-"Type in the code “%@” shows.\n\nNo code there? Update ShowMyScreen on the computer." = "Type in the code “%@” shows.\n\nNo code there? Update ShowMyScreen on the computer.";
+"Type in the code “%@” shows.\n\nNo code there? Update altdisplay on the computer." = "Type in the code “%@” shows.\n\nNo code there? Update altdisplay on the computer.";
 "Incorrect code. Attempts left: %d." = "Incorrect code. Attempts left: %d.";
 "Cancel" = "Cancel";
 "Connect a cable for the lowest latency." = "Connect a cable for the lowest latency.";
@@ -52,7 +52,7 @@
 "Input on" = "Input on";
 "Locked on the computer" = "Locked on the computer";
 "Unlocked on the computer" = "Unlocked on the computer";
-"The computer does not allow screen recording. On the computer: System Settings → Privacy & Security → Screen Recording → turn on ShowMyScreen Host, then reopen it." = "The computer does not allow screen recording. On the computer: System Settings → Privacy & Security → Screen Recording → turn on ShowMyScreen Host, then reopen it.";
+"The computer does not allow screen recording. On the computer: System Settings → Privacy & Security → Screen Recording → turn on altdisplay host, then reopen it." = "The computer does not allow screen recording. On the computer: System Settings → Privacy & Security → Screen Recording → turn on altdisplay host, then reopen it.";
 "‹ Back" = "‹ Back";
 "Close" = "Close";
 "Done" = "Done";

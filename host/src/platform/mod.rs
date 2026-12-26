@@ -392,7 +392,7 @@ pub fn capture_allowed() -> bool {
 pub use macos::fetch;
 #[cfg(not(target_os = "macos"))]
 pub fn fetch(url: &str) -> anyhow::Result<(u16, String)> {
-    http::fetch(url, "ShowMyScreen")
+    http::fetch(url, "altdisplay")
 }
 #[cfg(any(not(target_os = "macos"), test))]
 mod http;
