@@ -39,7 +39,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSAudioCaptureUsageDescription</key><string>The computer's sound plays on the iPad.</string>
-    <key>NSHumanReadableCopyright</key><string>MIT License</string>
+    <key>NSHumanReadableCopyright</key><string>Copyright (C) 2026 Jlucblu. GNU GPL 3.0</string>
 </dict>
 </plist>
 PLIST

@@ -611,7 +611,7 @@ static NSString *address(NSNetService *s) {
         case IPDMenuAbout: [self buildAbout]; break;
         case IPDMenuLicenses:
             [self section:T(@"Components")];
-            [self info:@"ShowMyScreen" value:^{ return @"MIT"; }];
+            [self info:@"ShowMyScreen" value:^{ return @"GPL 3.0"; }];
             [self info:@"Opus" value:^{ return @"BSD 3-Clause"; }];
             [self info:@"Monocypher" value:^{ return @"BSD 2-Clause / CC0"; }];
             break;

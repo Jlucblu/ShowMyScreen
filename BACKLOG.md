@@ -23,7 +23,7 @@ On the Mac, in this order (decided 2026-12-22); the Windows and Linux hosts are 
    GitHub's answer. Left:
    - Linux and Windows: to try there (`cargo test the_systems_program -- --ignored --nocapture`, then the menu); wget has not been run at all;
    - the iPad app: the host tells it when it is older than the host's; it is installed from the computer;
-   - the releases themselves: there are none yet, and the workflow on a `v*` tag only runs the tests: it has to build and attach the
+   - the releases themselves: the first is 0.3.2, with the source only. The workflow on a `v*` tag only runs the tests: it has to build and attach the
      files, or they are added by hand. The tag has to be `vX.Y.Z`, not marked as a pre-release;
    - installing by itself later, if at all: it needs a check of the signature and, on the Mac, a notarized app.
 

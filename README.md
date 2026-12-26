@@ -167,4 +167,5 @@ done: [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-[MIT](LICENSE)
+[GNU General Public License, version 3](LICENSE), with a permission for NVIDIA's libraries; versions up to 0.3.1 were under the MIT License.
+Details, and the licenses of the libraries inside: [NOTICE.md](NOTICE.md).

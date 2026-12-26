@@ -3,6 +3,8 @@
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
 ### 2026-12-26
+- **Version 0.3.2: the license is the GNU GPL 3.0 now,** with a permission for NVIDIA's libraries ([NOTICE.md](NOTICE.md)); up to 0.3.1 it was MIT.
+  The programs do the same as in 0.3.1. The tests on GitHub run on Windows too, and the Linux host builds there.
 - **Version 0.3.1** for the host and the iPad app. New: **the Windows host** (Windows 11, tried with an RTX 3060 Laptop and the iPad 4): a second display or mirroring,
   sound, touches and the keyboard, over the cable and Wi-Fi, the icon beside the clock.
 - **Windows host: the second display runs at 120 Hz, the stream stays at 60.** Windows shows a change there within 8 ms instead of 17. From drawing
@@ -50,7 +52,8 @@ What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
   9.4 ms instead of 13.1.
 - **The host's memory (RAM) no longer grows with every connection (Linux host).** The C library kept freed buffers of whole pictures for each thread:
   213 MB of the host's own after the first connections, 307 after eight more. They go back to the system a second after a session or a
-  capture ends (2-7 ms, nobody is watching then). In a test with 12 new captures and 30 new encoders 31 MB were left instead of 268; not measured with the iPad yet.
+  capture ends (2-7 ms, nobody is watching then). In a test with 12 new captures and 30 new encoders 31 MB were left instead of 268. With the iPad 4, eight
+  changes between the cable and Wi-Fi: 113 MB before them, 110 after.
 
 ### 2026-12-24
 - **Disconnect from the computer's menu (macOS host, client).** In "Show On…" the device shown on is checked; a click disconnects it after a question,
