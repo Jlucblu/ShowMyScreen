@@ -3,6 +3,8 @@
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
 ### 2026-12-26
+- **Version 0.3.1** for the host and the iPad app. New: **the Windows host** (Windows 11, tried with an RTX 3060 Laptop and the iPad 4): a second display or mirroring,
+  sound, touches and the keyboard, over the cable and Wi-Fi, the icon beside the clock.
 - **Windows host: the second display runs at 120 Hz, the stream stays at 60.** Windows shows a change there within 8 ms instead of 17. From drawing
   to sending with the mouse moving: 15 ms at 60 Hz (five runs), 8 at 120 (fifteen; medians 8-17 and 4-11); the graphics card is as busy as before.
   The driver reads its sizes as it starts: one installed earlier keeps 60 Hz until `--install-display-driver` is run again. Tried with

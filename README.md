@@ -4,7 +4,7 @@ Use an old iPad as a low-latency USB second monitor.
 
 **Stack:** Rust host with per-OS adapters (macOS: `CGVirtualDisplay` + ScreenCaptureKit + VideoToolbox H.264 + CGEvent + Core Audio tap),
 transport over usbmuxd, Objective-C client for iOS 9.3 and 10 (`AVSampleBufferDisplayLayer`, RemoteIO).
-Host status: macOS ✅ · Linux (GNOME on Wayland) ✅ · Windows — in the making (branch `mac/windows-host`).
+Host status: macOS ✅ · Linux (GNOME on Wayland) ✅ · Windows 11 ✅ (new in 0.3.1).
 
 ## Supported iPads
 
@@ -21,6 +21,7 @@ and the stream size follows the decoder limit Apple states. If you have one, rep
 
 - **iPad 4** (`iPad3,6`, A6X), iOS 10.3.4
 - **MacBook Pro 13" 2020** (Intel), macOS 26.7, Xcode 26.6
+- **Windows 11** laptop, GeForce RTX 3060 Laptop (~12 ms over the cable at 1408×1056 @ 60 fps)
 
 Measured latency (capture → display): ~3–9 ms at 1664×1248 @ 60 fps.
 
@@ -69,7 +70,18 @@ permissions again after every rebuild.
 (the window with the answer has the switch), and the same item then names the version. Nothing is installed by itself: the window opens the
 release's page. The request carries the program's name and nothing about you or the computer.
 
-Or run the host in a terminal (the terminal then needs those permissions):
+**Windows host** (needs Rust with the MSVC build tools, and for the cable Apple's driver, which comes with iTunes or Apple Devices):
+
+```powershell
+cd host; cargo build --release
+target\release\ipd-host.exe --install-display-driver   # once, as administrator: the second display's driver
+target\release\ipd-host.exe --log-to-file
+```
+
+The driver is the [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver); mirroring works without it, and
+`--remove-display-driver` takes it out. The host sits beside the clock. Log: `%LOCALAPPDATA%\ipad-display\logs`.
+
+Or run the host in a terminal (on a Mac the terminal then needs those permissions):
 
 ```sh
 host/target/release/ipd-host

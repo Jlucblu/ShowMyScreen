@@ -29,7 +29,7 @@ On the Mac, in this order (decided 2026-12-22); the Windows and Linux hosts are 
 
 On the other machines:
 
-- **Windows host** (required; branch `mac/windows-host`). Written and compiled on the Mac (`host/windows/build.sh`). First run on Windows
+- **Windows host** (required; in `main` since 0.3.1). Written and compiled on the Mac (`host/windows/build.sh`). First run on Windows
   2026-12-25: the tests, the bench and the tests on the real screen, pointer, sound and second display pass; with the iPad 4 over Wi-Fi pairing,
   the second display and sound work, over the cable too (2026-12-26). To check: a fresh installation of the driver with the 120 Hz sizes; the stops
   of the iPad 4's Wi-Fi with its AirDrop off, the computer on Ethernet, another channel. "Not run on Windows yet" below means the checks with the iPad that are left. Also left: rare peaks
