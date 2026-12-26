@@ -1082,6 +1082,37 @@ fn pass_frame(waiting_key: bool, resuming: bool, keyframe: bool, recovery: bool)
     !waiting_key || keyframe || (resuming && recovery)
 }
 
+/// What the writer sends of the frames in its queue.
+struct Gate {
+    /// frames are missing: nothing goes until one that needs none of them
+    waiting_key: bool,
+    /// ... after a silence: skipped frames are not losses
+    resuming: bool,
+    /// ... for the keyframe of a new stream size: the same, but no recovery frame
+    resized: bool,
+    /// frames taken from the queue, those of a silence too
+    taken: u64,
+}
+
+impl Gate {
+    fn new() -> Gate {
+        Gate { waiting_key: true, resuming: false, resized: false, taken: 0 }
+    }
+
+    /// The next frame of the queue: whether one was lost to a full queue since the last look (the picture is broken until
+    /// a keyframe, to be asked for), and whether this one goes to the client. A keyframe that was in the queue before the
+    /// loss goes, but the wait begins again where the lost frame is missing.
+    fn frame(&mut self, sink: &Sink, keyframe: bool, recovery: bool) -> (bool, bool) {
+        let lost = sink.overflow.swap(false, Ordering::SeqCst);
+        self.waiting_key |= lost | sink.gap_before(self.taken);
+        let pass = pass_frame(self.waiting_key, self.resuming, keyframe, recovery);
+        if pass {
+            *self = Gate { waiting_key: false, resuming: false, resized: false, taken: self.taken };
+        }
+        (lost, pass)
+    }
+}
+
 /// UDP carries frames and audio only: on a still screen without audio nothing may go for seconds, and the
 /// client could not tell that from a dead UDP path. A probe once a second when nothing else went keeps
 /// it hearing from us (and falling back to TCP only when UDP really stopped).
@@ -1316,7 +1347,7 @@ fn writer_loop(
     let mut config: Option<(Vec<u8>, Vec<u8>)> = None; // latest SPS/PPS, prefixed to keyframes over UDP
     let mut udp_sock: Option<(u64, std::net::UdpSocket)> = None; // paced sending happens outside the lock
     let mut frame_id: u32 = 0;
-    let mut waiting_key = true;
+    let mut gate = Gate::new();
     let mut next_report = now_us() + 1_000_000;
     let mut last_probe_us = 0u64; // UDP keepalive (udp_keepalive_due)
     let wifi = stats.lock().unwrap().link == Link::Net.label();
@@ -1329,8 +1360,6 @@ fn writer_loop(
     stream.set_bitrate(rate.cur); // Wi-Fi starts at its own cap (the pipeline may come from a USB session)
 
     let mut silence = SilenceGate::default(); // Wi-Fi: no video while the client does not answer
-    let mut resuming = false; // waiting for the keyframe after a silence: skipped frames are not losses
-    let mut resized = false; // waiting for the keyframe of a new stream size: the same, but no recovery frame
     let mut asleep: Option<bool> = None; // what the client was last told
     let mut next_power = 0u64;
     let mut display_seen = u64::MAX; // the display mode is applied on the first pass
@@ -1430,9 +1459,9 @@ fn writer_loop(
         if size.changed.swap(false, Ordering::SeqCst) {
             // STREAM_MODE changed the size: frames of the old size still in flight are dropped, the encoder's
             // next frame is a keyframe of the new size with its SPS/PPS
-            waiting_key = true;
-            resuming = false; // only a keyframe of the new size: a recovery frame of the old encoder must not pass
-            resized = true;
+            gate.waiting_key = true;
+            gate.resuming = false; // only a keyframe of the new size: a recovery frame of the old encoder must not pass
+            gate.resized = true;
             // config stays: the new encoder's SPS/PPS come just before its keyframe and may be here already
             stats.lock().unwrap().size = *size.cur.lock().unwrap();
         }
@@ -1445,8 +1474,8 @@ fn writer_loop(
                     // from one of them resumes the picture (a keyframe only where the encoder has none)
                     let recovery = stream.request_recovery();
                     eprintln!("{} iPad answers again: resuming with a {}", wall_clock(), if recovery { "recovery frame" } else { "keyframe" });
-                    waiting_key = true;
-                    resuming = true;
+                    gate.waiting_key = true;
+                    gate.resuming = true;
                 }
                 None => {}
             }
@@ -1512,26 +1541,23 @@ fn writer_loop(
                 )?;
             }
             Event::Frame { data, capture_us, keyframe, ltr, recovery } => {
+                gate.taken += 1;
                 if silence.silent() {
                     continue; // nobody listens; the overflow flag waits for the resume (a keyframe anyway)
                 }
-                if sink.overflow.swap(false, Ordering::SeqCst) {
-                    // a frame was dropped on overflow — the stream is broken for the decoder until a keyframe
-                    waiting_key = true;
+                let (lost, pass) = gate.frame(sink, keyframe, recovery);
+                if lost {
                     stream.request_keyframe();
                     let mut s = stats.lock().unwrap();
                     s.dropped += 1;
                     s.overflow += 1;
                 }
-                if !pass_frame(waiting_key, resuming, keyframe, recovery) {
-                    if !resuming && !resized {
+                if !pass {
+                    if !gate.resuming && !gate.resized {
                         stats.lock().unwrap().dropped += 1; // shown in the overlay; rate control counted the overflow
                     }
                     continue;
                 }
-                waiting_key = false;
-                resuming = false;
-                resized = false;
                 if first_frame {
                     first_frame = false;
                     eprintln!("first frame sent {} ms after capture setup", t_start.elapsed().as_millis());
@@ -1582,8 +1608,8 @@ fn writer_loop(
                             if udp_sock.take().is_some() && !keyframe {
                                 // UDP was given up a moment ago: this frame refers to ones lost with it. The
                                 // keyframe asked for then starts the picture over TCP.
-                                waiting_key = true;
-                                resized = true; // the frames skipped until it are not losses
+                                gate.waiting_key = true;
+                                gate.resized = true; // the frames skipped until it are not losses
                                 continue;
                             }
                             None
@@ -2223,6 +2249,46 @@ mod tests {
         assert!(!pass_frame(true, true, false, false));
         assert!(pass_frame(true, true, false, true));
         assert!(pass_frame(true, true, true, false));
+    }
+
+    /// Frames as an encoder makes them (each needs the one before it, 'K' needs none) through a queue of 3. A lower-case step
+    /// is one frame taken by the writer. What the client gets, and which of it could not be decoded.
+    fn through_a_queue(steps: &str) -> (Vec<u32>, Vec<u32>) {
+        let sink = Sink::new();
+        let (tx, rx) = sync_channel(QUEUE_DEPTH);
+        sink.attach(tx);
+        let (mut gate, mut seq) = (Gate::new(), 0u32);
+        let (mut got, mut broken) = (vec![], vec![]);
+        for step in steps.chars() {
+            if step != 't' {
+                seq += 1;
+                sink.push_frame(Event::Frame { data: seq.to_be_bytes().to_vec(), capture_us: 0, keyframe: step == 'K', ltr: None, recovery: false });
+                continue;
+            }
+            let Ok(Event::Frame { data, keyframe, .. }) = rx.try_recv() else { panic!("nothing in the queue") };
+            gate.taken += 1;
+            if !gate.frame(&sink, keyframe, false).1 {
+                continue;
+            }
+            let n = u32::from_be_bytes(data.try_into().unwrap());
+            if !keyframe && got.last() != Some(&(n - 1)) {
+                broken.push(n);
+            }
+            got.push(n);
+        }
+        (got, broken)
+    }
+
+    #[test]
+    fn a_keyframe_queued_before_a_lost_frame_does_not_repair_it() {
+        // the writer is late at the start of a session: 4 is lost, 5 needs it
+        assert_eq!(through_a_queue("KPPPtttPtKPtt"), (vec![1, 2, 3, 6, 7], vec![]));
+        // a keyframe already asked for waits in the full queue: 5 is lost, 6 needs it
+        assert_eq!(through_a_queue("KtPKPPtttPtKPtt"), (vec![1, 3, 4, 7, 8], vec![]));
+        // two losses with a keyframe before both: 5 is lost, then 7; 6 between them needs 5
+        assert_eq!(through_a_queue("KtPKPPtPPtttKPtt"), (vec![1, 3, 4, 8, 9], vec![]));
+        // nothing lost: everything goes
+        assert_eq!(through_a_queue("KPPtttPtPt"), (vec![1, 2, 3, 4, 5], vec![]));
     }
 
     #[test]

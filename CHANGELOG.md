@@ -3,6 +3,10 @@
 What changed, by date (newest first). Open work: [BACKLOG.md](BACKLOG.md).
 
 ### 2026-12-26
+- **A lost frame is no longer taken for repaired by a keyframe that was in the queue before it (all hosts).** When the link or the computer was late,
+  mostly at the start of a session, the queue held a keyframe and the frames after it, and the next one was dropped: the keyframe ended the wait, and
+  the frames after the gap went out without the one they need, until the next keyframe. Now the wait begins again at the gap. Found by the bench on a
+  slowed-down Mac; with the sender 150 ms late two of five bench tests got such a frame before, none after. Not looked for on the iPad.
 - **Version 0.3.2: the license is the GNU GPL 3.0 now,** with a permission for NVIDIA's libraries ([NOTICE.md](NOTICE.md)); up to 0.3.1 it was MIT.
   The programs do the same as in 0.3.1. The tests on GitHub run on Windows too, and the Linux host builds there.
 - **Version 0.3.1** for the host and the iPad app. New: **the Windows host** (Windows 11, tried with an RTX 3060 Laptop and the iPad 4): a second display or mirroring,

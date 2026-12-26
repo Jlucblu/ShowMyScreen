@@ -89,12 +89,22 @@ pub struct Sink {
     tx: Mutex<Option<SyncSender<Event>>>,
     /// set when a frame had to be dropped
     pub overflow: AtomicBool,
+    gaps: Mutex<Gaps>,
     unshown: Mutex<Arc<Unshown>>,
+}
+
+/// Where in the queue frames are missing: a keyframe ahead of such a place does not repair what comes after it.
+#[derive(Default)]
+struct Gaps {
+    /// frames put into the queue in this session
+    queued: u64,
+    /// how many of them were in when a frame had to be dropped; the writer has not come to these places yet
+    after: Vec<u64>,
 }
 
 impl Sink {
     pub fn new() -> Self {
-        Sink { tx: Mutex::new(None), overflow: AtomicBool::new(false), unshown: Mutex::default() }
+        Sink { tx: Mutex::new(None), overflow: AtomicBool::new(false), gaps: Mutex::default(), unshown: Mutex::default() }
     }
     /// A session begins: its count of the frames on their way.
     pub fn count_unshown(&self, on: bool) -> Arc<Unshown> {
@@ -109,8 +119,17 @@ impl Sink {
         u.room(now_us)
     }
     pub fn attach(&self, tx: SyncSender<Event>) {
+        let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         self.overflow.store(false, Ordering::SeqCst);
-        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        *self.gaps.lock().unwrap_or_else(|e| e.into_inner()) = Gaps::default();
+        *guard = Some(tx);
+    }
+    /// Whether frames were dropped between the session's `n`th queued frame (from 1) and the one looked at before it.
+    pub fn gap_before(&self, n: u64) -> bool {
+        let mut g = self.gaps.lock().unwrap_or_else(|e| e.into_inner());
+        let ahead = g.after.len();
+        g.after.retain(|after| *after >= n);
+        g.after.len() < ahead
     }
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn attached(&self) -> bool {
@@ -123,7 +142,14 @@ impl Sink {
     pub fn push_frame(&self, ev: Event) {
         let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = guard.as_ref() {
-            if tx.try_send(ev).is_err() {
+            let mut g = self.gaps.lock().unwrap_or_else(|e| e.into_inner());
+            if tx.try_send(ev).is_ok() {
+                g.queued += 1;
+            } else {
+                if g.after.last() != Some(&g.queued) {
+                    let queued = g.queued;
+                    g.after.push(queued);
+                }
                 self.overflow.store(true, Ordering::SeqCst);
             }
         }
